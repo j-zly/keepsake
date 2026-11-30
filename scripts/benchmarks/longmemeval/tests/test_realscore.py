@@ -556,3 +556,188 @@ def test_score_main_writes_scorecard_json(tmp_path, capsys):
     out2 = tmp_path / "out2"
     out2.mkdir()
     assert score.main(["--dataset", str(mini_file), "--out", str(out2)]) == 1
+
+
+# ===========================================================================
+# 7) unparsed 兜底解析 / 重问链 / 补判模式 / 空返回与网络失败分桶
+# ===========================================================================
+
+
+def test_parse_verdict_fallback_layer():
+    """兜底层：词边界正则捞回超长废话/加符号包裹的判决词；中文不算。"""
+    assert judge.parse_verdict("The answer is: YES.") == "yes"   # 加标点前缀
+    assert judge.parse_verdict("**yes**") == "yes"               # 符号包裹
+    assert judge.parse_verdict(" After careful analysis ... the verdict is No. ") == "no"
+    assert judge.parse_verdict("(No)") == "no"
+    assert judge.parse_verdict("否，不正确") is None              # 中文 yes/no 不算
+    assert judge.parse_verdict("对") is None
+    assert judge.parse_verdict("无法判断") is None
+    # 词边界仍拦普通词：nope/notes/not 依旧 unparsed
+    assert judge.parse_verdict("nope") is None
+    assert judge.parse_verdict("nothing to see") is None
+    # 首个独立词优先（长废话里 yes 在前 → yes）
+    assert judge.parse_verdict("yes, because the model said no facts") == "yes"
+
+
+class _SeqHandler(BaseHTTPRequestHandler):
+    """按「请求序号」回预设答案的假 judge（重问链专用）；status/content 可编程。"""
+
+    calls: int = 0
+    status: int = 200
+    contents: list = []          # 每次调用弹出下一个；弹完恒用最后一个
+    prompts: list = []           # 每次请求的 user prompt 原文（供断言重问后缀）
+
+    def do_POST(self):  # noqa: N595 — http.server 接口
+        _SeqHandler.calls += 1
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0)))
+                          or b"{}")
+        _SeqHandler.prompts.append(str(body.get("messages", [{}])[0].get("content", "")))
+        if _SeqHandler.status != 200:
+            self.send_response(_SeqHandler.status)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"{}")
+            return
+        assert body["temperature"] == 0 and body["max_tokens"] == 8
+        idx = min(_SeqHandler.calls - 1, len(_SeqHandler.contents) - 1)
+        content = _SeqHandler.contents[idx] if _SeqHandler.contents else ""
+        if content == "__EMPTY_CHOICES__":      # choices 有 message 无 content
+            resp = {"choices": [{"message": {}}]}
+        else:
+            resp = {"choices": [{"message": {"content": content}}]}
+        payload = json.dumps(resp).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):  # 静默访问日志
+        pass
+
+
+@pytest.fixture()
+def seq_judge_server():
+    _SeqHandler.calls = 0
+    _SeqHandler.status = 200
+    _SeqHandler.contents = []
+    _SeqHandler.prompts = []
+    server = HTTPServer(("127.0.0.1", 0), _SeqHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{server.server_address[1]}/v1"
+    server.shutdown()
+    thread.join(timeout=5)
+
+
+def test_judge_reask_chain_rescues_unparsed(seq_judge_server, tmp_path):
+    """重问链：第 1 次乱答 → unparsed 自动重问，第 2 次答 yes → 最终记 yes；
+    attempt 计数=2（主缓存记录带 attempt=1），attempt 键中间轮留痕。"""
+    _SeqHandler.contents = ["I am not sure how to respond to this.", "yes"]
+    client = judge.OpenAIJudgeClient(seq_judge_server, "jm", timeout_s=10)
+    questions = [dict(MINI_QUESTIONS[0])]
+    hyp = {"mini_q1": "h"}
+    out = tmp_path / "out"
+    stats = judge.judge_all(questions, hyp, out, client, "jm", concurrency=1)
+    assert stats["n_run"] == 1 and stats["n_failed"] == 0
+    assert stats["n_reasked"] == 1
+    assert _SeqHandler.calls == 2                    # 乱答 1 次 + 重问 1 次
+    cache = score.load_judge_cache(out / "judge_cache")
+    assert cache["mini_q1"]["verdict"] == "yes"      # 最终态覆盖主键
+    assert cache["mini_q1"].get("attempt") == 1      # attempt 计数 = 2 - 1
+    assert (out / "judge_cache" / "mini_q1.json").is_file()
+    # 重问轮的 prompt 确实带了追加行，首问不带（逐字核请求体）
+    assert "Answer with exactly one word" not in _SeqHandler.prompts[0]
+    assert _SeqHandler.prompts[1].endswith("Answer with exactly one word: yes or no.")
+    assert _SeqHandler.prompts[1].startswith(_SeqHandler.prompts[0])
+
+
+def test_judge_empty_vs_network_fail_buckets(seq_judge_server, tmp_path):
+    """空返回（choices 无正文）与网络失败（连接拒绝）分桶：unparsed /
+    judge_failed 各计 1，不互串。"""
+    _SeqHandler.contents = ["__EMPTY_CHOICES__", "maybe"]   # q1 空正文、q2 乱答
+    client = judge.OpenAIJudgeClient(seq_judge_server, "jm", timeout_s=10)
+    questions = [dict(MINI_QUESTIONS[0]), dict(MINI_QUESTIONS[1])]
+    hyp = {str(q["question_id"]): "h" for q in questions}
+    out = tmp_path / "out"
+    stats = judge.judge_all(questions, hyp, out, client, "jm", concurrency=1)
+    cache = score.load_judge_cache(out / "judge_cache")
+    qs = [dict(q) for q in questions]
+    sc = score.build_scorecard(qs, hyp, cache,
+                               {"reader_model": "r", "judge_model": "jm",
+                                "embedder": "", "backend": "sqlite", "k": 3})
+    # 空正文 → 重问仍空/乱答 ⇒ unparsed（无 error），不是 judge_failed
+    assert sc["excluded"]["unparsed"]["n"] == 2
+    assert sorted(sc["excluded"]["unparsed"]["question_ids"]) == \
+        ["mini_q1", "mini_q2"]
+    assert sc["excluded"]["judge_failed"]["n"] == 0
+
+    # 网络失败桶：连不上的端口 ⇒ 全走 judge_failed，不进 unparsed
+    bad_client = judge.OpenAIJudgeClient("http://127.0.0.1:1/v1", "jm",
+                                         timeout_s=2)
+    out2 = tmp_path / "out2"
+    stats2 = judge.judge_all(questions, hyp, out2, bad_client, "jm",
+                             concurrency=1)
+    assert stats2["n_failed"] == 2
+    cache2 = score.load_judge_cache(out2 / "judge_cache")
+    sc2 = score.build_scorecard(qs, hyp, cache2,
+                                {"reader_model": "r", "judge_model": "jm",
+                                 "embedder": "", "backend": "sqlite", "k": 3})
+    assert sc2["excluded"]["judge_failed"]["n"] == 2
+    assert sc2["excluded"]["unparsed"]["n"] == 0
+
+
+def test_retry_unparsed_mode_merges_and_rescues(seq_judge_server, tmp_path):
+    """补判模式：预置 3 题 unparsed 的迷你 scorecard + 缓存 hypotheses，
+    --retry-unparsed 后假服务全返 yes → unparsed=0、分母变大、
+    protocol_deviation 含补判行。"""
+    mini_file = write_mini_dataset(tmp_path / "mini.json")
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "hypotheses.jsonl").write_text(
+        "\n".join(json.dumps({"question_id": str(q["question_id"]),
+                              "hypothesis": "h-" + str(q["question_id"])})
+                  for q in MINI_QUESTIONS) + "\n", encoding="utf-8")
+    # 第一轮：假服务全回乱答 → 3 题全 unparsed（各自重问链跑满）
+    _SeqHandler.contents = ["zzz gibberish"] * 6
+    client = judge.OpenAIJudgeClient(seq_judge_server, "jm", timeout_s=10)
+    judge.judge_all([dict(q) for q in MINI_QUESTIONS],
+                    {str(q["question_id"]): "h-" + str(q["question_id"])
+                     for q in MINI_QUESTIONS},
+                    out, client, "jm", concurrency=1)
+    rc = score.main(["--dataset", str(mini_file), "--out", str(out),
+                     "--backend", "sqlite", "--k", "3",
+                     "--reader-model", "r", "--judge-model", "jm"])
+    assert rc == 0
+    sc1 = json.loads((out / "scorecard.json").read_text(encoding="utf-8"))
+    assert sc1["excluded"]["unparsed"]["n"] == 3
+    assert sc1["n_valid"] == 0
+    assert sc1["accuracy"] == "no_observations"
+
+    # 补判：假服务全回 yes → 3 题全捞回
+    _SeqHandler.contents = ["yes"] * 9
+    rc2 = judge.main(["--dataset", str(mini_file),
+                      "--hypotheses", str(out / "hypotheses.jsonl"),
+                      "--out", str(out), "--mode", "openai",
+                      "--judge-base-url", seq_judge_server,
+                      "--judge-model", "jm",
+                      "--retry-unparsed", str(out / "scorecard.json")])
+    assert rc2 == 0
+    # 补判模式自带重算（复用 score.build_scorecard 同口径）：unparsed 清零、
+    # 分母 0 → 3、protocol_deviation 含补判行 —— scorecard.json 即终态
+    sc2 = json.loads((out / "scorecard.json").read_text(encoding="utf-8"))
+    assert sc2["excluded"]["unparsed"]["n"] == 0
+    assert sc2["n_valid"] == 3 and sc2["n_yes"] == 3
+    assert sc2["accuracy"] == 1.0
+    assert "unparsed 补判" in sc2["protocol_deviation"]
+    assert "原 3 题，捞回 3 题，剩 0 题" in sc2["protocol_deviation"]
+
+    # score.py 重算同样消费合并后的 cache：unparsed=0、分母 3 不回退
+    # （基线 score.py 会把补判行归位成引用串 —— 补判行由补判模式负责维护）
+    rc3 = score.main(["--dataset", str(mini_file), "--out", str(out),
+                      "--backend", "sqlite", "--k", "3",
+                      "--reader-model", "r", "--judge-model", "jm"])
+    assert rc3 == 0
+    sc3 = json.loads((out / "scorecard.json").read_text(encoding="utf-8"))
+    assert sc3["excluded"]["unparsed"]["n"] == 0
+    assert sc3["n_valid"] == 3 and sc3["accuracy"] == 1.0

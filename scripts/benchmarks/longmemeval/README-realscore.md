@@ -111,6 +111,52 @@ PG 臂纪律（`backend_pg.py` 内置，主脑侧只需知道）：
 * 报数时必须同时带：`reader_model`、`judge_model`、`embedder`、`backend`、
   `k`、`mode` 与本偏差节引用（scorecard 的 `protocol_deviation` 字段）。
 
+## unparsed 补判模式（judge.py --retry-unparsed）
+
+判卷模型偶发返回无法解析成 yes/no 的内容（超长废话、加标点前缀、空正文），
+这些题记入 `excluded.unparsed`，不算对也不算错。两层捞回机制：
+
+* **解析兜底**：归一化层取不到时，词边界正则取回答中首个独立出现的
+  yes/no 词（忽略大小写与首尾符号）——超长废话夹带的判决词直接捞回，
+  `nope`/`notes` 这类普通词不算。中文回答（「否」「对」）不算 yes/no。
+* **重问链**：解析仍失败时自动追加重问，prompt 尾部追加一行
+  `Answer with exactly one word: yes or no.` 重发，最多补 2 轮；每轮
+  结果进 `judge_cache`（attempt 轮记 `<qid>#a<k>.json`，最终态覆盖式记
+  `<qid>.json`）。重问后仍判不出 → unparsed。网络失败（HTTP 非 200 /
+  超时 / 响应形状坏）仍走原有 3 次退避重试，进 judge_failed 桶 ——
+  空返回（choices 有 message 无正文）归 unparsed，两桶不许混。
+
+补判模式（全链路已判完后追捞）：
+
+```bash
+cd /home/claude_user/keepsake
+python3 scripts/benchmarks/longmemeval/judge.py \
+  --dataset /home/claude_user/lme_data/longmemeval_oracle.json \
+  --hypotheses /home/claude_user/lme_real_sqlite/hypotheses.jsonl \
+  --out /home/claude_user/lme_real_sqlite \
+  --mode openai --judge-base-url "$GW_BASE_URL" --judge-model "$JUDGE_MODEL" \
+  --judge-key-file "$GW_KEY_FILE" \
+  --retry-unparsed /home/claude_user/lme_real_sqlite/scorecard.json
+python3 scripts/benchmarks/longmemeval/score.py \
+  --dataset /home/claude_user/lme_data/longmemeval_oracle.json \
+  --out /home/claude_user/lme_real_sqlite --backend sqlite --k 10 \
+  --reader-model "$READER_MODEL" --judge-model "$JUDGE_MODEL"
+```
+
+* 只对 scorecard `excluded.unparsed.question_ids` 清单里的题重走
+  「hypotheses（缓存只读复用）→ judge」链——**不重跑检索、不重跑 reader**。
+  新判结果合并回该 out 目录的 judge_cache，随后 score.py 重算即消费。
+* **补判后分数口径变化**：捞回的题从 `excluded.unparsed` 回到分母——
+  `excluded.unparsed.n` 减少（清单同步缩短）、`n_valid` 变大、总 accuracy
+  与对应 `per_type`/`abstention` 桶的 accuracy 分母随之变大（分子按新
+  verdict 计 yes）。即补判会**移动分数**，报数必须带补判口径：
+  `protocol_deviation` 自动追加一行「unparsed 补判：原 N 题，捞回 M 题，
+  剩 K 题」（补判模式写回 scorecard）。⚠️ 该行只由补判模式维护：之后若再跑
+  `score.py --out`，score.py 会把 `protocol_deviation` 归位成 README 引用串
+  （分数本身不回退，cache 已合并）——要留证就把补判行手写回 scorecard 或
+  重跑补判模式。捞回的题与首轮判卷走同一
+  模型同一模板，协议无差；只是「解析失败」这一噪声源被二次采样收敛。
+
 ## 偏差清单（PG 臂与生产协议的差异，报真分必带）
 
 * **PG-1 中性信号字段**：基准数据上不存在情感/反馈/实体/热词等信号，
