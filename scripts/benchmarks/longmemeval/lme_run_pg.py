@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.12"
+# ///
+"""LongMemEval PG 臂入口 —— 复刻 run_bench.py 主流程，检索后端换成生产 PG。
+
+🔴 **不改 run_bench.py 本体**（任务书红线：挂新臂走新文件）：本文件把
+run_bench 的「逐题 → 灌库 → 检索 → 拼上下文 → reader → 收集假设」主流程
+原样复刻，只把 ``memory_store.make_question_store`` 换成
+``backend_pg.make_question_store``（每题独立临时库，跑完即 DROP）。
+
+上下文拼装 / 输出形状 / 续跑语义与 run_bench **逐字同口径**（hypotheses.jsonl
+官方 evaluate_qa.py 兼容 + retrieval.jsonl 逐轮检索指标），两臂数据可同表对照。
+
+旗标：与 run_bench 相同的一套（--dataset/--limit/--reader/--out/--mode/--k）+
+PG 臂专属三旗标（--embed-base-url/--embed-model/--embed-key-file，传了 =
+BM25+KNN 混合路，不传 = BM25 单路）。DSN 从环境变量 ``KEEPSAKE_PG_DSN`` 读。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import traceback
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from lme_data import (is_abstention, iter_turns,
+                      load_questions, parse_question_date)
+# reader 两档复用 run_bench 的实现（MockReader / OpenAIReader / make_reader）
+from run_bench import build_context, load_done_ids, make_reader
+from backend_pg import make_question_store
+
+# ---------------------------------------------------------------------------
+# 上下文拼装复用 run_bench.build_context（同一份实现，两臂同形上下文）
+# ---------------------------------------------------------------------------
+
+
+def run_question(question: Dict[str, Any], store: Any,
+                 reader: Any, mode: str, k: int) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """单题：灌库 → 检索 → 拼上下文 → reader → (假设行, 检索行)。
+
+    与 run_bench.run_question 逐字同口径（金标分母 = 本题 has_answer=true 的
+    轮数；弃权题照跑照记；recall_at_k 分母 0 ⇒ None）。store 必须是本题专属
+    空库（make_question_store 工厂，用完 close）。
+    """
+    qid = str(question["question_id"])
+    turns = list(iter_turns(question))
+    store.ingest_turns(turns)
+
+    hits = store.recall(question["question"], k)
+    hit_keys = [h[0] for h in hits]
+    ctx = build_context(hit_keys, store.render_texts(hit_keys), k)
+
+    if mode == "closed-book":
+        ctx = []                      # 对照组：不给检索上下文
+    hypothesis = reader.answer(question["question"], ctx)
+
+    gold_hits = sum(1 for _, _, g in hits if g is True)
+    first_hit_rank = 0                 # 0 = 无命中（0 起 rank 的哨兵见 metrics.py）
+    for i, (_, _, g) in enumerate(hits, start=1):
+        if g is True:
+            first_hit_rank = i
+            break
+    num_gold = sum(1 for t in turns if t.gold)
+
+    hyp_row = {"question_id": qid, "hypothesis": hypothesis}
+    ret_row = {
+        "question_id": qid,
+        "question_type": str(question.get("question_type", "")),
+        "is_abstention": is_abstention(question),
+        "retrieved": hit_keys,
+        "gold_hits": gold_hits,
+        "num_gold": num_gold,
+        "recall_at_k": (gold_hits / num_gold) if num_gold else None,
+        "first_hit_rank": first_hit_rank,
+        "k": k,
+        "mode": mode,
+    }
+    return hyp_row, ret_row
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="LongMemEval PG 臂（生产后端对照）")
+    ap.add_argument("--dataset", required=True, help="LongMemEval oracle/s JSON 路径")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="只跑前 N 题（0 = 全部）")
+    ap.add_argument("--reader", choices=["mock", "openai"], default="mock")
+    ap.add_argument("--out", required=True, help="输出目录（两 jsonl 落这里）")
+    ap.add_argument("--mode", choices=["retrieve", "closed-book"], default="retrieve")
+    ap.add_argument("--k", type=int, default=10, help="检索片段数")
+    ap.add_argument("--reader-base-url", dest="reader_base_url", default="",
+                    help="openai 档：chat/completions 基址")
+    ap.add_argument("--reader-model", dest="reader_model", default="",
+                    help="openai 档：模型名")
+    ap.add_argument("--reader-key-file", dest="reader_key_file", default="",
+                    help="openai 档：密钥文件（明文不进命令行）")
+    ap.add_argument("--embed-base-url", dest="embed_base_url", default="",
+                    help="PG 臂嵌入器：OpenAI 兼容 /embeddings 基址（缺省 = BM25 单路）")
+    ap.add_argument("--embed-model", dest="embed_model", default="",
+                    help="PG 臂嵌入器：模型名（须在主包 _MODEL_DIMENSIONS 登记，如 baai/bge-m3）")
+    ap.add_argument("--embed-key-file", dest="embed_key_file", default="",
+                    help="PG 臂嵌入器：密钥文件（明文不进命令行）")
+    ap.add_argument("--dsn", dest="dsn", default="",
+                    help="显式 DSN（缺省读环境变量 KEEPSAKE_PG_DSN）")
+    args = ap.parse_args(argv)
+
+    questions = load_questions(args.dataset)
+    if args.limit and args.limit > 0:
+        questions = questions[: args.limit]
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    hyp_path = out_dir / "hypotheses.jsonl"
+    ret_path = out_dir / "retrieval.jsonl"
+    done = load_done_ids(out_dir)
+
+    reader = make_reader(args)
+    # 嵌入器：三旗标齐 --embed-base-url/--embed-model 才造（key-file 可空 =>
+    # 主包按「无凭据」降级为纯 BM25 路）；缺省 = 纯 BM25 路
+    embedder = None
+    if args.embed_base_url and args.embed_model:
+        from backend_pg import make_embedder
+        embedder = make_embedder(args.embed_base_url, args.embed_model,
+                                 args.embed_key_file)
+
+    n_run = n_skip = n_fail = 0
+    for q in questions:
+        qid = str(q["question_id"])
+        if qid in done:
+            n_skip += 1
+            continue
+        # 评分时钟钉在每题 question_date（与 sqlite 臂同语义：检索 =
+        # 「若该题在原题日期被问出」；跨轮跨天可复现）
+        qdate = parse_question_date(q.get("question_date", ""))
+        store = make_question_store(
+            scoring_now=qdate or datetime(2024, 1, 1, tzinfo=timezone.utc),
+            embedder=embedder, dsn=args.dsn)
+        try:
+            hyp_row, ret_row = run_question(q, store, reader, args.mode, args.k)
+        except Exception as e:      # noqa: BLE001 — 单题失败记错继续
+            n_fail += 1
+            print(f"[fail] {qid}: {type(e).__name__}: {e}", file=sys.stderr)
+            traceback.print_exc(file=sys.stderr)
+            continue
+        try:
+            store.close()           # 每题独立临时库，用完即销毁（失败留库并报名）
+        except Exception as e:      # noqa: BLE001 — 销毁失败不挡后续题
+            print(f"[cleanup] {qid}: 临时库销毁异常 {type(e).__name__}: {e}",
+                  file=sys.stderr)
+        with hyp_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(hyp_row, ensure_ascii=False) + "\n")
+        with ret_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(ret_row, ensure_ascii=False) + "\n")
+        n_run += 1
+
+    print(f"lme_run_pg: dataset={args.dataset} reader={reader.name} mode={args.mode} "
+          f"k={args.k} embed={'on(' + args.embed_model + ')' if embedder else 'off(bm25-only)'} "
+          f"| 跑通 {n_run} / 跳过(续跑) {n_skip} / 失败 {n_fail} / 总题 {len(questions)}")
+    print(f"lme_run_pg: 输出 {hyp_path} + {ret_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
