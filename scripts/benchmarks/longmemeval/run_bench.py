@@ -1,0 +1,307 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.12"
+# ///
+"""LongMemEval 基准 harness 主入口（离线自洽；真实答题由主脑收口阶段执行）。
+
+用法（GATES 依赖这些旗标名，不许改拼写）::
+
+    python3 run_bench.py --dataset <json路径> --limit N --reader mock \
+        --out <输出目录> --mode retrieve|closed-book --k 10
+
+流程：逐题 → 灌入该题 haystack → recall(query, top-k) → 按 k 条片段拼上下文
+（每条带日期头）→ 交给 reader → 收集假设。
+
+输出（--out 目录下两文件）:
+  hypotheses.jsonl  每行 {"question_id", "hypothesis"} —— 官方 evaluate_qa.py 兼容形状
+  retrieval.jsonl   每行含 question_id / question_type / retrieved / gold_hits /
+                    recall_at_k / first_hit_rank / num_gold / is_abstention
+                    （弃权题照跑照记，num_gold=0 是它的天然形态）
+
+续跑：已出现在输出文件里的 question_id 直接跳过（--limit 计数仍含跳过题）；
+单题任何异常记到 stderr 并继续，不许一条拖垮整轮。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import traceback
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from lme_data import (is_abstention, iter_turns,
+                      load_questions, parse_question_date)
+from memory_store import MemoryStore, make_question_store
+
+# ---------------------------------------------------------------------------
+# Reader 两档
+# ---------------------------------------------------------------------------
+
+
+class MockReader:
+    """确定性读题器：把第一条命中片段的原文前 200 字符原样当答案返回。
+
+    供管线自证（灌库→检索→拼上下文→产假设全链路走通且可离线复现）；
+    **不是**真答题器 —— closed-book 模式下返回固定哨兵串，供对照
+    「检索增益」用。
+    """
+
+    name = "mock"
+    needs_context = True
+
+    def answer(self, question: str, contexts: List[str]) -> str:
+        if not contexts:
+            return ""
+        return contexts[0][:200]
+
+
+class OpenAIReader:
+    """OpenAI 兼容 chat/completions 读题器（预留档，本单不实测真服务）。
+
+    旗标：--reader-base-url / --reader-model / --reader-key-file。
+    离线假服务测试见 tests/test_openai_reader.py（stdlib http.server）。
+    """
+
+    name = "openai"
+    needs_context = True
+
+    def __init__(self, base_url: str, model: str, key_file: str,
+                 timeout_s: float = 60.0):
+        if not base_url or not model:
+            raise ValueError("reader=openai 需要 --reader-base-url 与 --reader-model")
+        self._base_url = base_url.rstrip("/")
+        self._model = model
+        self._timeout_s = float(timeout_s)
+        # 密钥只从文件读（与 keepsake 凭据纪律同款：明文不进命令行/配置）
+        key = ""
+        if key_file:
+            kf = Path(key_file).expanduser()
+            if not kf.is_file():
+                raise ValueError(f"--reader-key-file 不存在: {kf}")
+            key = kf.read_text(encoding="utf-8").strip()
+        self._api_key = key
+
+    # --- 请求/解析拆成两个纯函数，供离线假服务测试直接断言形状 ---
+
+    def build_request(self, question: str, contexts: List[str]) -> Tuple[str, bytes, Dict[str, str]]:
+        """(url, body, headers) —— chat/completions 请求形状单点。"""
+        ctx_block = "\n\n".join(contexts) if contexts else "(no context)"
+        body = json.dumps({
+            "model": self._model,
+            "messages": [
+                {"role": "system",
+                 "content": "Answer the question using the conversation "
+                            "history below. Reply with the answer only."},
+                {"role": "user",
+                 "content": f"{ctx_block}\n\nQuestion: {question}"},
+            ],
+            "temperature": 0,
+        }).encode("utf-8")
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        return f"{self._base_url}/chat/completions", body, headers
+
+    def parse_response(self, status: int, payload: bytes) -> str:
+        """HTTP 状态码 + 响应体 → 假设文本。非 200 / 形状坏 ⇒ RuntimeError。"""
+        if status != 200:
+            raise RuntimeError(f"reader HTTP {status}")
+        data = json.loads(payload.decode("utf-8"))
+        try:
+            content = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as e:
+            raise RuntimeError(f"reader 响应形状坏（choices[0].message.content 缺失）: {e}")
+        return str(content).strip()
+
+    def answer(self, question: str, contexts: List[str]) -> str:
+        # stdlib urllib（本 harness 零第三方依赖）；url 只许指向
+        # --reader-base-url 显式给的服务。
+        url, body, headers = self.build_request(question, contexts)
+        req: Any = _url_request(url, data=body, headers=headers, method="POST")
+        try:
+            with _url_open(req, timeout=self._timeout_s) as resp:
+                return self.parse_response(resp.status, resp.read())
+        except RuntimeError:
+            raise
+        except Exception as e:      # noqa: BLE001 — 网络/超时统一转可读错误
+            raise RuntimeError(f"reader 调用失败: {type(e).__name__}: {e}") from e
+
+
+# urllib 间接层（tests 用 monkeypatch 打点，避免真网络）
+def _url_request(url: str, data: bytes, headers: Dict[str, str], method: str) -> Any:
+    from urllib.request import Request
+    return Request(url, data=data, headers=headers, method=method)
+
+
+def _url_open(req: Any, timeout: float) -> Any:
+    from urllib.request import urlopen
+    return urlopen(req, timeout=timeout)
+
+
+def make_reader(args: argparse.Namespace) -> Any:
+    if args.reader == "mock":
+        return MockReader()
+    if args.reader == "openai":
+        return OpenAIReader(args.reader_base_url, args.reader_model,
+                            args.reader_key_file)
+    raise ValueError(f"未知 reader: {args.reader}（可选 mock|openai）")
+
+
+# ---------------------------------------------------------------------------
+# 上下文拼装
+# ---------------------------------------------------------------------------
+
+
+def build_context(hit_keys: List[str], fragments_by_key: Dict[str, str],
+                  k: int) -> List[str]:
+    """按命中序拼 k 条片段上下文，每条带日期头（用 recall 顺序，金标与否不打标）。"""
+    ctx: List[str] = []
+    for key in hit_keys[:k]:
+        text = fragments_by_key.get(key)
+        if text:
+            ctx.append(text)
+    return ctx
+
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+
+
+def load_done_ids(out_dir: Path) -> set:
+    """读已产出假设的 question_id 集合（续跑跳过判据）。"""
+    done: set = set()
+    hyp = out_dir / "hypotheses.jsonl"
+    if not hyp.is_file():
+        return done
+    with hyp.open(encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                qid = json.loads(line).get("question_id")
+                if qid:
+                    done.add(str(qid))
+            except json.JSONDecodeError:
+                continue      # 坏行不挡续跑（metrics 侧容忍缺行）
+    return done
+
+
+def append_jsonl(path: Path, obj: Dict[str, Any]) -> None:
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+def run_question(question: Dict[str, Any], store: MemoryStore,
+                 reader: Any, mode: str, k: int) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """单题：灌库 → 检索 → 拼上下文 → reader → (假设行, 检索行)。
+
+    🔴 store 必须是**本题专属**的空库（``make_question_store`` 工厂，用完 close）
+    —— LongMemEval 的检索测量是 per-question 的，num_gold / recall@k 分母 /
+    BM25 的 df 统计都以本题 haystack 为全集，跨题共享库会互相污染。
+    """
+    qid = str(question["question_id"])
+    turns = list(iter_turns(question))
+    store.ingest_turns(turns)
+
+    hits = store.recall(question["question"], k)
+    hit_keys = [h[0] for h in hits]
+    ctx = build_context(hit_keys, store.render_texts(hit_keys), k)
+
+    if mode == "closed-book":
+        ctx = []                      # 对照组：不给检索上下文
+    hypothesis = reader.answer(question["question"], ctx)
+
+    gold_hits = sum(1 for _, _, g in hits if g is True)
+    first_hit_rank = 0                 # 0 = 无命中（0 起 rank 的哨兵见 metrics.py）
+    for i, (_, _, g) in enumerate(hits, start=1):
+        if g is True:
+            first_hit_rank = i
+            break
+    # 金标分母 = 本题 haystack 里 has_answer=true 的轮数（弃权题天然 0 ⇒
+    # recall_at_k=None），与 store 的灌库面严格同源（同走 iter_turns 口径）
+    num_gold = sum(1 for t in turns if t.gold)
+
+    hyp_row = {"question_id": qid, "hypothesis": hypothesis}
+    ret_row = {
+        "question_id": qid,
+        "question_type": str(question.get("question_type", "")),
+        "is_abstention": is_abstention(question),
+        "retrieved": hit_keys,
+        "gold_hits": gold_hits,
+        "num_gold": num_gold,
+        "recall_at_k": (gold_hits / num_gold) if num_gold else None,
+        "first_hit_rank": first_hit_rank,
+        "k": k,
+        "mode": mode,
+    }
+    return hyp_row, ret_row
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="LongMemEval 离线基准 harness")
+    ap.add_argument("--dataset", required=True, help="LongMemEval oracle/s JSON 路径")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="只跑前 N 题（0 = 全部）")
+    ap.add_argument("--reader", choices=["mock", "openai"], default="mock")
+    ap.add_argument("--out", required=True, help="输出目录（两 jsonl 落这里）")
+    ap.add_argument("--mode", choices=["retrieve", "closed-book"], default="retrieve")
+    ap.add_argument("--k", type=int, default=10, help="检索片段数")
+    ap.add_argument("--reader-base-url", dest="reader_base_url", default="",
+                    help="openai 档：chat/completions 基址")
+    ap.add_argument("--reader-model", dest="reader_model", default="",
+                    help="openai 档：模型名")
+    ap.add_argument("--reader-key-file", dest="reader_key_file", default="",
+                    help="openai 档：密钥文件（明文不进命令行）")
+    args = ap.parse_args(argv)
+
+    questions = load_questions(args.dataset)
+    if args.limit and args.limit > 0:
+        questions = questions[: args.limit]
+
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    hyp_path = out_dir / "hypotheses.jsonl"
+    ret_path = out_dir / "retrieval.jsonl"
+    done = load_done_ids(out_dir)
+
+    reader = make_reader(args)
+    n_run = n_skip = n_fail = 0
+    for q in questions:
+        qid = str(q["question_id"])
+        if qid in done:
+            n_skip += 1
+            continue
+        # 评分时钟钉在每题 question_date：检索语义 =
+        # 「若该题在原题日期被问出」；且跨轮跨天可复现
+        qdate = parse_question_date(q.get("question_date", ""))
+        store = make_question_store(
+            scoring_now=qdate or datetime(2024, 1, 1, tzinfo=timezone.utc))
+        try:
+            hyp_row, ret_row = run_question(q, store, reader, args.mode, args.k)
+        except Exception as e:      # noqa: BLE001 — 单题失败记错继续
+            n_fail += 1
+            print(f"[fail] {qid}: {type(e).__name__}: {e}", file=sys.stderr)
+            traceback.print_exc(file=sys.stderr)
+            continue
+        finally:
+            store.close()           # 每题独立临时库，用完即清（零落盘残留）
+        append_jsonl(hyp_path, hyp_row)
+        append_jsonl(ret_path, ret_row)
+        n_run += 1
+
+    print(f"run_bench: dataset={args.dataset} reader={reader.name} mode={args.mode} "
+          f"k={args.k} | 跑通 {n_run} / 跳过(续跑) {n_skip} / 失败 {n_fail} "
+          f"/ 总题 {len(questions)}")
+    print(f"run_bench: 输出 {hyp_path} + {ret_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
