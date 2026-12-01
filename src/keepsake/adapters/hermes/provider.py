@@ -107,6 +107,26 @@ from ...core.embedder import create_embedder, resolve_embedder_api_key
 from ...core.base import BackendUnsupportedError, StorageBase
 # stale 标签机械排除闸的**唯一判据**（2026-11 ks_stale_gate；检索面同函数）。
 from ...core.shared import is_stale_flagged
+# F 形态热注入的聚合真身（ks_inject_f_wire）：纯函数、零 IO，bench F 臂移植件。
+# 🔴 禁止 import scripts/（bench 域，包边界）—— 语义已移植进 core.agg_session。
+from ...core.agg_session import SESSION_TAG_PREFIX, session_interleave
+
+#: 写侧 `sess:<id>` 标签的 id 上限（读侧 `agg_session._SESSION_ID_MAX` 同值，
+#: 防异常会话 id 无限膨胀 tags 串；两边各守各的边，不互相 import 私有量）。
+_SESSION_TAG_ID_MAX = 64
+
+
+def _session_id_for_tag(session_id: Any) -> str:
+    """写侧会话 id 清洗：strip + 截 64 字符；空 ⇒ 空串（不打章）。"""
+    sid = str(session_id or "").strip()
+    return sid[:_SESSION_TAG_ID_MAX]
+
+
+def _session_tag_for(session_id: Any) -> str:
+    """写侧会话标签（``sess:<id>``）：session_id 空 ⇒ 空串（**不加标签**，
+    本机/无会话路径 tags 与基线逐字一致）。"""
+    sid = _session_id_for_tag(session_id)
+    return f"{SESSION_TAG_PREFIX}{sid}" if sid else ""
 from ...core.factory import DEFAULT_BM25_LIMIT, storage_from_config
 from ...core.ops.forgetter import Forgetter
 # 治理收口（2026-10 ks_agent_registry）：身份 / 角色 / 上下文的判定源。
@@ -250,6 +270,127 @@ _DM_SENDER_LIMIT = 3
 #: 进程级缓存 `{"ts": 时刻, "key": 水位}`（照抄 `_CORE_CACHE` 那套模式，不造新机制）。
 #: 水位 = (未读条数, 发件人集合) —— 条数相同但换人发，也是新消息，照样该提醒。
 _DM_HINT_CACHE: Dict[str, Any] = {"ts": 0.0, "key": None}
+
+# ---------------------------------------------------------------------------
+# 热注入装法 F（会话限槽聚合 + 放大池，2026-12 ks_inject_f_wire）
+#
+# 缺省**关死**：缺节 / enabled=false ⇒ prefetch 走既有原路（search 不带
+# limit、不聚合，代码路径字面同路）。开启后：search 带放大池 limit →
+# 剔 core / 剔 excluded（与现状同一过滤次序）→ 会话限槽聚合截到 k_limit →
+# 既有渲染。机制移植自 bench F 臂（agg.SessionAggregator v2，六臂终表
+# 总分 85.1 vs 77.5），真身在 core/agg_session.py（纯函数，零 IO）。
+# ---------------------------------------------------------------------------
+
+#: `injection` 节缺省值 —— enabled=false ⇒ 本节其余键不被使用（关死）。
+_INJECTION_DEFAULTS: Dict[str, Any] = {"enabled": False, "pool": 30, "k_limit": 20}
+
+#: `injection.pool` / `k_limit` 的值域（非法 ⇒ warning + 回落缺省，同 screening）。
+_INJECTION_BOUNDS: Dict[str, Tuple[int, int]] = {"pool": (1, 200), "k_limit": (1, 50)}
+
+#: `injection` 节的进程内缓存 `{配置路径: (指纹, 节)}` —— 指纹口径
+#: (mtime_ns, size)，与 `_CORE_BUDGET_CACHE` / screening 同款：改完 config
+#: 下一轮注入热生效，不重启。同尺寸改值指纹可能不变 ⇒ 写配置的一侧应调
+#: `invalidate_injection_cache()`。
+_INJECTION_CACHE: Dict[str, Any] = {}
+
+#: 放大池第 2 腿（`_final_limit` 临时改值）的并发锁 —— prefetch 可能多线程
+#: 同时调，改-取-还原必须互斥（见 `_fetch_injection_pool` 文档段）。
+_INJECTION_POOL_LOCK = threading.Lock()
+
+
+def _parse_injection_num(value: Any, name: str) -> int:
+    """`injection` 节数值解析：非法/越界 ⇒ warning + 回落缺省（同 screening 口径）。
+
+    键缺省（None）静默回落：没配是正常状态，为它 warning 是刷屏。
+    bool 显式拒（`int(True)` 会悄悄变 1，语义是「配错了」不是「配了 1」）。
+    """
+    default = int(_INJECTION_DEFAULTS[name])
+    lo, hi = _INJECTION_BOUNDS[name]
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        logger.warning("keepsake: injection.%s=%r 非法，回落 %r", name, value, default)
+        return default
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        logger.warning("keepsake: injection.%s=%r 非法，回落 %r", name, value, default)
+        return default
+    if not (lo <= n <= hi):
+        logger.warning("keepsake: injection.%s=%r 越界(%s~%s)，回落 %r",
+                       name, value, lo, hi, default)
+        return default
+    return n
+
+
+def resolve_injection(config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """从 config dict（整份 config.json）解析 `injection` 节（防御性，不抛穿）。
+
+    缺节 / 节不是 dict ⇒ 全缺省（= 关死）；`enabled` 只认真布尔与
+    true/1/yes/on 形态字符串（**非法值回落 false** —— 回落成 true 才是事故）；
+    pool/k_limit 非法或越界 ⇒ warning + 回落缺省（k_limit 上限钳 50）。
+    """
+    raw: Any = None
+    if isinstance(config, dict):
+        raw = config.get("injection")
+    if not isinstance(raw, dict):
+        raw = {}
+    enabled_raw = raw.get("enabled")
+    enabled = _INJECTION_DEFAULTS["enabled"]
+    if enabled_raw is not None:
+        if isinstance(enabled_raw, bool):
+            enabled = enabled_raw
+        elif isinstance(enabled_raw, str) and enabled_raw.strip().lower() in ("true", "1", "yes", "on"):
+            enabled = True
+        elif isinstance(enabled_raw, str) and enabled_raw.strip().lower() in ("false", "0", "no", "off"):
+            enabled = False
+        elif enabled_raw is not None:
+            logger.warning("keepsake: injection.enabled=%r 非法，回落 False（关）", enabled_raw)
+    return {
+        "enabled": enabled,
+        "pool": _parse_injection_num(raw.get("pool"), "pool"),
+        "k_limit": _parse_injection_num(raw.get("k_limit"), "k_limit"),
+    }
+
+
+def load_injection_cfg() -> Dict[str, Any]:
+    """读 config.json 的 `injection` 节（**mtime 热生效**，形态照 screening.load_cfg）。
+
+    * 路径：`config_path()`（`KEEPSAKE_CONFIG` > 默认，与 core 预算同一份）；
+    * 缓存：按 (mtime_ns, size) 指纹命中 ⇒ 不重读不重解析；同尺寸改值指纹
+      可能不变 ⇒ 写配置的一侧应调 `invalidate_injection_cache()`；
+    * 文件不存在 / 坏 JSON ⇒ 按**缺省**（= 关死）走，不抛穿。
+    """
+    path = config_path()
+    key = str(path)
+    try:
+        st = os.stat(path)
+        fp: Optional[Tuple[int, int]] = (getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)),
+                                         st.st_size)
+    except OSError:
+        fp = None
+    hit = _INJECTION_CACHE.get(key)
+    if hit is not None and hit[0] == fp:
+        return hit[1]
+    raw: Dict[str, Any] = {}
+    if fp is not None:
+        try:
+            with open(path) as f:
+                raw = json.load(f) or {}
+        except (json.JSONDecodeError, OSError) as e:
+            logger.warning("keepsake: config 读取失败（%s: %s），injection 按缺省（关）走",
+                           path, e)
+            raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    cfg = resolve_injection(raw)
+    _INJECTION_CACHE[key] = (fp, cfg)
+    return cfg
+
+
+def invalidate_injection_cache() -> None:
+    """丢弃 `injection` 节缓存（改完 config.json 的一侧应调；同尺寸改值指纹不变时靠它）。"""
+    _INJECTION_CACHE.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -1549,11 +1690,20 @@ class KeepsakeProvider(MemoryProvider):
         # 可见范围与 `search()` 同一份口径（2026-10 ks_share_memory）：
         # 本进程是 primary 时不过滤（现状逐字不变），是子代理时按共享集收窄。
         scope = self._visibility_scope()
-        fragments = self._storage.search(
-            query.strip(),
-            tag_filter=self._tag_filter,
-            **self._scope_kwargs(scope),
-        )
+        # F 形态热注入开关（ks_inject_f_wire）：config.json `injection.enabled`，
+        # mtime 热生效。🔴 缺省/关死 ⇒ 下面的 search 调用**逐字保持原样**
+        # （不带 limit kw、不聚合 —— 老代码块不重构不搬移），代码路径与基线
+        # 字面同路；只有 enabled=true 才走 `_fetch_injection_pool` 放大池分支。
+        inject_cfg = load_injection_cfg()
+        if inject_cfg["enabled"]:
+            fragments = self._fetch_injection_pool(query.strip(), scope,
+                                                   inject_cfg["pool"])
+        else:
+            fragments = self._storage.search(
+                query.strip(),
+                tag_filter=self._tag_filter,
+                **self._scope_kwargs(scope),
+            )
         elapsed = _time.time() - start
         # 活动计数：🔴 主脑每轮注入走的是 prefetch 而不是 self.search()
         # （判完 skip 就直调存储层），只挂 search()/get() 时 reads 恒为 0。
@@ -1566,6 +1716,15 @@ class KeepsakeProvider(MemoryProvider):
         # 排除闸只对**主脑侧**生效（ks_exclscope，#133）：本进程不是主脑时
         # 不替主脑剔噪音（主脑自己的上下文由主脑那条出口管）。
         fragments = self._filter_excluded(fragments, is_primary=scope.is_primary)
+
+        # F 形态聚合（ks_inject_f_wire）：**先剔 core/excluded 再聚合截断**。
+        # 次序不能反 —— 聚合是把 k_limit 个槽装给跨会话证据的，若先聚合后剔，
+        # 剔掉的每条都会把装好的槽重新剔空（k_limit 硬槽位白白流失）；先剔
+        # 再聚合，剔剩的条目仍比 k_limit 多（放大池 pool > k_limit 兜底），
+        # 聚合入参与现状检索输出同池（同一过滤次序语义，与基线只差池大小）。
+        if inject_cfg["enabled"]:
+            fragments = session_interleave(
+                fragments, k_final=inject_cfg["k_limit"], pool=inject_cfg["pool"])
 
         # 未读私信提醒：>0 才有一行，=0 什么都不加。
         # （hint 在本方法开头已算好，这里**复用**变量，别再算第二遍 ——
@@ -1611,7 +1770,11 @@ class KeepsakeProvider(MemoryProvider):
         session_id: str = "",
         messages: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
-        """v2（2026-09）：格式闸门 → v2 pipeline 入队 → 兜底 v1 decide() 直存。"""
+        """v2（2026-09）：格式闸门 → v2 pipeline 入队 → 兜底 v1 decide() 直存。
+
+        `session_id`（ks_inject_f_wire）非空 ⇒ 本轮落库条目带 `sess:<id>` 标签
+        （写侧会话章；经 v2 pipeline 的轮在 `_pipeline_session_id` 上随窗落库）。
+        """
         if not self._storage or not user_content or not user_content.strip():
             return
         text = user_content.strip()
@@ -1621,20 +1784,28 @@ class KeepsakeProvider(MemoryProvider):
         pipeline = getattr(self, "_pipeline", None)
         if pipeline is not None and getattr(pipeline, "_llm_fn", None) is not None:
             try:
+                self._pipeline_session_id = _session_id_for_tag(session_id)
                 pipeline.enqueue(text, assistant_content or "")
                 return
             except Exception as e:
                 logger.warning("keepsake: pipeline.enqueue failed (%s); falling back to v1", e)
-        self._v1_store_after_decide(text, decision, existing_meta, "turn_memory", "hermes_agent", "")
+        self._v1_store_after_decide(text, decision, existing_meta, "turn_memory", "hermes_agent", "",
+                                    session_id=session_id)
 
     def _v1_fallback_store(self, user_text: str, category: str = "turn_memory") -> None:
-        """v2 pipeline 失败时的窗口级兜底（与 sync_turn 的 v1 路径同源）。"""
+        """v2 pipeline 失败时的窗口级兜底（与 sync_turn 的 v1 路径同源）。
+
+        ks_inject_f_wire：管线窗口内每条兜底条目沿用入队轮的 `sess:` 标签
+        （`_pipeline_session_id` 由 sync_turn 在入队前记下；窗口内多轮跨会话
+        时取最后一轮 —— 兜底语义本就是「窗口级」的，标签粒度一致）。"""
         if not self._storage or not user_text or not user_text.strip():
             return
         decision, existing_meta = self._gate_decide(user_text.strip(), category)
         if decision.action == "reject":
             return
-        self._v1_store_after_decide(user_text.strip(), decision, existing_meta, category, "pipeline_v2_fallback", "fallback:v1")
+        self._v1_store_after_decide(user_text.strip(), decision, existing_meta, category,
+                                    "pipeline_v2_fallback", "fallback:v1",
+                                    session_id=getattr(self, "_pipeline_session_id", ""))
 
     def _gate_decide(self, text: str, category: str):
         """R1-R7 闸门裁决 + 探测同 hash 既有 meta（v1 与 v2 共享）。"""
@@ -1650,11 +1821,16 @@ class KeepsakeProvider(MemoryProvider):
             logger.warning("keepsake: 既有记忆条目探测失败，R6 去重本次跳过 (%s)", e)
         return decide(text, category, existing_meta, getattr(self, "_gate_cfg", None)), existing_meta
 
-    def _v1_store_after_decide(self, text, decision, existing_meta, category, source, extra_tags) -> None:
+    def _v1_store_after_decide(self, text, decision, existing_meta, category, source, extra_tags,
+                               session_id: str = "") -> None:
         """decide() 之后直存（含 update_state 闭环；v1 与 v2 兜底共享）。
 
         R7 接线：store 路径入库前先 scrub_secrets（仅 store 路径；
         update_state 路径只刷时间戳，按任务书约定不 scrub）。
+
+        `session_id`（ks_inject_f_wire）非空 ⇒ 该轮产出条目的 tags 追加
+        `sess:<session_id>`（写侧打会话章，读侧聚合按它归组；id 截 64 字符防
+        失控）。空 ⇒ 不加，tags 与基线逐字一致（本机/无会话路径零变化）。
         """
         from ...core.ingest_gate import scrub_secrets, update_state_only
         if decision.action == "update_state":
@@ -1669,6 +1845,9 @@ class KeepsakeProvider(MemoryProvider):
             logger.debug("keepsake: scrub_secrets failed in _v1_store_after_decide: %s", e)
         try:
             tags = "conversation" + ("," + extra_tags if extra_tags else "")
+            sess_tag = _session_tag_for(session_id)
+            if sess_tag:
+                tags = f"{tags},{sess_tag}"
             self._storage.store(text=text, tags=tags, category=category, source=source,
                                 fragment_type="memory")
         except Exception as e:
@@ -2145,6 +2324,49 @@ class KeepsakeProvider(MemoryProvider):
             return hits
         return [h for h in hits
                 if not any(_has_tag(h.get("tags", ""), t) for t in tags)]
+
+    def _fetch_injection_pool(self, query: str, scope: "_ReadScope",
+                              pool: int) -> List[Dict[str, Any]]:
+        """F 形态放大池取数（三腿探针，fail-open 降级）—— 只在开关开启时被调。
+
+        🔴 `limit` 不在通用存储契约里（``StorageBase.search`` / 自家 PG、SQLite
+        的 search 都没有这个形参），所以**先看签名再决定怎么放大**：
+
+          1. 实例 ``search`` 有 ``limit`` 形参（假存储/F 测试桩自己加的）
+             ⇒ `search(..., limit=pool)`；
+          2. 实例有 ``_final_limit`` 属性（自家真库：BM25/KNN 融合后的最终
+             截断，真库缺省 5/10 —— 这才是「现状 top_k 太小」的病灶本体）
+             ⇒ 临时调大取数、取完还原（try/finally，异常也还原）；
+          3. 都不认 ⇒ 原样调 `search(...)`（现状池大小），聚合照跑 ——
+             放大没生效不报错，与「开关开了但池没变大」同语义（fail-open）。
+
+        与 `_owner_kwargs` / `_storage_supports_window` 同一条纪律：签名说了算，
+        绝不 try/except 吞 TypeError。
+
+        🔴 第 2 腿的 `_final_limit` 临时改值有并发窗口：prefetch 可能被多线程
+        同时调（web/API 并发轮）。锁内改-取-还原（try/finally 异常也还原），
+        与存储层自身的锁纪律同款；真库 search 内部另有自己的锁，不叠加新锁。
+        """
+        storage = self._storage
+        try:
+            params = inspect.signature(storage.search).parameters
+        except (TypeError, ValueError):       # 签名取不到（内置/C 扩展）⇒ 第 3 腿
+            params = {}
+        if "limit" in params:
+            return list(storage.search(query, tag_filter=self._tag_filter,
+                                       **self._scope_kwargs(scope),
+                                       limit=max(1, int(pool))))
+        final_limit = getattr(storage, "_final_limit", None)
+        if isinstance(final_limit, int):
+            with _INJECTION_POOL_LOCK:
+                storage._final_limit = max(int(pool), final_limit)   # noqa: SLF001
+                try:
+                    return list(storage.search(query, tag_filter=self._tag_filter,
+                                               **self._scope_kwargs(scope)))
+                finally:
+                    storage._final_limit = final_limit
+        return list(storage.search(query, tag_filter=self._tag_filter,
+                                   **self._scope_kwargs(scope)))
 
     def search(self, query: str, *, limit: int = 10,
                caller_agent_id: str = "", caller_role: str = "",
