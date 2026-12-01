@@ -18,7 +18,10 @@ BM25+KNN 混合路，不传 = BM25 单路）+ ``--multihop``（C 形态二轮词
 缺省关 = 单轮与基线逐字节一致；开启时 retrieval 行新增 ``multihop`` 摘要
 字段，sqlite/PG 两臂字段同形）+ ``--agg session``（D 形态会话分组聚合，
 缺省 none = 逐轮平铺与基线逐字节一致；开启时 retrieval 行新增 ``agg`` 摘要
-字段，两臂同形；与 ``--multihop`` 互斥）。DSN 从环境变量 ``KEEPSAKE_PG_DSN`` 读。
+字段，两臂同形；与 ``--multihop`` 互斥）+ ``--gate coverage``（E 形态证据
+充分性闸门，缺省 none = 固定 k 条与基线逐字节一致；开启时 retrieval 行新增
+``gate`` 摘要字段，两臂同形；与 ``--agg`` / ``--multihop`` 互斥）。
+DSN 从环境变量 ``KEEPSAKE_PG_DSN`` 读。
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ from run_bench import build_context, load_done_ids, make_reader
 from backend_pg import make_question_store
 from multihop import MultiHopRecall, trace_summary
 from agg import SessionAggregator, agg_summary
+from evidence_gate import EntityQuery, gate_summary
 
 # ---------------------------------------------------------------------------
 # 上下文拼装复用 run_bench.build_context（同一份实现，两臂同形上下文）
@@ -49,7 +53,8 @@ from agg import SessionAggregator, agg_summary
 def run_question(question: Dict[str, Any], store: Any,
                  reader: Any, mode: str, k: int,
                  multihop: bool = False,
-                 agg: str = "none") -> Tuple[Dict[str, Any], Dict[str, Any]]:
+                 agg: str = "none",
+                 gate: str = "none") -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """单题：灌库 → 检索 → 拼上下文 → reader → (假设行, 检索行)。
 
     与 run_bench.run_question 逐字同口径（金标分母 = 本题 has_answer=true 的
@@ -63,6 +68,10 @@ def run_question(question: Dict[str, Any], store: Any,
     ``agg="session"`` 时 recall 走 SessionAggregator 会话分组聚合（D 形态，
     与 sqlite 臂同一套包装）；retrieval 行多带 ``agg`` 摘要字段。缺省
     "none" ⇒ 与基线逐字节一致。
+
+    ``gate="coverage"`` 时 recall 走 EntityQuery 证据充分性闸门（E 形态，
+    与 sqlite 臂同一套包装）；retrieval 行多带 ``gate`` 摘要字段。缺省
+    "none" ⇒ 与基线逐字节一致。三者互斥（叠加口径未验证）。
     """
     qid = str(question["question_id"])
     turns = list(iter_turns(question))
@@ -70,6 +79,7 @@ def run_question(question: Dict[str, Any], store: Any,
 
     mh_field: Optional[Dict[str, Any]] = None
     agg_field: Optional[Dict[str, Any]] = None
+    gate_field: Optional[Dict[str, Any]] = None
     if multihop:
         hop = MultiHopRecall(store)
         hits, mh_trace = hop.recall(question["question"], k)
@@ -78,6 +88,10 @@ def run_question(question: Dict[str, Any], store: Any,
         aggregator = SessionAggregator(store)
         hits, agg_trace = aggregator.recall(question["question"], k)
         agg_field = agg_summary(agg_trace)
+    elif gate == "coverage":
+        gated = EntityQuery(store)
+        hits, gate_trace = gated.recall(question["question"], k)
+        gate_field = gate_summary(gate_trace)
     else:
         hits = store.recall(question["question"], k)
     hit_keys = [h[0] for h in hits]
@@ -112,6 +126,8 @@ def run_question(question: Dict[str, Any], store: Any,
         ret_row["multihop"] = mh_field
     if agg_field is not None:
         ret_row["agg"] = agg_field
+    if gate_field is not None:
+        ret_row["gate"] = gate_field
     return hyp_row, ret_row
 
 
@@ -146,10 +162,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="D 形态：会话分组聚合（缺省 none = 逐轮平铺，与基线"
                          "逐字节一致；开启时 retrieval 行新增 agg 摘要字段；"
                          "与 --multihop 互斥）")
+    ap.add_argument("--gate", dest="gate", choices=["none", "coverage"], default="none",
+                    help="E 形态：证据充分性闸门（覆盖率信号决定每题装几条，"
+                         "下限 k_min=3、上限 k_max=20；缺省 none = 固定 k 条，"
+                         "与基线逐字节一致；开启时 retrieval 行新增 gate 摘要"
+                         "字段；与 --agg / --multihop 互斥）")
     args = ap.parse_args(argv)
     if args.multihop and args.agg == "session":
         ap.error("--multihop 与 --agg session 互斥（D 形态池名次按单轮 recall "
                  "设计，叠加形态未在基准上验证）")
+    if args.gate == "coverage" and (args.multihop or args.agg == "session"):
+        ap.error("--gate coverage 与 --agg session / --multihop 互斥（E 形态"
+                 "覆盖判据按单轮池名次设计，叠加形态未在基准上验证）")
 
     questions = load_questions(args.dataset)
     if args.limit and args.limit > 0:
@@ -184,7 +208,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             embedder=embedder, dsn=args.dsn)
         try:
             hyp_row, ret_row = run_question(q, store, reader, args.mode, args.k,
-                                            multihop=args.multihop, agg=args.agg)
+                                            multihop=args.multihop, agg=args.agg,
+                                            gate=args.gate)
         except Exception as e:      # noqa: BLE001 — 单题失败记错继续
             n_fail += 1
             print(f"[fail] {qid}: {type(e).__name__}: {e}", file=sys.stderr)
@@ -204,7 +229,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"lme_run_pg: dataset={args.dataset} reader={reader.name} mode={args.mode} "
           f"k={args.k} embed={'on(' + args.embed_model + ')' if embedder else 'off(bm25-only)'} "
           f"multihop={'on' if args.multihop else 'off'} "
-          f"agg={args.agg} "
+          f"agg={args.agg} gate={args.gate} "
           f"| 跑通 {n_run} / 跳过(续跑) {n_skip} / 失败 {n_fail} / 总题 {len(questions)}")
     print(f"lme_run_pg: 输出 {hyp_path} + {ret_path}")
     return 0

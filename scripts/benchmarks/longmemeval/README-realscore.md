@@ -330,3 +330,53 @@ multi-session 的统计，2025-12-01 实测）：
 judge），本仓代码**不构成「已修复」结论** —— 只是把「头部会话垄断槽位」
 这一实测病灶从机制上封掉，离线用例（`tests/test_agg_session.py` 15 例）
 钉住跨会话公平语义。
+## E 形态：证据充分性闸门（evidence-sufficiency gate，每题装几条由覆盖度决定）
+
+**热分不能当条数判据（本轮定案口径）**：六因综合分
+（sim × decay × emotion × feedback × hot × attention）是「记忆热分」，六个
+因子里除 sim 外全与当下输入无关；sim 本身是候选集内 min-max 相对归一 ——
+本批最高分恒 = 1.0，跨查询不可比。这套分数只能回答「同等相关时谁排前」，
+不能回答「本题该装几条」：拿它当预算判据，等于用一个跨查询不可比、且被
+候选集大小反向左右的量去决定装填条数。k20 全量实测 multi-session 60.8→70.7
+证明「该多给」，但固定 20 对简单题是纯浪费（每轮多灌 10 条噪音 + token）。
+
+**覆盖率信号（查询无关归一化的绝对充分性量）**：`evidence_gate.EntityQuery`
+包装任何 `recall(query, k)` store（A/B 两臂通用）——
+`base.recall(query, pool_mul * k_max)`（缺省 60 条池）→ `content_tokens(query)`
+确定性切词（英文按非字母数字切、小写化；中文 2-gram；滤 <2 与纯数字）→
+`reachable` = 问题实词中至少出现在一条候选里的子集（覆盖不到的词不赖窗口
+太小）→ 按池内名次逐条累加文档词集，**首次**达到
+`coverage_target × |reachable|`（缺省 0.9）的条数 = `need` →
+`k_final = clamp(need, k_min, k_max)`（缺省 [3, 20]，再按池实际大小收口），
+结果 = 池前 k_final 条，score/gold 原样透传**不改打分口径**。
+
+**为何跨查询可比**：它只依赖 query↔doc 词面关系，不做任何候选集内归一
+（min-max / RRF / softmax 全没有）——同题换池大小、换库，覆盖度曲线形状
+不变。multi-session 题论据散在多条候选 → 覆盖度爬满需要更多条 → 自动多装；
+单点事实题首 1~2 条凑齐 → 自动少装。multi-session 题的答案轮常改写词面
+（覆盖度按词面统计可能低估需要条数），这正是 `k_min` 兜底与 `k_max` 封顶
+两级护栏存在的原因，也是 trace 里 `coverage_ratio` 逐题落盘的用途。
+
+**旗标用法**：`run_bench.py` / `lme_run_pg.py` 加 `--gate coverage`（缺省
+`none` = 固定 k 条，行为与基线**逐字节一致**——续跑幂等不破）。开启时
+`retrieval.jsonl` 每题行新增 `gate` 摘要字段：`pool_size`（去重后池大小）/
+`need`（覆盖度首次达标名次）/ `k_final`（clamp 后实际装填数）/
+`coverage_ratio`（最终窗口的实际覆盖比例）。诊断口径：`need` 普遍顶到
+`k_max` ⇒ 上限该抬；`k_final == k_min` 且 `coverage_ratio == 1.0` 的题占多数
+⇒ 固定 k 在这些题上确实浪费。**与 B/C/D 互斥**：`--gate coverage` 与
+`--agg session` / `--multihop` 同传 harness 直接报错（E 的覆盖判据按单轮池
+名次设计，叠加口径未验证，不赌）。
+
+**边界行为**：查询切词空（纯标点）⇒ `degenerate=True`、装 k_min 条；
+问题词面在池内一条都覆盖不到（`reachable=0`）⇒ **不是** degenerate，装
+k_min 条（两种退化语义在 trace 里可区分）；store 无 `render_texts` ⇒ 覆盖
+统计无从下手，同 reachable=0 路退化，不报错。
+
+**离线用例**：`tests/test_evidence_gate.py`（20 例，假 store + 真镜像库 +
+端到端 mini 数据集，零网络零 LLM）。缺省旗标回归用基线 commit 原文件对照：
+真数据前 5 题 + mini 3 题输出逐字节一致。
+
+**结论归属（写给未来读这份码的人）**：`--gate coverage` 能否取代固定
+k=20、target/k_min/k_max 缺省值是否合适，**由主脑全量复跑（500 题，对照
+固定 k=10 与 k=20、同 reader/judge 同 limit、看 per_type）裁决** —— 本仓
+代码与 README 只提供机制与诊断字段，不构成结论。
