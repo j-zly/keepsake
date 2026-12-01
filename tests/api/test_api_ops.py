@@ -115,6 +115,11 @@ ALLOWED_POST_PATHS = {
     # 授权档位一条（ks_credential_scopes）：改这把能用的功能，立即生效
     "/api/v1/agents/{agent_id}/credentials/{cred_id}/scopes",
     "/api/v1/agents/{agent_id}/credentials/{cred_id}/revoke",
+    # 单把凭据管理补三条（2026-12 收编同步：enable/rotate/DELETE 上线时白名单没跟上）：
+    # 重启用 / 换发（旧串即废）/ 删除（不可还原）——都能掐断或产出在线钥匙 ⇒ 写面。
+    "/api/v1/agents/{agent_id}/credentials/{cred_id}/enable",
+    "/api/v1/agents/{agent_id}/credentials/{cred_id}/rotate",
+    "/api/v1/agents/{agent_id}/credentials/{cred_id}",
     "/api/v1/agents/{agent_id}",
     # 记忆共享开关一条（ks_share_memory）：只改读可见性，不是治理动作
     "/api/v1/agents/{agent_id}/share",
@@ -556,7 +561,7 @@ def test_审计目录写不进去_写操作fail_closed(storage, audit_dir, backu
 
 # ---------------------------------------------------------------- 只读不回退
 
-def test_写面白名单全量断点_54条业务加4条认证():
+def test_写面白名单全量断点_57条业务加4条认证():
     app = create_app()
     write = {r.path for r in flat_routes(app)
              if getattr(r, "methods", set()) - {"GET", "HEAD", "OPTIONS"}}
@@ -567,8 +572,9 @@ def test_写面白名单全量断点_54条业务加4条认证():
     # scheduler_page_v2 再加三条（定时任务：新建 / 删除 / 立即运行）。
     # 2026-11 ks_contract_zombie_retire 退役两条：screening 旧端点（读面已由
     # /settings/ai/{节} 承担）与 agents 的 POST .../delete 别名（前端只用 DELETE）。
-    assert len(ALLOWED_POST_PATHS) == 58
-    assert len(ALLOWED_POST_PATHS - AUTH_POST_PATHS) == 54
+    # 2026-12 收编同步补三条（单把凭据 enable/rotate/DELETE 上线时没跟上）。
+    assert len(ALLOWED_POST_PATHS) == 61
+    assert len(ALLOWED_POST_PATHS - AUTH_POST_PATHS) == 57
 
 
 def test_P1只读路由未被写面影响(client):
