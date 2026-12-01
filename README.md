@@ -1319,6 +1319,64 @@ with frozen_scoring_now():
 
 Keepsake carries resident memory under the **`core` tag**, making the fragment store the single source of truth for memory. On the Hermes side, `memory.builtin_mode=pointer` means `MEMORY.md` / `USER.md` keep only a pointer — they no longer read, write or inject. Writes go through `on_memory_write()`, which stores the content **verbatim** into `core` (`3a1e43f`).
 
+## 注入装法（F 形态）—— 会话限槽聚合 + 放大池（2026-12 ks_inject_f_wire）
+
+热注入路径（`provider.prefetch`）的可选装法，移植自 LongMemEval 六臂终表冠军
+**F 形态**（bench 实测 c698591 时点，oracle 500 题同 reader/judge：总分
+**85.1** vs 生产现状平铺 **77.5**，multi-session **60.8→83.9**，远超 ±4 噪声
+地板；机制原型 = `scripts/benchmarks/longmemeval/agg.py` v2 限槽轮转，生产
+移植件 = `src/keepsake/core/agg_session.py`，纯函数零 IO 零 LLM）。
+
+### 开关用法
+
+config.json 顶层 `injection` 节（**mtime 热生效**：改完下一轮注入即生效，
+不重启；同尺寸改值指纹可能不变，程序化写配置的一侧调
+`invalidate_injection_cache()`）：
+
+```json
+{ "injection": { "enabled": true, "pool": 30, "k_limit": 20 } }
+```
+
+* `enabled`：缺省/缺节/**false** ⇒ prefetch 走既有原路（search 不带 limit、
+  不聚合 —— 老代码块原样，字面同路）；
+* `pool`：放大池条数（1~200，缺省 30）—— 开启时检索取这么多条候选；
+* `k_limit`：最终注入条数（1~50，缺省 20）—— 聚合装到它或取尽。
+* 非法/越界值 ⇒ WARNING + 回落缺省（`enabled` 非法回落 false —— 回落成
+  true 才是事故）；`k_limit` 上限钳 50。
+
+### 语义
+
+开启后注入管线 = `search(放大池 pool 条)` → **先剔 core / 剔 excluded**
+（与现状同一过滤次序；剔除必须发生在聚合**之前** —— 聚合是把 k_limit 个槽
+装给跨会话证据的，先聚合后剔会把装好的槽重新剔空；放大池 pool > k_limit
+兜底剔完仍够装）→ **会话限槽聚合**（按 `sess:<id>` 标签归组 → 会话排序键
+(组内最好名次, sid 字典序) → 每轮每会话各取
+`cap = max(2, ceil(k_limit/min(n_groups,4)))` 条轮转填充，组内按 `created`
+升序即原始时序）→ 既有渲染（格式一字不动，只改喂给 formatter 的条目集合）。
+
+### 存量数据退化（实测无害）
+
+只有**新写入**的回合条目（`sync_turn` 且 `session_id` 非空）才带 `sess:` 标签
+（id 截 64 字符）。存量条目无标签 ⇒ 聚合时**每条自成伪组**（键 =
+哨兵 + 行 key），组数=条数 ⇒ 自动退化为「池名次序平铺截断」，与关态 top-k
+同序同量 —— 存量库开开关不会更差。无 `session_id` 的写入路径（本机/定时
+任务）零变化，tags 与基线逐字一致。
+
+### 实测依据
+
+六臂对照（LongMemEval oracle 500 题，同 reader/judge）：
+
+| 臂 | 总分 | multi-session |
+|---|---|---|
+| B 平铺（生产现状） | 77.5 | 60.8 |
+| **F 限槽聚合 + 放大池** | **85.1** | **83.9** |
+
+离线用例：`tests/core/test_agg_session.py`（22 例，归组/伪组退化/cap 边界/
+轮转补位/确定性）+ `tests/adapters/test_prefetch_inject.py`（18 例，字面
+同路锁/开态 pool·k_limit 生效/先剔 core/excluded/config 防御/写侧标签）+
+`tests/demo_inject_f.py`（端到端演示，PASS 退出码 0）。基准复跑口径见
+`scripts/benchmarks/longmemeval/README-realscore.md`。
+
 ## License
 
 MIT
