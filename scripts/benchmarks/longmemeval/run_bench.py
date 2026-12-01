@@ -17,6 +17,9 @@
   retrieval.jsonl   每行含 question_id / question_type / retrieved / gold_hits /
                     recall_at_k / first_hit_rank / num_gold / is_abstention
                     （弃权题照跑照记，num_gold=0 是它的天然形态）
+                    带 --multihop 时每行另有 multihop 摘要字段（round2_queries /
+                    round2_hits / round2_share / clues / noop）——缺省关时无此字段，
+                    行形状与基线逐字节一致。
 
 续跑：已出现在输出文件里的 question_id 直接跳过（--limit 计数仍含跳过题）；
 单题任何异常记到 stderr 并继续，不许一条拖垮整轮。
@@ -37,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lme_data import (is_abstention, iter_turns,
                       load_questions, parse_question_date)
 from memory_store import MemoryStore, make_question_store
+from multihop import MultiHopRecall, trace_summary
 
 # ---------------------------------------------------------------------------
 # Reader 两档
@@ -199,18 +203,29 @@ def append_jsonl(path: Path, obj: Dict[str, Any]) -> None:
 
 
 def run_question(question: Dict[str, Any], store: MemoryStore,
-                 reader: Any, mode: str, k: int) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+                 reader: Any, mode: str, k: int,
+                 multihop: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """单题：灌库 → 检索 → 拼上下文 → reader → (假设行, 检索行)。
 
     🔴 store 必须是**本题专属**的空库（``make_question_store`` 工厂，用完 close）
     —— LongMemEval 的检索测量是 per-question 的，num_gold / recall@k 分母 /
     BM25 的 df 统计都以本题 haystack 为全集，跨题共享库会互相污染。
+
+    ``multihop=True`` 时 recall 走 :class:`multihop.MultiHopRecall` 二轮词法
+    聚合（store 被 wrap，灌库/close 面不变）；retrieval 行多带一个 ``multihop``
+    摘要字段。缺省 False ⇒ 走原单轮路，行为与基线逐字节一致。
     """
     qid = str(question["question_id"])
     turns = list(iter_turns(question))
     store.ingest_turns(turns)
 
-    hits = store.recall(question["question"], k)
+    if multihop:
+        hop = MultiHopRecall(store)
+        hits, mh_trace = hop.recall(question["question"], k)
+        mh_field = trace_summary(mh_trace)
+    else:
+        hits = store.recall(question["question"], k)
+        mh_field = None
     hit_keys = [h[0] for h in hits]
     ctx = build_context(hit_keys, store.render_texts(hit_keys), k)
 
@@ -241,6 +256,8 @@ def run_question(question: Dict[str, Any], store: MemoryStore,
         "k": k,
         "mode": mode,
     }
+    if mh_field is not None:
+        ret_row["multihop"] = mh_field
     return hyp_row, ret_row
 
 
@@ -259,6 +276,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="openai 档：模型名")
     ap.add_argument("--reader-key-file", dest="reader_key_file", default="",
                     help="openai 档：密钥文件（明文不进命令行）")
+    ap.add_argument("--multihop", dest="multihop", action="store_true",
+                    default=False,
+                    help="C 形态：二轮词法聚合检索（第一轮命中抽线索改写查询再打"
+                         "一轮，RRF 合并；缺省关 = 单轮，行为与基线逐字节一致）")
     args = ap.parse_args(argv)
 
     questions = load_questions(args.dataset)
@@ -284,7 +305,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         store = make_question_store(
             scoring_now=qdate or datetime(2024, 1, 1, tzinfo=timezone.utc))
         try:
-            hyp_row, ret_row = run_question(q, store, reader, args.mode, args.k)
+            hyp_row, ret_row = run_question(q, store, reader, args.mode, args.k,
+                                            multihop=args.multihop)
         except Exception as e:      # noqa: BLE001 — 单题失败记错继续
             n_fail += 1
             print(f"[fail] {qid}: {type(e).__name__}: {e}", file=sys.stderr)
@@ -297,7 +319,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         n_run += 1
 
     print(f"run_bench: dataset={args.dataset} reader={reader.name} mode={args.mode} "
-          f"k={args.k} | 跑通 {n_run} / 跳过(续跑) {n_skip} / 失败 {n_fail} "
+          f"k={args.k} multihop={'on' if args.multihop else 'off'} "
+          f"| 跑通 {n_run} / 跳过(续跑) {n_skip} / 失败 {n_fail} "
           f"/ 总题 {len(questions)}")
     print(f"run_bench: 输出 {hyp_path} + {ret_path}")
     return 0

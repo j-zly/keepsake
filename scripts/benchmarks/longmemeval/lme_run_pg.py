@@ -14,7 +14,9 @@ run_bench 的「逐题 → 灌库 → 检索 → 拼上下文 → reader → 收
 
 旗标：与 run_bench 相同的一套（--dataset/--limit/--reader/--out/--mode/--k）+
 PG 臂专属三旗标（--embed-base-url/--embed-model/--embed-key-file，传了 =
-BM25+KNN 混合路，不传 = BM25 单路）。DSN 从环境变量 ``KEEPSAKE_PG_DSN`` 读。
+BM25+KNN 混合路，不传 = BM25 单路）+ ``--multihop``（C 形态二轮词法聚合，
+缺省关 = 单轮与基线逐字节一致；开启时 retrieval 行新增 ``multihop`` 摘要
+字段，sqlite/PG 两臂字段同形）。DSN 从环境变量 ``KEEPSAKE_PG_DSN`` 读。
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ from lme_data import (is_abstention, iter_turns,
 # reader 两档复用 run_bench 的实现（MockReader / OpenAIReader / make_reader）
 from run_bench import build_context, load_done_ids, make_reader
 from backend_pg import make_question_store
+from multihop import MultiHopRecall, trace_summary
 
 # ---------------------------------------------------------------------------
 # 上下文拼装复用 run_bench.build_context（同一份实现，两臂同形上下文）
@@ -41,18 +44,29 @@ from backend_pg import make_question_store
 
 
 def run_question(question: Dict[str, Any], store: Any,
-                 reader: Any, mode: str, k: int) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+                 reader: Any, mode: str, k: int,
+                 multihop: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """单题：灌库 → 检索 → 拼上下文 → reader → (假设行, 检索行)。
 
     与 run_bench.run_question 逐字同口径（金标分母 = 本题 has_answer=true 的
     轮数；弃权题照跑照记；recall_at_k 分母 0 ⇒ None）。store 必须是本题专属
     空库（make_question_store 工厂，用完 close）。
+
+    ``multihop=True`` 时 recall 走 MultiHopRecall 二轮词法聚合（与 sqlite 臂
+    同一套包装，wrap 只包检索面、灌库/close 不变）；retrieval 行多带
+    ``multihop`` 摘要字段。缺省 False ⇒ 原单轮路，与基线逐字节一致。
     """
     qid = str(question["question_id"])
     turns = list(iter_turns(question))
     store.ingest_turns(turns)
 
-    hits = store.recall(question["question"], k)
+    if multihop:
+        hop = MultiHopRecall(store)
+        hits, mh_trace = hop.recall(question["question"], k)
+        mh_field = trace_summary(mh_trace)
+    else:
+        hits = store.recall(question["question"], k)
+        mh_field = None
     hit_keys = [h[0] for h in hits]
     ctx = build_context(hit_keys, store.render_texts(hit_keys), k)
 
@@ -81,6 +95,8 @@ def run_question(question: Dict[str, Any], store: Any,
         "k": k,
         "mode": mode,
     }
+    if mh_field is not None:
+        ret_row["multihop"] = mh_field
     return hyp_row, ret_row
 
 
@@ -107,6 +123,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="PG 臂嵌入器：密钥文件（明文不进命令行）")
     ap.add_argument("--dsn", dest="dsn", default="",
                     help="显式 DSN（缺省读环境变量 KEEPSAKE_PG_DSN）")
+    ap.add_argument("--multihop", dest="multihop", action="store_true",
+                    default=False,
+                    help="C 形态：二轮词法聚合检索（缺省关 = 单轮，与基线逐字节"
+                         "一致；开启时 retrieval 行新增 multihop 摘要字段）")
     args = ap.parse_args(argv)
 
     questions = load_questions(args.dataset)
@@ -141,7 +161,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             scoring_now=qdate or datetime(2024, 1, 1, tzinfo=timezone.utc),
             embedder=embedder, dsn=args.dsn)
         try:
-            hyp_row, ret_row = run_question(q, store, reader, args.mode, args.k)
+            hyp_row, ret_row = run_question(q, store, reader, args.mode, args.k,
+                                            multihop=args.multihop)
         except Exception as e:      # noqa: BLE001 — 单题失败记错继续
             n_fail += 1
             print(f"[fail] {qid}: {type(e).__name__}: {e}", file=sys.stderr)
@@ -160,6 +181,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     print(f"lme_run_pg: dataset={args.dataset} reader={reader.name} mode={args.mode} "
           f"k={args.k} embed={'on(' + args.embed_model + ')' if embedder else 'off(bm25-only)'} "
+          f"multihop={'on' if args.multihop else 'off'} "
           f"| 跑通 {n_run} / 跳过(续跑) {n_skip} / 失败 {n_fail} / 总题 {len(questions)}")
     print(f"lme_run_pg: 输出 {hyp_path} + {ret_path}")
     return 0

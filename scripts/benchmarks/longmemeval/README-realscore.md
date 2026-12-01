@@ -184,3 +184,52 @@ python3 scripts/benchmarks/longmemeval/score.py \
   只做管线自证；带真分的 scorecard 必须 `judge-model` 为真实模型名。
   `--reader-mode stub`（mock reader）同理 —— 它返回第一条命中片段前 200
   字符，不是答题器（README.md 偏差清单第 1 条）。
+
+## C 形态：二轮聚合（multihop，查询时扩展）
+
+**机制**：`multihop.MultiHopRecall` 包装任何已实现 `recall(query, k)` 的
+store（A/B 两臂通用），检索从一轮变两轮 —— 第一轮 `recall(question, k1)`
+的命中片段里抽线索（纯词法、零 LLM：四类日期表达式 + 相对词归一 ISO、
+大写多词专名与引号内词、片段高频词对原问题的词频差集，每条线索带来源片段
+序号），按线索组最多 `max_clues` 条扩展查询（原问题 + 线索拼接）逐条
+`recall`，两轮全部命中按 RRF（倒数排名融合，k=60）合并、按 fragment key
+去重、截断 k_final。第一轮零命中直接空返回（不做无谓第二轮，trace 记
+`noop`）；片段渲染文本的 `[Conversation date: …]` 日期头在抽线索前剥掉
+（harness 样板不是内容词）。全程确定性：同输入同输出，无线程/随机因素。
+
+**为什么**：multi-session 类（B 臂总分 77.5% 里只有 60.8% 的最大出血点）
+答案散在 2~5 个会话，单轮 top-10 装不下全部证据；第二问的业界先例
+（SAG-Mem 查询时扩展 / Mnemon 聚合）在同类题能到 90%+ 量级。
+
+**旗标用法**：`run_bench.py` / `lme_run_pg.py` 加 `--multihop`（缺省关，
+关时行为与基线**逐字节一致**——续跑幂等不破）；`run_pipeline.sh` 同名
+透传。开启时 `retrieval.jsonl` 每题行新增 `multihop` 摘要字段：
+`round2_queries`（扩展查询数）/ `round2_hits`（二轮命中总数）/
+`round2_share`（最终列表里二轮来源 key 占比）/ `clues`（入选线索数）/
+`noop`（第一轮空转哨兵）。桥接演示（单轮 miss → multihop hit 的最小
+可复现例）：
+
+```bash
+cd /home/claude_user/keepsake && PYTHONPATH=src \
+  python3 scripts/benchmarks/longmemeval/tests/demo_multihop_bridge.py
+# 证据落盘 /home/claude_user/lme_demo_multihop/bridge_result.json
+```
+
+**与 A/B 臂的关系**：C 形态不是第三条后端臂 —— 它是包在 A（sqlite 镜像）
+或 B（PG）检索面外面的查询时包装，灌库/key 口径/输出形状全部不变；
+`--backend pg --multihop` = B 臂后端 + C 形态包装，可与 `--backend pg`
+（纯 B）同表对照。离线用例在 `tests/test_multihop.py`（13 例，假 store +
+真镜像库，零网络）。
+
+**已知取舍（RRF 稀释）**：二轮命中会挤占最终窗口 —— 合并池变大后，第一轮
+里排名靠后的 key（含部分金标）可能被二轮来源 key 推出 top-k。真数据前 3 题
+烟测实 observation：q1 gold_hits 2→1。诊断靠行内 `multihop.round2_share`：
+占比越高说明二轮越强势；若全量基准显示净增益为负，先调 `max_clues` /
+`k1` 再下结论。
+
+**生产接入前置条件（写给未来读这份码的人）**：本形态目前**只在基准 harness
+里**，主包 `src/` 一律未动。接入生产的门槛：先在 LongMemEval 全量（500 题）
+上证明 multi-session 类净增益为正（对照 `--backend pg` 纯 B 臂、同 reader/
+judge 同 limit），且 RRF 稀释在 per_type 上不伤 single-session 类；否则
+宁可不开。接入点天然在 provider 层 recall 之外包一层（同款
+`MultiHopRecall(store)` 包装），无需改存储层。
