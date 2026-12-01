@@ -59,6 +59,7 @@ from __future__ import annotations
 import inspect
 import logging
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Protocol, Tuple, Union, runtime_checkable
 
 from mcp.server.fastmcp.exceptions import ToolError
@@ -67,7 +68,7 @@ from ..api import audit
 from ..core import screening
 # rev 默认版本号（2026-10 ks_memory_rev_cas）—— 存储层缺列时兜底成 '1'
 from ..core.base import BackendUnsupportedError
-from ..core.shared import DEFAULT_REV, next_rev
+from ..core.shared import DEFAULT_REV, fragment_key_for, next_rev
 from ..govern.messaging import CONTENT_MAX as MESSAGE_CONTENT_MAX, Messaging
 # 待办（2026-10 ks_todo）：存储层 + 口径单点（到期判定、可见性都在那边）。
 from ..govern.todo import (
@@ -139,6 +140,45 @@ EVIDENCE_HINT = (
     "⚠ 证据不足：宁可回答\"查无此忆\"，或换关键词/放宽时间窗重搜"
     "——不要基于低分碎片断言。"
 )
+
+
+# --------------------------------------------------------------------------
+# 写时冲突封边（2026-12 ks_write_conflict_sealing）—— memory_add 的写前探测
+#
+# 治的病：同一代理先后用 memory_add 写**矛盾版本**（口令改了 / IP 迁了 /
+# 口径变了）⇒ 库里留下两条平活真相，检索同时返回、模型读到哪条看运气。
+# 既有件：CAS 改写（memory_update）、tombstone、`superseded_by` 列 + 读侧
+# 过滤（`apply_v2_filters` 第二道）都已上线 —— **唯独缺「写时自动封边」**。
+# 本块补上：add 一条与既有强相似矛盾的新条目时，旧条自动打
+# `superseded_by=新key`（退场但保留，可反悔）。
+#
+# 🔴 **与 CAS / tombstone 的分工**（docstring 同一段，别改岔）：
+#   * memory_update（CAS）= **改同一条**（内容演进，链身延续）；
+#   * tombstone           = **删**（逻辑删，留墓碑可查证）；
+#   * 写时封边            = **新真相取代旧真相**（两条都留，旧条退场可反悔）。
+#
+# 🔴 **探测复用检索形态**（与 memory_search 同一入口）：只比调用方**自己
+#    看得见**的条目 —— 别人名下的不封也不报（可见性同尺，零新增口径）。
+# 🔴 命中的 `_sim`（8bcb407 起检索带归一相似分）就是判级尺子 —— **别再造
+#    第二把**：BM25 是 min-max 归一、KNN 是 1-距离/2，与检索/v2 地板同源。
+# --------------------------------------------------------------------------
+
+#: **强相似线**：`_sim >= 0.60` 算强相似 ⇒ 自动封边（旧条 superseded_by=新key）。
+#: 🔴 **单一事实源**：两个阈值都定义在 tools.py 顶部（不散进各分支），
+#:    后续若接 config 走同一键名（`conflict.strong_sim` / `conflict.weak_sim`）。
+#:    等号归强（`>=`）：边界上宁可靠左多封一条强相似 —— 封边可反悔
+#:    （superseded_by 抹掉即复活），漏封的平行真相却要人肉再清理一次。
+CONFLICT_STRONG_SIM = 0.60
+
+#: **弱相似线**：`CONFLICT_WEAK_SIM <= _sim < CONFLICT_STRONG_SIM` 算弱相似
+#: ⇒ 只进 `conflict_candidates` 报给调用方，**不封边**（改不改人来定）。
+CONFLICT_WEAK_SIM = 0.35
+
+#: 探测检索取正文前多少字符当 query（整段正文当 query 会稀释 BM25 命中）。
+CONFLICT_PROBE_QUERY_CHARS = 200
+
+#: 探测检索的 limit（与任务书同款；top-5 足够覆盖「要被顶掉的那几条」）。
+CONFLICT_PROBE_LIMIT = 5
 
 
 def _evidence_grade(hits: List[Dict[str, Any]], provider: Any) -> str:
@@ -692,9 +732,156 @@ def _idem_record(provider: Any, owner: str, idem_key: str, frag_key: str) -> Non
                        type(e).__name__, e)
 
 
+# --------------------------------------------------------------------------
+# 写时冲突封边（2026-12 ks_write_conflict_sealing）—— 探测与封边实现
+# --------------------------------------------------------------------------
+
+def _conflict_storage_of(provider: Any) -> Any:
+    """从 provider 取存储句柄（封边动作要落 `update_fragment_fields`）。
+
+    🔴 **只认既有属性，不新开访问面**：keepsake 自家 provider 是
+    `_require_storage()` / `_storage`（与 `idem_owner` 等薄方法同一份句柄）；
+    别的 provider 直挂 `storage` 属性也算。都拿不到 ⇒ 返回 None ⇒ 封边降级成
+    「报 error 不封」（新条目照写 —— 主路不受影响）。
+    """
+    for attr in ("_require_storage",):
+        fn = getattr(provider, attr, None)
+        if callable(fn):
+            try:
+                st = fn()
+                if st is not None and callable(getattr(st, "update_fragment_fields", None)):
+                    return st
+            except Exception:       # noqa: BLE001 —— 取不到句柄按无存储处理
+                pass
+    for attr in ("_storage", "storage"):
+        st = getattr(provider, attr, None)
+        if st is not None and callable(getattr(st, "update_fragment_fields", None)):
+            return st
+    return None
+
+
+def _conflict_probe(provider: Any, text: str, *, caller_agent_id: str,
+                    caller_role: str, new_key_base: str
+                    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """写前冲突探测：返回 `(强命中列表, 弱命中列表)`（命中即原始 hit dict）。
+
+    🔴 **与 memory_search 同一入口形态**（同 provider.search + 同 caller 可见性
+    kwargs）—— 只比调用方**自己看得见**的条目，别人名下的不封也不报（可见性
+    同尺：可见性过滤发生在 provider.search 内部，探测侧零新增口径）。
+    🔴 `_sim` 是判级尺子（与检索/v2 地板同源，8bcb407）—— 无 `_sim` 的命中
+    **不兜底**（假 provider / 外部系统给不了相似分 ⇒ 宁可不判也不瞎判）。
+
+    剔除三类（任务书逐字）：
+      * **同哈希**（`new_key_base` 同源）：那是 R6 状态刷新的既有领地 ——
+        同内容重写走存储层自己的版本化/继承语义，不是「矛盾版本」；
+      * **已带 superseded_by**：已退场的旧条不再二次封、也不进 candidates；
+      * **无 `_sim` 或低于检索地板**（`_v2_min_score`，缺省 0.05 —— 与
+        `_evidence_grade` 同一把尺子）：过不了存储层自己地板的命中是噪音。
+    """
+    query = text[:CONFLICT_PROBE_QUERY_CHARS]
+    kwargs: Dict[str, Any] = dict(
+        _caller_kwargs(provider.search, caller_agent_id, caller_role))
+    hits = list(provider.search(query, limit=CONFLICT_PROBE_LIMIT, **kwargs))
+    try:
+        floor = float(getattr(provider, "_v2_min_score", 0.05))
+    except (TypeError, ValueError):
+        floor = 0.05
+    strong: List[Dict[str, Any]] = []
+    weak: List[Dict[str, Any]] = []
+    for h in hits:
+        key = _hit_key(h)
+        if not key:
+            continue
+        # 同哈希（含 `base:<epoch>` 版本化变体）⇒ R6 领地，剔除
+        if key == new_key_base or key.startswith(new_key_base + ":"):
+            continue
+        # 已封边的旧条 ⇒ 不二次封、不报
+        if str(h.get("superseded_by") or ""):
+            continue
+        if "_sim" not in h:
+            continue
+        try:
+            sim = float(h.get("_sim", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if sim < floor:
+            continue
+        if sim >= CONFLICT_STRONG_SIM:
+            strong.append(h)
+        elif sim >= CONFLICT_WEAK_SIM:
+            weak.append(h)
+    return strong, weak
+
+
+def _conflict_seal(storage: Any, old_key: str, new_key: str,
+                   superseded_at: str) -> None:
+    """把旧条封边指向新条（`superseded_by` + `superseded_at`）。
+
+    走 `update_fragment_fields`（base.py:587 既有原语；pg.py 白名单本就含
+    superseded_by / superseded_at）—— **provider / 存储层写路零改动**。
+    时间戳形态与既有封边路径同款（ISO-8601 UTC，`pg.py::supersede_fragment`
+    的 `datetime.now(timezone.utc).isoformat()`），由调用方取新条 `created`
+    传入。失败**原地抛**：上层把每条失败记进 `conflict_seal_errors` 再继续
+    —— 封边是尽力善后，不回滚写入。
+    """
+    ok = bool(storage.update_fragment_fields(
+        old_key, {"superseded_by": new_key, "superseded_at": superseded_at}))
+    if not ok:
+        # 返回 False = 行不在 / 白名单全忽略 / 后端 UPDATE 失败 —— 对调用方
+        # 与抛异常同罪：如实记进 conflict_seal_errors，绝不静默装封成功。
+        raise RuntimeError(f"update_fragment_fields({old_key}) 未生效（返回 False）")
+
+
+def _conflict_seal_after_write(
+    provider: Any, *, strong: List[Dict[str, Any]],
+    weak: List[Dict[str, Any]], new_key: str, new_created: str,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """写入成功后的封边善后：分级 → 封边。返回
+    `(conflict_sealed, conflict_candidates, conflict_seal_errors)`。
+
+    🔴 **探测在写前已完成**（`memory_add` 缺省档写前调 `_conflict_probe`
+    一次，结果 strong/weak 直接传进来）—— 本函数**不再检索**：缺省档
+    `memory_add` 全程只付一次探测检索（v2 修正：写前写后各探一次是多付
+    一次检索的浪费，同一份结果够两处用）。封边用的命中是**写前快照**：
+    写入不改变它们（新条 key=新内容哈希，撞不上旧条），快照仍有效。
+    🔴 封边抛错 ⇒ **不回滚写入**，每条失败记进 `conflict_seal_errors` 再继续。
+    """
+    sealed: List[Dict[str, Any]] = []
+    seal_errors: List[Dict[str, Any]] = []
+    candidates = [
+        {"key": _hit_key(h),
+         "preview": _preview(h.get("content"), 60),
+         "sim": float(h.get("_sim", 0.0) or 0.0)}
+        for h in weak
+    ]
+    if strong:
+        storage = _conflict_storage_of(provider)
+        superseded_at = str(new_created or "") or \
+            datetime.now(timezone.utc).isoformat()
+        for h in strong:
+            old_key = _hit_key(h)
+            if not old_key:
+                continue
+            if storage is None:
+                seal_errors.append({"key": old_key,
+                                    "reason": "provider 无存储句柄，封边不可用"})
+                continue
+            try:
+                _conflict_seal(storage, old_key, new_key, superseded_at)
+            except Exception as e:      # noqa: BLE001 —— 封边失败不回滚写入
+                logger.warning("keepsake MCP: 封边 %s -> %s 失败（写入已落库）: %s: %s",
+                               old_key, new_key, type(e).__name__, e)
+                seal_errors.append({"key": old_key,
+                                    "reason": f"{type(e).__name__}: {e}"})
+                continue
+            sealed.append({"key": old_key,
+                           "preview": _preview(h.get("content"), 60)})
+    return sealed, candidates, seal_errors
+
+
 def memory_add(provider: Any, text: str, tags: str = "",
                caller_agent_id: str = "", caller_role: str = "",
-               idempotency_key: str = "") -> Dict[str, Any]:
+               idempotency_key: str = "", on_conflict: str = "") -> Dict[str, Any]:
     """写入一条记忆并返回它的 key。写层 fail-closed：失败抛错，不谎报成功。
 
     🔴 **「人工显式直写 core」只对 primary 凭据生效**（2026-10 ks_share_tighten
@@ -720,6 +907,42 @@ def memory_add(provider: Any, text: str, tags: str = "",
     ⚠️ **局限（别当互斥锁读）**：幂等表**只在成功落库后**登记 ⇒ 它**不挡并发
     同键请求**（两个并发同键请求最坏**都写**，后到者登记撞唯一键被忽略）。
     它治的是「超时后客户端收不到响应再发同键」这一类**先后**重试。
+
+    🔴 **写时冲突封边**（2026-12 ks_write_conflict_sealing）—— `on_conflict`
+    三档，治「同一代理先后写**矛盾版本**（口令改了 / IP 迁了 / 口径变了）⇒
+    库里两条平活真相」的病。缺省（`""`）**探测开**：写前用正文前 200 字符
+    走一次与 memory_search 同形态的检索（limit=5，同 caller 可见性 —— 别人
+    名下的不封也不报），按检索自带的 `_sim` 归一相似分判级：
+
+      * **强相似**（`_sim >= 0.60`）⇒ 新条目照常写入，**旧条自动封边**
+        （`superseded_by=新key` + `superseded_at`，退场但保留，可反悔 ——
+        抹掉 `superseded_by` 即复活），返回体带
+        `conflict_sealed:[{key, preview(前60字)}]`；
+      * **弱相似**（`0.35 <= _sim < 0.60`）⇒ 只报不封，返回体带
+        `conflict_candidates:[{key, preview, sim}]`（改不改人来定）；
+      * 封边动作失败 ⇒ **不回滚写入**（新条目是主路，封边是尽力善后），
+        返回体带 `conflict_seal_errors:[{key, reason}]`；
+      * 探测检索本身抛错 ⇒ **不挡写**（这是增益探测，不是正确性闸 ——
+        与幂等读的「读败即报」方向相反），返回体带 `conflict_probe_error`。
+
+    三档语义：
+      * `""`（缺省）= 探测开（如上）；
+      * `"none"` = **完全不探测** ⇒ 行为与返回体和加这个参数之前**逐字节
+        一致**（`conflict_sealed` / `conflict_candidates` 两个键都不出现，
+        老调用方零感知）；
+      * `"reject"` = 命中强相似**拒写**，返回
+        `{"error": "conflict", "candidates":[…]}`（**结构化回，不抛 ToolError**
+        —— 与 memory_update 的 conflict 同款语义）；调用方可改走 update
+        （CAS 改同一条），或带 `on_conflict="none"` 强过。
+
+    🔴 **与 CAS / tombstone 的分工**（三件事别混）：
+      * **memory_update（CAS）= 改同一条**：内容演进，key=内容哈希 ⇒ 改正文
+        就是新建版本行 + 旧条转链身，演化链延续；
+      * **tombstone（memory_remove）= 删**：逻辑删留墓碑，可查证「何时删的、
+        当时第几版」，同正文重 add 复活；
+      * **写时封边 = 新真相取代旧真相**：两条**都保留**，旧条退场（检索面
+        经 `superseded_by` 过滤语义不再召回），可反悔 —— 适合「不是改错、
+        是事实变了」的口令/IP/口径换代。
     """
     if not text or not text.strip():
         raise ToolError("text 不能为空")
@@ -727,6 +950,12 @@ def memory_add(provider: Any, text: str, tags: str = "",
     role = str(caller_role or "").strip()
     is_primary = known and role == ROLE_PRIMARY
     idem = str(idempotency_key or "").strip()
+    # 冲突探测档位（2026-12 ks_write_conflict_sealing）："" / "none" / "reject"。
+    # 未知取值按缺省（探测开）走 —— 与既有「flags 收窄成布尔」的口径一致，
+    # 不静默把打错字的调用方变成裸写。
+    probe_mode = str(on_conflict or "").strip()
+    if probe_mode not in ("none", "reject"):
+        probe_mode = ""
     owner = ""
     if idem:
         # 作用域 = 归属代理（与落库打标同一把尺）⇒ A 代理的键命中不了 B 的条目。
@@ -745,6 +974,33 @@ def memory_add(provider: Any, text: str, tags: str = "",
                         "rev": str(frag.get("rev") or DEFAULT_REV),
                         "duplicated": True}
             # 登记的那条已被删 ⇒ **视为未命中** ⇒ 照常重写（并覆盖登记）
+    # ---- 写前冲突探测（2026-12 ks_write_conflict_sealing）----
+    # 位置：幂等键检查**之后**、_add_memory 写入**之前**（任务书钉死的顺序）。
+    # reject 档：命中强相似 ⇒ **不写入**，结构化回 conflict（不抛 ToolError）。
+    if probe_mode in ("", "reject"):
+        try:
+            strong, weak = _conflict_probe(
+                provider, text.strip(),
+                caller_agent_id=caller_agent_id, caller_role=caller_role,
+                new_key_base=fragment_key_for(text.strip()))
+        except Exception as e:      # noqa: BLE001 —— 探测是增益，读败不挡写
+            logger.warning("keepsake MCP: 冲突探测失败（继续照常写入）: %s: %s",
+                           type(e).__name__, e)
+            strong, weak, probe_error = [], [], f"{type(e).__name__}: {e}"
+        else:
+            probe_error = ""
+        if probe_mode == "reject" and strong:
+            return {
+                "error": "conflict",
+                "candidates": [
+                    {"key": _hit_key(h),
+                     "preview": _preview(h.get("content"), 60),
+                     "sim": float(h.get("_sim", 0.0) or 0.0)}
+                    for h in strong
+                ],
+            }
+    else:
+        strong, weak, probe_error = [], [], ""
     key = _add_memory(provider, text.strip(), tags or "",
                       core_direct=is_primary,
                       caller_role=(role if known else None),
@@ -759,14 +1015,46 @@ def memory_add(provider: Any, text: str, tags: str = "",
         logger.debug("keepsake MCP: 取新写入条目的 rev 失败（忽略）: %s", e)
         frag = {}
     rev = str(frag.get("rev") or DEFAULT_REV)
+    # ---- 写后封边善后（2026-12 ks_write_conflict_sealing）----
+    # 缺省（探测开）才走；`none` 档完全不进这段 —— 返回体与基线逐字节一致。
+    # 🔴 探测结果**复用写前那一次**（v2 修正）：strong/weak 传进来直接分级封边，
+    #    这里零检索；探测抛错 ⇒ 不挡写，`conflict_probe_error` 在场。
+    conflict_sealed: List[Dict[str, Any]] = []
+    conflict_candidates: List[Dict[str, Any]] = []
+    conflict_seal_errors: List[Dict[str, Any]] = []
+    if probe_mode == "":
+        # 🔴 superseded_at 取**新条目 created** 的 ISO（任务书钉死）：封边时刻
+        #    与新条目诞生时刻同源，检索/审计按 created 定位「从哪条起换代」。
+        #    库里读不到 created（老 provider / 取数失败）⇒ 退回当前 UTC ISO
+        #    （与 pg.py::supersede_fragment 的既有取法同形态，不自创格式）。
+        sealed, candidates, seal_errors = _conflict_seal_after_write(
+            provider, strong=strong, weak=weak, new_key=key,
+            new_created=str(frag.get("created") or ""))
+        conflict_sealed, conflict_candidates = sealed, candidates
+        conflict_seal_errors = seal_errors
     if not idem:
-        # 空键 ⇒ **逐字保持既有返回形状**（不多 `duplicated` 字段）。
-        return {"key": key, "tags": tags or "", "rev": rev}
-    _idem_record(provider, owner, idem, key)
-    # 幂等路径回**库里的**标签（不是入参回显）—— 这样「首次写入」与
-    # 「重试命中」两次回执**逐字同形**（重复提交能原样回放首次结果）。
-    return {"key": key, "tags": str(frag.get("tags") or tags or ""),
-            "rev": rev, "duplicated": False}
+        # 空键 ⇒ **逐字保持既有返回形状**（不多 `duplicated` 字段）；
+        # 探测开（缺省）时才追加 conflict_* 字段（none 档一个都不出现）。
+        out: Dict[str, Any] = {"key": key, "tags": tags or "", "rev": rev}
+    else:
+        _idem_record(provider, owner, idem, key)
+        # 幂等路径回**库里的**标签（不是入参回显）—— 这样「首次写入」与
+        # 「重试命中」两次回执**逐字同形**（重复提交能原样回放首次结果）。
+        out = {"key": key, "tags": str(frag.get("tags") or tags or ""),
+               "rev": rev, "duplicated": False}
+    if probe_mode == "":
+        # 🔴 只在有内容时给键（非空才出场）：基线调用方的「无冲突 add」
+        #    返回形状保持与加参数之前一致（既有测试钉死了 {key,tags,rev}）；
+        #    命中时字段才在场，探测开与关一眼可辨。
+        if conflict_sealed:
+            out["conflict_sealed"] = conflict_sealed
+        if conflict_candidates:
+            out["conflict_candidates"] = conflict_candidates
+        if conflict_seal_errors:
+            out["conflict_seal_errors"] = conflict_seal_errors
+        if probe_error:
+            out["conflict_probe_error"] = probe_error
+    return out
 
 
 def _add_memory(provider: Any, text: str, tags: str, *,
@@ -1673,14 +1961,22 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
         description="写入一条记忆，返回它的 key。归属按凭据反查出的调用方打"
                     "（写进的是你自己的记忆，别人默认看不见）。"
                     "超时后重试请带同一个 idempotency_key（任意稳定唯一串，如 UUID），"
-                    "重复提交不会落第二条；不传则按原行为写入。",
+                    "重复提交不会落第二条；不传则按原行为写入。"
+                    "on_conflict（可选）：缺省=写前冲突探测——新内容与已有强相似条目"
+                    "（如改口令/迁 IP 后的旧版）矛盾时旧条自动封边退场"
+                    "（返回体 conflict_sealed 列出被顶掉者，可反悔）；"
+                    "弱相似只报不封（conflict_candidates）。"
+                    "on_conflict=\"none\" 关闭探测；\"reject\" 命中强相似时拒写并回 "
+                    "error=conflict + candidates（可改走 memory_update 或带 none 强过）。",
     )
-    def _add(text: str, tags: str = "", idempotency_key: str = "") -> Dict[str, Any]:
+    def _add(text: str, tags: str = "", idempotency_key: str = "",
+             on_conflict: str = "") -> Dict[str, Any]:
         ident = _authorize("memory_add")
         return memory_add(provider, text, tags,
                           caller_agent_id=str(ident.get("agent_id") or ""),
                           caller_role=str(ident.get("role") or ""),
-                          idempotency_key=idempotency_key)
+                          idempotency_key=idempotency_key,
+                          on_conflict=on_conflict)
 
     @server.tool(
         name="memory_update",
