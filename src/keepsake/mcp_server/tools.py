@@ -158,7 +158,11 @@ EVIDENCE_HINT = (
 #   * 写时封边            = **新真相取代旧真相**（两条都留，旧条退场可反悔）。
 #
 # 🔴 **探测复用检索形态**（与 memory_search 同一入口）：只比调用方**自己
-#    看得见**的条目 —— 别人名下的不封也不报（可见性同尺，零新增口径）。
+#    看得见**的条目（可见性过滤在 provider.search 内部，探测侧零新增口径）。
+# 🔴 **封边归属闸**（2026-12-01 ks_seal_owner_gate）：可见性只授过「读」权，
+#    封边实为「改」—— 共享可见的**别人名下**命中照探测、照报告（进
+#    conflict_candidates 附 owner），但**绝不封**：封边只许落在调用方自己
+#    名下的条目（primary / 本机直写直通，判据见 `_can_seal`）。
 # 🔴 命中的 `_sim`（8bcb407 起检索带归一相似分）就是判级尺子 —— **别再造
 #    第二把**：BM25 是 min-max 归一、KNN 是 1-距离/2，与检索/v2 地板同源。
 # --------------------------------------------------------------------------
@@ -766,8 +770,10 @@ def _conflict_probe(provider: Any, text: str, *, caller_agent_id: str,
     """写前冲突探测：返回 `(强命中列表, 弱命中列表)`（命中即原始 hit dict）。
 
     🔴 **与 memory_search 同一入口形态**（同 provider.search + 同 caller 可见性
-    kwargs）—— 只比调用方**自己看得见**的条目，别人名下的不封也不报（可见性
-    同尺：可见性过滤发生在 provider.search 内部，探测侧零新增口径）。
+    kwargs）—— 只比调用方**自己看得见**的条目（可见性过滤发生在
+    provider.search 内部，探测侧零新增口径）。共享可见的别人名下条目会进
+    命中列表，但**封边与否由归属闸另行判定**（`_can_seal`，ks_seal_owner_gate）：
+    可见性只授「读」权，探测只管把相似命中找出来报上去。
     🔴 `_sim` 是判级尺子（与检索/v2 地板同源，8bcb407）—— 无 `_sim` 的命中
     **不兜底**（假 provider / 外部系统给不了相似分 ⇒ 宁可不判也不瞎判）。
 
@@ -813,17 +819,53 @@ def _conflict_probe(provider: Any, text: str, *, caller_agent_id: str,
     return strong, weak
 
 
+def _can_seal(owner: str, caller_agent_id: str, caller_role: str) -> bool:
+    """这个调用方能不能**封边**这条 —— 归属闸判据（2026-12-01 ks_seal_owner_gate）。
+
+    🔴 **封边比读可见性严一格**：「看得见」（含共享开的）≠「能改」。判据：
+      * **primary** 直通（治理面本来就管所有人，与 `_can_remove` 的
+        `_is_primary_caller` 同一把尺 —— 含 caller 空 = 本机直写的兜底）；
+      * **caller 空** = 本机直写路径 ⇒ 按既有进程默认身份处理，**不收紧本机**；
+      * 其余 ⇒ 只有归属 == 自己的（归属由 `fragment_owner` 读 `agent:<id>`
+        归属章 —— ks_owner_stamp 的单一事实源，不造第二把尺）。
+    """
+    caller = str(caller_agent_id or "").strip()
+    if not caller:
+        return True                     # 本机直写：既有进程默认身份路径，不收紧
+    if str(caller_role or "").strip() == ROLE_PRIMARY:
+        return True                     # primary 治理面直通
+    return str(owner or "").strip() == caller
+
+
 def _conflict_seal(storage: Any, old_key: str, new_key: str,
-                   superseded_at: str) -> None:
-    """把旧条封边指向新条（`superseded_by` + `superseded_at`）。
+                   superseded_at: str, *, owner: str = "",
+                   caller_agent_id: str = "", caller_role: str = "") -> None:
+    """把旧条封边指向新条（`superseded_by` + `superseded_at`）——**带归属闸**。
+
+    🔴 **归属闸（2026-12-01 ks_seal_owner_gate）**：封边是把旧条**改**到退场
+    （写 `superseded_by`），可见性规则只授过「读」权 —— 探测范围含共享可见的
+    别人名下条目，若不设闸，B 代理可用一条相似文本 + seal 把 A 名下的旧记忆
+    退场（越权）。故执行前校验归属 == caller；别人名下 ⇒ **原地抛
+    `PermissionError`**（上层把它记进 `conflict_seal_errors` 之外、转进
+    `conflict_candidates` 附 owner —— 见 `_conflict_seal_after_write`）。
+    * 归属判据 = **单一事实源** `govern.visibility::fragment_owner`
+      （条目 `tags` 里的 `agent:<id>` 归属章，ks_owner_stamp 打的标）；
+    * `caller_role="primary"` 直通：primary 是治理面（agent_* 那套批处理治理
+      动作本来就管全库所有代理的条目），封边闸不新增一道比它更严的尺子；
+    * caller 空 = 本机直写路径，按既有进程默认身份处理，**不收紧本机**
+      （与 `_can_remove` 的 `_is_primary_caller` 兜底同一口径）。
 
     走 `update_fragment_fields`（base.py:587 既有原语；pg.py 白名单本就含
     superseded_by / superseded_at）—— **provider / 存储层写路零改动**。
     时间戳形态与既有封边路径同款（ISO-8601 UTC，`pg.py::supersede_fragment`
     的 `datetime.now(timezone.utc).isoformat()`），由调用方取新条 `created`
-    传入。失败**原地抛**：上层把每条失败记进 `conflict_seal_errors` 再继续
-    —— 封边是尽力善后，不回滚写入。
+    传入。归属之外的失败**原地抛**：上层把每条失败记进 `conflict_seal_errors`
+    再继续 —— 封边是尽力善后，不回滚写入。
     """
+    if not _can_seal(owner, caller_agent_id, caller_role):
+        raise PermissionError(
+            f"{old_key} 归 {owner or '（无归属）'} 名下 —— 封边只许落在调用方"
+            "自己名下的条目（他人条目只报不封）")
     ok = bool(storage.update_fragment_fields(
         old_key, {"superseded_by": new_key, "superseded_at": superseded_at}))
     if not ok:
@@ -835,8 +877,9 @@ def _conflict_seal(storage: Any, old_key: str, new_key: str,
 def _conflict_seal_after_write(
     provider: Any, *, strong: List[Dict[str, Any]],
     weak: List[Dict[str, Any]], new_key: str, new_created: str,
+    caller_agent_id: str = "", caller_role: str = "",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """写入成功后的封边善后：分级 → 封边。返回
+    """写入成功后的封边善后：分级 → **归属闸** → 封边。返回
     `(conflict_sealed, conflict_candidates, conflict_seal_errors)`。
 
     🔴 **探测在写前已完成**（`memory_add` 的 `seal` 档写前调 `_conflict_probe`
@@ -844,6 +887,12 @@ def _conflict_seal_after_write(
     `memory_add` 全程只付一次探测检索（v2 修正：写前写后各探一次是多付
     一次检索的浪费，同一份结果够两处用）。封边用的命中是**写前快照**：
     写入不改变它们（新条 key=新内容哈希，撞不上旧条），快照仍有效。
+    🔴 **归属闸（2026-12-01 ks_seal_owner_gate）**：强相似命中逐条验归属
+    （`fragment_owner` 读 `agent:<id>` 章）——**非 caller 名下的不封**
+    （`_conflict_seal` 执行前拦截），转进 `conflict_candidates` 并附
+    `"owner"` 字段（可辨识：owner≠caller 即被闸拦下）；`conflict_sealed`
+    只含真封的。`caller_role="primary"` 直通（治理面本来就管全库）；
+    caller 空 = 本机直写路径不收紧（进程默认身份，既有行为逐字不变）。
     🔴 封边抛错 ⇒ **不回滚写入**，每条失败记进 `conflict_seal_errors` 再继续。
     """
     sealed: List[Dict[str, Any]] = []
@@ -862,12 +911,24 @@ def _conflict_seal_after_write(
             old_key = _hit_key(h)
             if not old_key:
                 continue
+            # 🔴 归属闸先于一切封边动作：别人名下的照报告（candidates 附
+            #    owner），绝不动手（失败路径不进 conflict_seal_errors ——
+            #    那是「想封没封成」，这是「按闸不许封」）。
+            owner = fragment_owner(h.get("tags", ""))
+            if not _can_seal(owner, caller_agent_id, caller_role):
+                candidates.append({"key": old_key,
+                                   "preview": _preview(h.get("content"), 60),
+                                   "sim": float(h.get("_sim", 0.0) or 0.0),
+                                   "owner": str(owner or "")})
+                continue
             if storage is None:
                 seal_errors.append({"key": old_key,
                                     "reason": "provider 无存储句柄，封边不可用"})
                 continue
             try:
-                _conflict_seal(storage, old_key, new_key, superseded_at)
+                _conflict_seal(storage, old_key, new_key, superseded_at,
+                               owner=owner, caller_agent_id=caller_agent_id,
+                               caller_role=caller_role)
             except Exception as e:      # noqa: BLE001 —— 封边失败不回滚写入
                 logger.warning("keepsake MCP: 封边 %s -> %s 失败（写入已落库）: %s: %s",
                                old_key, new_key, type(e).__name__, e)
@@ -911,8 +972,8 @@ def memory_add(provider: Any, text: str, tags: str = "",
     🔴 **写时冲突封边**（2026-12 ks_write_conflict_sealing）—— `on_conflict`
     三档，治「同一代理先后写**矛盾版本**（口令改了 / IP 迁了 / 口径变了）⇒
     库里两条平活真相」的病。显式开 `on_conflict="seal"` 时：写前用正文前 200
-    字符走一次与 memory_search 同形态的检索（limit=5，同 caller 可见性 ——
-    别人名下的不封也不报），按检索自带的 `_sim` 判级：
+    字符走一次与 memory_search 同形态的检索（limit=5，同 caller 可见性），
+    按检索自带的 `_sim` 判级：
 
       * **强相似**（`_sim >= 0.60`）⇒ 新条目照常写入，**旧条自动封边**
         （`superseded_by=新key` + `superseded_at`，退场但保留，可反悔 ——
@@ -924,6 +985,15 @@ def memory_add(provider: Any, text: str, tags: str = "",
         返回体带 `conflict_seal_errors:[{key, reason}]`；
       * 探测检索本身抛错 ⇒ **不挡写**（这是增益探测，不是正确性闸 ——
         与幂等读的「读败即报」方向相反），返回体带 `conflict_probe_error`。
+
+    🔴 **归属闸**（2026-12-01 ks_seal_owner_gate）—— 封边动作只许落在调用方
+    **自己名下**的条目：探测与 memory_search 同可见性（含「共享开了的别人
+    名下」），但可见性只授过「读」权，封边实为「改」—— 不设闸则 B 代理可
+    用一条相似文本 + seal 把 A 名下旧记忆退场。别人名下的相似命中照旧进
+    `conflict_candidates` 且附 `"owner": "<归属代理>"`（owner≠caller 即被
+    闸拦下，可辨识），**绝不封边**；`conflict_sealed` 只含真封的。归属判据
+    = `govern.visibility::fragment_owner` 读条目 `agent:<id>` 归属章
+    （ks_owner_stamp 的单一事实源）。
 
     🔴 **缺省不探测**（`""` / `"none"` 同义）—— 这是**故意**的保守缺省：
     `_sim` 是 min-max 相对归一（raw / 本轮最高 raw），top-1 恒为 1.0、绝对
@@ -939,7 +1009,11 @@ def memory_add(provider: Any, text: str, tags: str = "",
       * `"reject"` = 命中强相似**拒写**，返回
         `{"error": "conflict", "candidates":[…]}`（**结构化回，不抛 ToolError**
         —— 与 memory_update 的 conflict 同款语义）；调用方可改走 update
-        （CAS 改同一条）。
+        （CAS 改同一条）。**reject 档不设归属闸**（2026-12-01
+        ks_seal_owner_gate 记一句为什么不用加）：拒写只影响**调用方自己**
+        写不写这条 —— 它没动库里任何已有条目（旧条原样在），无越权面；
+        而且强相似命中若真是「自己的新版本」，走 memory_update 也会被
+        那边的归属校验挡下，两道闸各司其职。
 
     🔴 **与 CAS / tombstone 的分工**（三件事别混）：
       * **memory_update（CAS）= 改同一条**：内容演进，key=内容哈希 ⇒ 改正文
@@ -1034,7 +1108,8 @@ def memory_add(provider: Any, text: str, tags: str = "",
         #    （与 pg.py::supersede_fragment 的既有取法同形态，不自创格式）。
         sealed, candidates, seal_errors = _conflict_seal_after_write(
             provider, strong=strong, weak=weak, new_key=key,
-            new_created=str(frag.get("created") or ""))
+            new_created=str(frag.get("created") or ""),
+            caller_agent_id=caller_agent_id, caller_role=caller_role)
         conflict_sealed, conflict_candidates = sealed, candidates
         conflict_seal_errors = seal_errors
     if not idem:

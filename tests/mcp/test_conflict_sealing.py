@@ -10,15 +10,27 @@
   5. **边界**：`_sim=0.60` 归强、`0.35` 归弱、`0.3499` 不报；
   6. 已带 `superseded_by` 的旧条不二次封、不进 candidates；
   7. 同哈希命中（含 `base:<epoch>` 变体）不触发封边；
-  8. 可见性：别的代理名下高相似条目不封不报（替身按 caller 过滤模拟）；
+  8. 可见性：别的代理名下高相似条目**不进探测视野**（替身按 caller 过滤模拟）；
   9. 封边抛错 ⇒ 写入成功 + `conflict_seal_errors` 在场；
  10. 探测抛错 ⇒ 写入成功 + `conflict_probe_error` 在场；
  11. **seal 档只探测一次**（r2 修正钉子：写前探测结果直接传给写后封边，
      替身 `search` 计数 == 1）。
 
+归属闸（2026-12-01 ks_seal_owner_gate，第 ⑦ 组）：
+
+ 12. **他人名下强相似**（共享可见，探测看得见）⇒ 不封、进 conflict_candidates
+     且带 `owner`（≠caller 可辨识）；
+ 13. **本人名下照封**（回归：`agent:<caller>` 归属章条目不受闸影响）；
+ 14. **primary 可封他人名下**（治理面直通）；
+ 15. **caller 空（本机直写）行为逐字不变**（含无归属老条目照封 —— 闸不收紧本机）；
+ 16. **reject 档跨归属仍拒**（现语义钉死：拒写无越权面，不加闸）。
+
 替身纪律：`search` 只模拟**可见性过滤**（caller 过滤），**不**模拟
 `superseded_by` 读侧过滤 —— 后者的剔除逻辑是 `_conflict_probe` 的防御性
 双保险（provider.search 不滤时兜底），必须直接被钉住，不能用替身自证。
+归属闸的替身纪律同理：`search` 不模拟「别人名下不可见」之外的任何过滤，
+他人条目**要进探测视野**（共享可见正是缺口原貌），闸的拦截发生在
+`_conflict_seal_after_write` / `_conflict_seal`，替身自证不了它。
 """
 
 from __future__ import annotations
@@ -71,9 +83,12 @@ class _FakeProvider:
         self.search_calls += 1
         out: List[Dict[str, Any]] = []
         for h in self._hits:
-            # 只模拟可见性过滤：条目标了 `_owner` 且不等于 caller ⇒ 看不见。
+            # 可见性过滤（模拟 provider 侧）：条目标了 `_owner`（私有）且
+            # ≠ caller ⇒ 看不见；primary 全量可见。`_owner` 没标的（含
+            # tags 带 `agent:<别人>` 的共享条目）对所有调用方可见 ——
+            # 归属闸要拦的正是这种「看得见但不是你的」。
             owner = str(h.get("_owner") or "")
-            if owner and owner != caller_agent_id:
+            if owner and owner != caller_agent_id and caller_role != "primary":
                 continue
             out.append(dict(h))
         return out[:limit]
@@ -103,13 +118,23 @@ def _boom_search(p: "_FakeProvider") -> None:
 
 
 def _hit(key: str, sim: float, *, content: str = "主脑服务器 IP 是 10.0.0.8",
-         superseded_by: str = "", owner: str = "") -> Dict[str, Any]:
+         superseded_by: str = "", owner: str = "", shared: bool = False
+         ) -> Dict[str, Any]:
+    """造一条探测命中。归属有两个独立维度（刻意分开）：
+    * `tags` 的 `agent:<owner>` 归属章 —— `fragment_owner` 读的**单一事实源**
+      （ks_owner_stamp 的落库形态，归属闸判的是它）；
+    * `_owner` —— 替身 `search` 的**可见性**口径（provider 侧行为模拟）。
+    `shared=True` = 「共享开了的别人名下条目」：tags 带章、对 caller 可见
+    （这正是归属闸要拦的缺口原貌）；缺省（不带 shared）= 私有，替身按
+    可见性过滤隐藏（既有例 ⑧ 的语义）。"""
     h: Dict[str, Any] = {"key": key, "content": content, "tags": "ops",
                          "_combined_score": sim, "_sim": sim}
     if superseded_by:
         h["superseded_by"] = superseded_by
     if owner:
-        h["_owner"] = owner
+        h["tags"] = f"ops,agent:{owner}"
+        if not shared:
+            h["_owner"] = owner
     return h
 
 
@@ -295,3 +320,115 @@ def test_未知档位按缺省不探测():
     assert set(out.keys()) == {"key", "tags", "rev"}, out
     assert p.search_calls == 0, p.search_calls
     assert "superseded_by" not in p._frags["memory:frag:old"], p._frags
+
+
+# ---------------------------------------------------------------------------
+# ⑦ 归属闸（2026-12-01 ks_seal_owner_gate）：封边只许落在调用方自己名下。
+#    可见性只授「读」权 —— 共享可见的别人名下条目**会进探测视野**（替身
+#    保留它，缺口原貌），闸在封边动作前把它拦下：不封、进 candidates 带
+#    owner；primary 治理面直通；caller 空 = 本机路径逐字不变。
+# ---------------------------------------------------------------------------
+
+def test_他人名下强相似不封_进candidates带owner():
+    """共享开的 agent-b 名下旧条（对 agent-a 可见）：agent-a 用相似文本 + seal
+    不能把它退场。缺口原貌 =「看得见但不是你的」。"""
+    p = _FakeProvider([_hit("memory:frag:b", 0.90, owner="agent-b", shared=True)])
+    out = memory_add(p, "主脑服务器 IP 是 10.0.0.9", "ops",
+                     caller_agent_id="agent-a", caller_role="sub",
+                     on_conflict="seal")
+    assert "superseded_by" not in p._frags["memory:frag:b"], out      # 绝不动手
+    cands = out["conflict_candidates"]                                # 照报告
+    assert [c["key"] for c in cands] == ["memory:frag:b"], out
+    assert cands[0]["owner"] == "agent-b", out                        # 可辨识
+    assert cands[0]["sim"] == 0.90, out
+    assert "conflict_sealed" not in out and "conflict_seal_errors" not in out, out
+    assert out["key"] in p._frags, out                                # 新条照常写入
+
+
+def test_本人名下强相似照封_归属闸回归():
+    """归属章 = agent:<caller> 的条目照封（闸只拦别人名下，不误伤自己）。"""
+    p = _FakeProvider([_hit("memory:frag:a", 0.80, owner="agent-a")])
+    out = memory_add(p, "主脑服务器 IP 是 10.0.0.9", "ops",
+                     caller_agent_id="agent-a", caller_role="sub",
+                     on_conflict="seal")
+    assert p._frags["memory:frag:a"]["superseded_by"] == out["key"], (out, p._frags)
+    assert [s["key"] for s in out["conflict_sealed"]] == ["memory:frag:a"], out
+    assert "conflict_candidates" not in out, out
+
+
+def test_primary可封他人名下_治理面直通():
+    """primary 治理面本来就管全库（agent_* 治理动作同口径），封边闸不拦它
+    —— 私有条（对 primary 也可见）直接封。"""
+    p = _FakeProvider([_hit("memory:frag:b", 0.90, owner="agent-b")])
+    out = memory_add(p, "主脑服务器 IP 是 10.0.0.9", "ops",
+                     caller_agent_id="main-brain", caller_role="primary",
+                     on_conflict="seal")
+    assert p._frags["memory:frag:b"]["superseded_by"] == out["key"], (out, p._frags)
+    assert [s["key"] for s in out["conflict_sealed"]] == ["memory:frag:b"], out
+    assert "conflict_candidates" not in out, out
+
+
+def test_caller空_本机路径行为逐字不变():
+    """caller 空 = 本机直写：闸不收紧本机 —— 无归属老条目照封、返回体与基线同形。"""
+    p = _FakeProvider([_hit("memory:frag:old", 0.80)])                # 无归属（tags=ops）
+    out = memory_add(p, "主脑服务器 IP 是 10.0.0.9", "ops", on_conflict="seal")
+    assert set(out.keys()) == {"key", "tags", "rev", "conflict_sealed"}, out
+    assert p._frags["memory:frag:old"]["superseded_by"] == out["key"], (out, p._frags)
+    assert out["conflict_sealed"][0]["key"] == "memory:frag:old", out
+    assert "owner" not in out["conflict_sealed"][0], out
+
+
+def test_caller空_他人名下条目也照封():
+    """🔴 本机直写路径不收紧的回归钉：caller 空 = 进程默认身份，本机进程本就
+    持有全库 —— 库里带 `agent:agent-b` 归属章的条目（对 caller 空的调用可见）
+    照封，返回体不带 owner 字段（与基线逐字同形）。"""
+    p = _FakeProvider([_hit("memory:frag:b", 0.80, owner="agent-b", shared=True)])
+    out = memory_add(p, "主脑服务器 IP 是 10.0.0.9", "ops", on_conflict="seal")
+    assert p._frags["memory:frag:b"]["superseded_by"] == out["key"], (out, p._frags)
+    assert [s["key"] for s in out["conflict_sealed"]] == ["memory:frag:b"], out
+    assert "owner" not in out["conflict_sealed"][0], out
+
+
+def test_reject档_他人名下强相似仍拒写_不加闸():
+    """reject 档跨归属语义钉死：拒写只影响调用方自己写不写 —— 库里旧条没被
+    动，无越权面 ⇒ 不加归属闸（docstring 有记为什么）。共享可见的他人强相似
+    照拒、旧条原样。"""
+    p = _FakeProvider([_hit("memory:frag:b", 0.90, owner="agent-b", shared=True)])
+    out = memory_add(p, "主脑服务器 IP 是 10.0.0.9", "ops",
+                     caller_agent_id="agent-a", caller_role="sub",
+                     on_conflict="reject")
+    assert out["error"] == "conflict", out
+    assert [c["key"] for c in out["candidates"]] == ["memory:frag:b"], out
+    assert "superseded_by" not in p._frags["memory:frag:b"], out      # 旧条没被碰
+    assert fragment_key_for("主脑服务器 IP 是 10.0.0.9") not in p._frags, p._frags
+
+
+def test_缺省档caller身份_零漂移回归():
+    """缺省档（on_conflict="")带 caller 身份的调用也逐字节不变：零探测、
+    无 conflict_* 键、别人的条目没被碰 —— 闸只活在 seal 档里。"""
+    p = _FakeProvider([_hit("memory:frag:b", 0.95, owner="agent-b")])
+    out = memory_add(p, "主脑服务器 IP 是 10.0.0.9", "ops",
+                     caller_agent_id="agent-a", caller_role="sub")
+    assert set(out.keys()) == {"key", "tags", "rev"}, out
+    assert p.search_calls == 0, p.search_calls
+    assert "superseded_by" not in p._frags["memory:frag:b"], p._frags
+
+
+def test_conflict_seal原语_他人名下原地抛PermissionError():
+    """封边原语的 fail-closed 锁（防未来调用方绕过上层预检直调）：
+    他人名下原地抛 PermissionError、存储零改动；本人名下放行。"""
+    import pytest
+
+    from keepsake.mcp_server.tools import _conflict_seal     # noqa: SLF001
+
+    p = _FakeProvider([_hit("memory:frag:b", 0.80, owner="agent-b", shared=True)])
+    st = p._storage
+    with pytest.raises(PermissionError):
+        _conflict_seal(st, "memory:frag:b", "memory:frag:new", _CREATED,
+                       owner="agent-b", caller_agent_id="agent-a",
+                       caller_role="sub")
+    assert "superseded_by" not in p._frags["memory:frag:b"], p._frags
+    # 本人名下放行（回归）
+    _conflict_seal(st, "memory:frag:b", "memory:frag:new", _CREATED,
+                   owner="agent-a", caller_agent_id="agent-a", caller_role="sub")
+    assert p._frags["memory:frag:b"]["superseded_by"] == "memory:frag:new", p._frags
