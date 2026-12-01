@@ -839,8 +839,8 @@ def _conflict_seal_after_write(
     """写入成功后的封边善后：分级 → 封边。返回
     `(conflict_sealed, conflict_candidates, conflict_seal_errors)`。
 
-    🔴 **探测在写前已完成**（`memory_add` 缺省档写前调 `_conflict_probe`
-    一次，结果 strong/weak 直接传进来）—— 本函数**不再检索**：缺省档
+    🔴 **探测在写前已完成**（`memory_add` 的 `seal` 档写前调 `_conflict_probe`
+    一次，结果 strong/weak 直接传进来）—— 本函数**不再检索**：seal 档
     `memory_add` 全程只付一次探测检索（v2 修正：写前写后各探一次是多付
     一次检索的浪费，同一份结果够两处用）。封边用的命中是**写前快照**：
     写入不改变它们（新条 key=新内容哈希，撞不上旧条），快照仍有效。
@@ -910,9 +910,9 @@ def memory_add(provider: Any, text: str, tags: str = "",
 
     🔴 **写时冲突封边**（2026-12 ks_write_conflict_sealing）—— `on_conflict`
     三档，治「同一代理先后写**矛盾版本**（口令改了 / IP 迁了 / 口径变了）⇒
-    库里两条平活真相」的病。缺省（`""`）**探测开**：写前用正文前 200 字符
-    走一次与 memory_search 同形态的检索（limit=5，同 caller 可见性 —— 别人
-    名下的不封也不报），按检索自带的 `_sim` 归一相似分判级：
+    库里两条平活真相」的病。显式开 `on_conflict="seal"` 时：写前用正文前 200
+    字符走一次与 memory_search 同形态的检索（limit=5，同 caller 可见性 ——
+    别人名下的不封也不报），按检索自带的 `_sim` 判级：
 
       * **强相似**（`_sim >= 0.60`）⇒ 新条目照常写入，**旧条自动封边**
         （`superseded_by=新key` + `superseded_at`，退场但保留，可反悔 ——
@@ -925,15 +925,21 @@ def memory_add(provider: Any, text: str, tags: str = "",
       * 探测检索本身抛错 ⇒ **不挡写**（这是增益探测，不是正确性闸 ——
         与幂等读的「读败即报」方向相反），返回体带 `conflict_probe_error`。
 
+    🔴 **缺省不探测**（`""` / `"none"` 同义）—— 这是**故意**的保守缺省：
+    `_sim` 是 min-max 相对归一（raw / 本轮最高 raw），top-1 恒为 1.0、绝对
+    刻度随查询漂移；2026-12-01 在真库上实测，「主脑服务器IP」一条 5 命中里
+    有 3 条 ≥0.60（含一条 156 机器条目、一条工具坑条目，语义上并非矛盾的
+    旧版本）。若缺省就封边，正常 add 会把无关旧条批量退场。故自动封边必须
+    由调用方显式点名，缺省行为与加参数前逐字节一致。
+
     三档语义：
-      * `""`（缺省）= 探测开（如上）；
-      * `"none"` = **完全不探测** ⇒ 行为与返回体和加这个参数之前**逐字节
-        一致**（`conflict_sealed` / `conflict_candidates` 两个键都不出现，
-        老调用方零感知）；
+      * `""` / `"none"`（缺省）= 不探测不封边 ⇒ 返回体与加这个参数之前
+        **逐字节一致**（`conflict_*` 键全部不出现，老调用方零感知）；
+      * `"seal"` = 探测开（如上），强相似自动封边；
       * `"reject"` = 命中强相似**拒写**，返回
         `{"error": "conflict", "candidates":[…]}`（**结构化回，不抛 ToolError**
         —— 与 memory_update 的 conflict 同款语义）；调用方可改走 update
-        （CAS 改同一条），或带 `on_conflict="none"` 强过。
+        （CAS 改同一条）。
 
     🔴 **与 CAS / tombstone 的分工**（三件事别混）：
       * **memory_update（CAS）= 改同一条**：内容演进，key=内容哈希 ⇒ 改正文
@@ -950,12 +956,11 @@ def memory_add(provider: Any, text: str, tags: str = "",
     role = str(caller_role or "").strip()
     is_primary = known and role == ROLE_PRIMARY
     idem = str(idempotency_key or "").strip()
-    # 冲突探测档位（2026-12 ks_write_conflict_sealing）："" / "none" / "reject"。
-    # 未知取值按缺省（探测开）走 —— 与既有「flags 收窄成布尔」的口径一致，
-    # 不静默把打错字的调用方变成裸写。
+    # 冲突探测档位（2026-12 ks_write_conflict_sealing）："none"(缺省) / "seal" / "reject"。
+    # 未知取值按缺省（不探测）走：自动封边会改写别人的旧条，不能靠打错字触发。
     probe_mode = str(on_conflict or "").strip()
-    if probe_mode not in ("none", "reject"):
-        probe_mode = ""
+    if probe_mode not in ("seal", "reject"):
+        probe_mode = "none"
     owner = ""
     if idem:
         # 作用域 = 归属代理（与落库打标同一把尺）⇒ A 代理的键命中不了 B 的条目。
@@ -977,7 +982,7 @@ def memory_add(provider: Any, text: str, tags: str = "",
     # ---- 写前冲突探测（2026-12 ks_write_conflict_sealing）----
     # 位置：幂等键检查**之后**、_add_memory 写入**之前**（任务书钉死的顺序）。
     # reject 档：命中强相似 ⇒ **不写入**，结构化回 conflict（不抛 ToolError）。
-    if probe_mode in ("", "reject"):
+    if probe_mode in ("seal", "reject"):
         try:
             strong, weak = _conflict_probe(
                 provider, text.strip(),
@@ -1016,13 +1021,13 @@ def memory_add(provider: Any, text: str, tags: str = "",
         frag = {}
     rev = str(frag.get("rev") or DEFAULT_REV)
     # ---- 写后封边善后（2026-12 ks_write_conflict_sealing）----
-    # 缺省（探测开）才走；`none` 档完全不进这段 —— 返回体与基线逐字节一致。
+    # 只有 `seal` 档才走；缺省/`reject` 完全不进这段 —— 返回体与基线逐字节一致。
     # 🔴 探测结果**复用写前那一次**（v2 修正）：strong/weak 传进来直接分级封边，
     #    这里零检索；探测抛错 ⇒ 不挡写，`conflict_probe_error` 在场。
     conflict_sealed: List[Dict[str, Any]] = []
     conflict_candidates: List[Dict[str, Any]] = []
     conflict_seal_errors: List[Dict[str, Any]] = []
-    if probe_mode == "":
+    if probe_mode == "seal":
         # 🔴 superseded_at 取**新条目 created** 的 ISO（任务书钉死）：封边时刻
         #    与新条目诞生时刻同源，检索/审计按 created 定位「从哪条起换代」。
         #    库里读不到 created（老 provider / 取数失败）⇒ 退回当前 UTC ISO
@@ -1042,7 +1047,7 @@ def memory_add(provider: Any, text: str, tags: str = "",
         # 「重试命中」两次回执**逐字同形**（重复提交能原样回放首次结果）。
         out = {"key": key, "tags": str(frag.get("tags") or tags or ""),
                "rev": rev, "duplicated": False}
-    if probe_mode == "":
+    if probe_mode == "seal":
         # 🔴 只在有内容时给键（非空才出场）：基线调用方的「无冲突 add」
         #    返回形状保持与加参数之前一致（既有测试钉死了 {key,tags,rev}）；
         #    命中时字段才在场，探测开与关一眼可辨。
@@ -1962,12 +1967,13 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
                     "（写进的是你自己的记忆，别人默认看不见）。"
                     "超时后重试请带同一个 idempotency_key（任意稳定唯一串，如 UUID），"
                     "重复提交不会落第二条；不传则按原行为写入。"
-                    "on_conflict（可选）：缺省=写前冲突探测——新内容与已有强相似条目"
-                    "（如改口令/迁 IP 后的旧版）矛盾时旧条自动封边退场"
-                    "（返回体 conflict_sealed 列出被顶掉者，可反悔）；"
-                    "弱相似只报不封（conflict_candidates）。"
-                    "on_conflict=\"none\" 关闭探测；\"reject\" 命中强相似时拒写并回 "
-                    "error=conflict + candidates（可改走 memory_update 或带 none 强过）。",
+                    "on_conflict（可选，缺省不探测）：\"seal\"=写前冲突探测——新内容与"
+                    "已有强相似条目（如改口令/迁 IP 后的旧版）矛盾时旧条自动封边退场"
+                    "（返回体 conflict_sealed 列出被顶掉者，可反悔；弱相似只报不封"
+                    "conflict_candidates）；\"reject\"=命中强相似时拒写并回 "
+                    "error=conflict + candidates（可改走 memory_update）。"
+                    "⚠️ 相似分是相对归一（top-1 恒为 1.0），seal 会批量退场同主题旧条，"
+                    "只在对「这是同一事实的新版本」有把握时用。",
     )
     def _add(text: str, tags: str = "", idempotency_key: str = "",
              on_conflict: str = "") -> Dict[str, Any]:

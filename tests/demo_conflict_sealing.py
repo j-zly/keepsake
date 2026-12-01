@@ -138,10 +138,10 @@ def main() -> int:
         # ① 矛盾版本：A 写入 → B（强相似）写入 ⇒ A 自动封边
         # ------------------------------------------------------------------
         print("① 矛盾版本自动封边")
-        a = memory_add(p, "主脑服务器 IP 是 10.0.0.8", "ops")
+        a = memory_add(p, "主脑服务器 IP 是 10.0.0.8", "ops", on_conflict="seal")
         _check("A 首次写入（无冲突，返回无 conflict_* 键）",
                set(a.keys()) == {"key", "tags", "rev"}, repr(a))
-        b = memory_add(p, "主脑服务器 IP 是 10.0.0.9", "ops")
+        b = memory_add(p, "主脑服务器 IP 是 10.0.0.9", "ops", on_conflict="seal")
         _check("B 写入带 conflict_sealed",
                [s["key"] for s in b.get("conflict_sealed", [])] == [a["key"]],
                repr(b))
@@ -186,7 +186,7 @@ def main() -> int:
         _check("G4 预置：两条不相似文本不构成冲突",
                _tokens("主脑服务器 IP 是 10.0.0.8") &
                _tokens("今天晚饭吃了番茄炖牛腩") == set())
-        g4_default = memory_add(g4_p, "主脑服务器 IP 是 10.0.0.8", "")
+        g4_default = memory_add(g4_p, "主脑服务器 IP 是 10.0.0.8", "", on_conflict="seal")
         g4_none = memory_add(g4_p, "今天晚饭吃了番茄炖牛腩", "", on_conflict="none")
         g4_ok = (set(g4_default.keys()) == {"key", "tags", "rev"}
                  and set(g4_none.keys()) == {"key", "tags", "rev"})
