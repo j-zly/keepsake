@@ -598,6 +598,31 @@ class MemoryStore:
         """
         return {k: self._text_of_key[k] for k in keys if k in self._text_of_key}
 
+    def session_of(self, keys: List[str]) -> Dict[str, str]:
+        """{frag_key: session_id} —— D 形态（agg.SessionAggregator）的键→会话映射。
+
+        数据载体是灌库时登记的内存对照表 ``_turn_of_key``（ingest_turns 本来就
+        把 ``(session_id, session_turn_no)`` 记在对照表里，本任务零 schema 变化、
+        不动 tags 流 —— tags 进 FTS 索引，追加会话词面会改变 avgdl/BM25 排序，
+        破坏「缺省与基线逐字节一致」）。查不到的键不在返回映射里（agg 侧归
+        pseudo-session 兜底），老数据形状 / 未灌键不报错。
+        """
+        out: Dict[str, str] = {}
+        for k in keys:
+            tid = self._turn_of_key.get(k)
+            if tid is not None:
+                out[k] = tid[0]
+        return out
+
+    def turn_no_of(self, keys: List[str]) -> Dict[str, int]:
+        """{frag_key: session_turn_no} —— 聚合填充的「会话内原始轮次顺序」来源。"""
+        out: Dict[str, int] = {}
+        for k in keys:
+            tid = self._turn_of_key.get(k)
+            if tid is not None:
+                out[k] = tid[1]
+        return out
+
     def gold_index(self) -> Dict[Tuple[str, int], str]:
         """金标轮对照表 ``{(session_id, session_turn_no): frag_key}``（只读视图）。"""
         return dict(self._gold_keys)

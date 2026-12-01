@@ -233,3 +233,60 @@ cd /home/claude_user/keepsake && PYTHONPATH=src \
 judge 同 limit），且 RRF 稀释在 per_type 上不伤 single-session 类；否则
 宁可不开。接入点天然在 provider 层 recall 之外包一层（同款
 `MultiHopRecall(store)` 包装），无需改存储层。
+
+## D 形态：会话聚合（session aggregation，零 LLM 的池重排）
+
+**机制**：`agg.SessionAggregator` 包装任何已实现 `recall(query, k)` +
+`session_of(keys)` 的 store（A/B 两臂通用），不做第二轮检索，而是把
+**放大候选池**按「证据属于同一会话」归组重排 —— `base.recall(query,
+k1_pool_mul * k_final)`（缺省 3 倍放大，池 = 30）→ 按 session_id 归组 →
+会话排序键 = (组内最好名次, session_id 字典序) → 依序整会话填充（会话内按
+`turn_no_of` 的原始轮次序；缺轮次元数据退回池名次序）→ 末组装不下整组时按
+组内名次序装到满为止。输出形状与 `recall` 契约完全一致 `[(key, score, gold)]`
+（score/gold 原样取自池内该键，不改打分口径），另返回 trace
+`{pool_size, n_sessions, sessions_kept, evicted_partial}`。全程确定性：同输入
+同输出，无线程/随机因素，零 LLM 零网络零新依赖。
+
+**与 C 形态的差异**：C（multihop）是把多查询名次 RRF 揉进一个窗口，池名次
+语义已变；D 的池名次按单轮 `recall` 设计 —— **两者互斥**，`--multihop` 与
+`--agg session` 同传 harness 直接报错（叠加口径未在基准上验证过，不赌）。
+
+**为什么**：multi-session 类（B 臂总分 77.5% 里只有 60.8% 的最大出血点）
+答案轮散在 2~5 个会话，逐轮平铺 top-10 经常装不下全部证据。D 不扩展查询，
+而是赌「同一会话的轮次倾向同进同出」—— 会话内最好名次够高，整组搭车进窗，
+reader 一次看到一个完整故事（会话内时序保序）而不是碎片拼盘。
+
+**旗标用法**：`run_bench.py` / `lme_run_pg.py` 加 `--agg session`（缺省
+`none` = 现行为**逐字节一致**——续跑幂等不破）。开启时 `retrieval.jsonl`
+每题行新增 `agg` 摘要字段：`pool_size`（去重后池大小）/ `n_sessions`（组数）/
+`sessions_kept`（进窗会话数）/ `evicted_partial`（末组截掉的轮数）。诊断口径：
+`evicted_partial` 高 ⇒ 池放大倍数或 k_final 需要调；`n_sessions` 接近
+`pool_size` ⇒ 该题语料会话粒度细，聚合收益有限。
+
+**store 侧最小配合（基准专用扩展）**：`memory_store.MemoryStore` /
+`backend_pg.PGQuestionStore` 各加 `session_of(keys) -> {key: session_id}` 与
+`turn_no_of(keys)`（读灌库时的内存对照表，**零 schema 变化**、不动 tags 流）。
+数据集自带 `haystack_session_ids`，两臂都有真会话标签；**旧库无 session 标签
+时退化为 1 的兜底** —— 键查不到会话 ⇒ 归 pseudo-session（每键一组），行为
+退化为放大池截断（与平铺 top-k 同序），不聚合但不报错。这是基准 harness 的
+评测专用接口，主包 `src/` 零改动；生产化需先在存储层落会话归属（不在本形态
+范围内）。
+
+**离线用例**：`tests/test_agg_session.py`（9 例，假 store + 真镜像库，零网络）。
+黄金场景（真镜像库）：答案 4 轮分属 4 个会话、平铺 top-10 只装进 3 轮 →
+聚合后 4 轮全进（`sessions_kept=5, evicted_partial=1`）。
+
+**已知取舍**：① 整会话填充会**挤占窗口**——高名次会话的 filler 轮可能把
+低名次会话的金标轮推出 top-k（与 C 的 RRF 稀释同源的预算问题），真跑对照
+必须看 per_type：若 single-session 类净增益为负，先调 `k1_pool_mul` 再下结论。
+② 无 session 元数据的旧库退化行为 = 放大池截断，与平铺同序（池名次序不乱），
+只是白读了 2 倍池。③ 会话排序键的次键是 session_id 字典序，LongMemEval 的
+session id 形如 `	answer_0`/`ts_315`，字典序不携带时序语义 —— 排序主键
+（最好名次）才是有效信号，次键只为全序确定性。
+
+**生产接入前置条件（同 C 形态门槛）**：本形态目前**只在基准 harness 里**，
+主包 `src/` 一律未动。接入门槛：LongMemEval 全量（500 题）上 multi-session
+类净增益为正（对照 `--backend pg` 纯 B 臂、同 reader/judge 同 limit），且
+窗口挤占在 per_type 上不伤 single-session 类；否则宁可不开。接入点与 C 同款
+——provider 层 recall 之外包一层（`SessionAggregator(store)`），另需存储层
+落 `session_of` 映射（生产库目前没有会话归属列）。

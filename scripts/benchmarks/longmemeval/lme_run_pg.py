@@ -16,7 +16,9 @@ run_bench 的「逐题 → 灌库 → 检索 → 拼上下文 → reader → 收
 PG 臂专属三旗标（--embed-base-url/--embed-model/--embed-key-file，传了 =
 BM25+KNN 混合路，不传 = BM25 单路）+ ``--multihop``（C 形态二轮词法聚合，
 缺省关 = 单轮与基线逐字节一致；开启时 retrieval 行新增 ``multihop`` 摘要
-字段，sqlite/PG 两臂字段同形）。DSN 从环境变量 ``KEEPSAKE_PG_DSN`` 读。
+字段，sqlite/PG 两臂字段同形）+ ``--agg session``（D 形态会话分组聚合，
+缺省 none = 逐轮平铺与基线逐字节一致；开启时 retrieval 行新增 ``agg`` 摘要
+字段，两臂同形；与 ``--multihop`` 互斥）。DSN 从环境变量 ``KEEPSAKE_PG_DSN`` 读。
 """
 
 from __future__ import annotations
@@ -37,6 +39,7 @@ from lme_data import (is_abstention, iter_turns,
 from run_bench import build_context, load_done_ids, make_reader
 from backend_pg import make_question_store
 from multihop import MultiHopRecall, trace_summary
+from agg import SessionAggregator, agg_summary
 
 # ---------------------------------------------------------------------------
 # 上下文拼装复用 run_bench.build_context（同一份实现，两臂同形上下文）
@@ -45,7 +48,8 @@ from multihop import MultiHopRecall, trace_summary
 
 def run_question(question: Dict[str, Any], store: Any,
                  reader: Any, mode: str, k: int,
-                 multihop: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+                 multihop: bool = False,
+                 agg: str = "none") -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """单题：灌库 → 检索 → 拼上下文 → reader → (假设行, 检索行)。
 
     与 run_bench.run_question 逐字同口径（金标分母 = 本题 has_answer=true 的
@@ -55,18 +59,27 @@ def run_question(question: Dict[str, Any], store: Any,
     ``multihop=True`` 时 recall 走 MultiHopRecall 二轮词法聚合（与 sqlite 臂
     同一套包装，wrap 只包检索面、灌库/close 不变）；retrieval 行多带
     ``multihop`` 摘要字段。缺省 False ⇒ 原单轮路，与基线逐字节一致。
+
+    ``agg="session"`` 时 recall 走 SessionAggregator 会话分组聚合（D 形态，
+    与 sqlite 臂同一套包装）；retrieval 行多带 ``agg`` 摘要字段。缺省
+    "none" ⇒ 与基线逐字节一致。
     """
     qid = str(question["question_id"])
     turns = list(iter_turns(question))
     store.ingest_turns(turns)
 
+    mh_field: Optional[Dict[str, Any]] = None
+    agg_field: Optional[Dict[str, Any]] = None
     if multihop:
         hop = MultiHopRecall(store)
         hits, mh_trace = hop.recall(question["question"], k)
         mh_field = trace_summary(mh_trace)
+    elif agg == "session":
+        aggregator = SessionAggregator(store)
+        hits, agg_trace = aggregator.recall(question["question"], k)
+        agg_field = agg_summary(agg_trace)
     else:
         hits = store.recall(question["question"], k)
-        mh_field = None
     hit_keys = [h[0] for h in hits]
     ctx = build_context(hit_keys, store.render_texts(hit_keys), k)
 
@@ -97,6 +110,8 @@ def run_question(question: Dict[str, Any], store: Any,
     }
     if mh_field is not None:
         ret_row["multihop"] = mh_field
+    if agg_field is not None:
+        ret_row["agg"] = agg_field
     return hyp_row, ret_row
 
 
@@ -127,7 +142,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                     default=False,
                     help="C 形态：二轮词法聚合检索（缺省关 = 单轮，与基线逐字节"
                          "一致；开启时 retrieval 行新增 multihop 摘要字段）")
+    ap.add_argument("--agg", dest="agg", choices=["none", "session"], default="none",
+                    help="D 形态：会话分组聚合（缺省 none = 逐轮平铺，与基线"
+                         "逐字节一致；开启时 retrieval 行新增 agg 摘要字段；"
+                         "与 --multihop 互斥）")
     args = ap.parse_args(argv)
+    if args.multihop and args.agg == "session":
+        ap.error("--multihop 与 --agg session 互斥（D 形态池名次按单轮 recall "
+                 "设计，叠加形态未在基准上验证）")
 
     questions = load_questions(args.dataset)
     if args.limit and args.limit > 0:
@@ -162,7 +184,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             embedder=embedder, dsn=args.dsn)
         try:
             hyp_row, ret_row = run_question(q, store, reader, args.mode, args.k,
-                                            multihop=args.multihop)
+                                            multihop=args.multihop, agg=args.agg)
         except Exception as e:      # noqa: BLE001 — 单题失败记错继续
             n_fail += 1
             print(f"[fail] {qid}: {type(e).__name__}: {e}", file=sys.stderr)
@@ -182,6 +204,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"lme_run_pg: dataset={args.dataset} reader={reader.name} mode={args.mode} "
           f"k={args.k} embed={'on(' + args.embed_model + ')' if embedder else 'off(bm25-only)'} "
           f"multihop={'on' if args.multihop else 'off'} "
+          f"agg={args.agg} "
           f"| 跑通 {n_run} / 跳过(续跑) {n_skip} / 失败 {n_fail} / 总题 {len(questions)}")
     print(f"lme_run_pg: 输出 {hyp_path} + {ret_path}")
     return 0
