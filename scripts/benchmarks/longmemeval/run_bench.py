@@ -22,8 +22,11 @@
                     行形状与基线逐字节一致。
                     带 --agg session 时每行另有 agg 摘要字段（pool_size /
                     n_sessions / sessions_kept / evicted_partial）——缺省 none
-                    时无此字段，行形状与基线逐字节一致。--agg 与 --multihop
-                    互斥（D 形态池名次按单轮 recall 设计，叠加未验证）。
+                    时无此字段，行形状与基线逐字节一致。
+                    带 --gate coverage 时每行另有 gate 摘要字段（pool_size /
+                    need / k_final / coverage_ratio）——缺省 none 时无此字段，
+                    行形状与基线逐字节一致。--gate 与 --agg / --multihop
+                    三者互斥（叠加口径未在基准上验证过）。
 
 续跑：已出现在输出文件里的 question_id 直接跳过（--limit 计数仍含跳过题）；
 单题任何异常记到 stderr 并继续，不许一条拖垮整轮。
@@ -46,6 +49,7 @@ from lme_data import (is_abstention, iter_turns,
 from memory_store import MemoryStore, make_question_store
 from multihop import MultiHopRecall, trace_summary
 from agg import SessionAggregator, agg_summary
+from evidence_gate import EntityQuery, gate_summary
 
 # ---------------------------------------------------------------------------
 # Reader 两档
@@ -210,7 +214,8 @@ def append_jsonl(path: Path, obj: Dict[str, Any]) -> None:
 def run_question(question: Dict[str, Any], store: MemoryStore,
                  reader: Any, mode: str, k: int,
                  multihop: bool = False,
-                 agg: str = "none") -> Tuple[Dict[str, Any], Dict[str, Any]]:
+                 agg: str = "none",
+                 gate: str = "none") -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """单题：灌库 → 检索 → 拼上下文 → reader → (假设行, 检索行)。
 
     🔴 store 必须是**本题专属**的空库（``make_question_store`` 工厂，用完 close）
@@ -224,6 +229,11 @@ def run_question(question: Dict[str, Any], store: MemoryStore,
     ``agg="session"`` 时 recall 走 :class:`agg.SessionAggregator` 会话分组聚合
     （D 形态，store 被 wrap，灌库/close 面不变）；retrieval 行多带一个 ``agg``
     摘要字段。缺省 "none" ⇒ 与基线逐字节一致。
+
+    ``gate="coverage"`` 时 recall 走 :class:`evidence_gate.EntityQuery` 证据
+    充分性闸门（E 形态，store 被 wrap，灌库/close 面不变）；retrieval 行多带
+    一个 ``gate`` 摘要字段。缺省 "none" ⇒ 与基线逐字节一致。
+    三者互斥：叠加口径未在基准上验证过，harness 入口直接报错。
     """
     qid = str(question["question_id"])
     turns = list(iter_turns(question))
@@ -231,6 +241,7 @@ def run_question(question: Dict[str, Any], store: MemoryStore,
 
     mh_field: Optional[Dict[str, Any]] = None
     agg_field: Optional[Dict[str, Any]] = None
+    gate_field: Optional[Dict[str, Any]] = None
     if multihop:
         hop = MultiHopRecall(store)
         hits, mh_trace = hop.recall(question["question"], k)
@@ -239,6 +250,10 @@ def run_question(question: Dict[str, Any], store: MemoryStore,
         aggregator = SessionAggregator(store)
         hits, agg_trace = aggregator.recall(question["question"], k)
         agg_field = agg_summary(agg_trace)
+    elif gate == "coverage":
+        gated = EntityQuery(store)
+        hits, gate_trace = gated.recall(question["question"], k)
+        gate_field = gate_summary(gate_trace)
     else:
         hits = store.recall(question["question"], k)
     hit_keys = [h[0] for h in hits]
@@ -275,6 +290,8 @@ def run_question(question: Dict[str, Any], store: MemoryStore,
         ret_row["multihop"] = mh_field
     if agg_field is not None:
         ret_row["agg"] = agg_field
+    if gate_field is not None:
+        ret_row["gate"] = gate_field
     return hyp_row, ret_row
 
 
@@ -301,10 +318,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="D 形态：会话分组聚合（候选池放大按会话归组填充；"
                          "缺省 none = 逐轮平铺，行为与基线逐字节一致；"
                          "与 --multihop 互斥）")
+    ap.add_argument("--gate", dest="gate", choices=["none", "coverage"], default="none",
+                    help="E 形态：证据充分性闸门（覆盖率信号决定每题装几条，"
+                         "下限 k_min=3、上限 k_max=20；缺省 none = 固定 k 条，"
+                         "行为与基线逐字节一致；与 --agg / --multihop 互斥）")
     args = ap.parse_args(argv)
     if args.multihop and args.agg == "session":
         ap.error("--multihop 与 --agg session 互斥（D 形态池名次按单轮 recall "
                  "设计，叠加形态未在基准上验证）")
+    if args.gate == "coverage" and (args.multihop or args.agg == "session"):
+        ap.error("--gate coverage 与 --agg session / --multihop 互斥（E 形态"
+                 "覆盖判据按单轮池名次设计，叠加形态未在基准上验证）")
 
     questions = load_questions(args.dataset)
     if args.limit and args.limit > 0:
@@ -330,7 +354,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             scoring_now=qdate or datetime(2024, 1, 1, tzinfo=timezone.utc))
         try:
             hyp_row, ret_row = run_question(q, store, reader, args.mode, args.k,
-                                            multihop=args.multihop, agg=args.agg)
+                                            multihop=args.multihop, agg=args.agg,
+                                            gate=args.gate)
         except Exception as e:      # noqa: BLE001 — 单题失败记错继续
             n_fail += 1
             print(f"[fail] {qid}: {type(e).__name__}: {e}", file=sys.stderr)
@@ -344,7 +369,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     print(f"run_bench: dataset={args.dataset} reader={reader.name} mode={args.mode} "
           f"k={args.k} multihop={'on' if args.multihop else 'off'} "
-          f"agg={args.agg} "
+          f"agg={args.agg} gate={args.gate} "
           f"| 跑通 {n_run} / 跳过(续跑) {n_skip} / 失败 {n_fail} "
           f"/ 总题 {len(questions)}")
     print(f"run_bench: 输出 {hyp_path} + {ret_path}")
