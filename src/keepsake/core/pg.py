@@ -104,6 +104,7 @@ from .base import (
     fire_hits,
     idem_cutoff_iso,
     idem_now_iso,
+    normalize_time_bound,
     tombstone_now_iso,
 )
 from .shared import (          # 与 Redis 共用的检索后处理（同一批函数对象）
@@ -1898,6 +1899,8 @@ class PgStorage(StorageBase):
         agent_id: str,
         is_primary: Optional[bool],
         visible_agents: Optional[Iterable[str]] = None,
+        since: str = "",
+        until: str = "",
     ) -> tuple:
         """检索 WHERE 片段（标签 + agent 隔离），语义逐条对齐 Redis 侧。
 
@@ -1913,6 +1916,16 @@ class PgStorage(StorageBase):
         `tag_filter` 非空时召回恒 0、非主脑的 agent 隔离恒 0（实测见
         /tmp/ks_tag_pre.txt）。多标签此前还被拼成**一个** `strpos(…, p1 || p2)`
         的相邻子串（要求库里出现 `|a,b|` 这种连续形态），一并改成 OR 并集。
+
+        `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，
+        `created >= since AND created < until`（闭开区间）。🔴 边界值经
+        `normalize_time_bound` 校验归一（非法格式抛 ValueError，fail-closed）；
+        **空串一段一个条件都不拼**（参数列表同步不加）⇒ 缺省生成的 WHERE
+        与基线逐字节一致。参数化占位符（`%s`），绝不字符串拼接用户输入。
+        与可见性过滤是 AND 交集。🔴 调用方（`_bm25_thin` / `_knn_thin` 及语料
+        统计、trgm 兜底档）都以 `*params` 配 `where_sql` ⇒ 本片段追加参数后
+        全部调用点自动自洽；PG 侧语料快照键含 `(where_sql, params)` ⇒
+        不同窗口的统计互不串缓存。
 
         🔴 2026-10 ks_search_core_filter：非 primary 的**可见性**片段不再由本文件
         自己拼 —— 口径单点挪到 `storage_shared.visibility_filter_sql`（core 与
@@ -1968,6 +1981,16 @@ class PgStorage(StorageBase):
         # 超长条目视为噪音跳过。600 旧值曾把 103 条生产正经条目整条隐身（2026-10 ks_lenfloor 案）。
         # 谓词片段与 Redis 侧判据同源（storage_shared.content_len_clause）。
         clauses.append(content_len_clause(self._max_content_len))
+        # 2026-12 ks_read_temporal：时间窗（可选）。`created` 是 text 列存固定宽度
+        # ISO-8601 UTC ⇒ 字典序比较即时序（与上面 valid_until 的字符串比较同款）。
+        # 🔴 空串不拼条件、不加参数 ⇒ 缺省 WHERE 与基线逐字节一致。
+        since_n, until_n = (normalize_time_bound(since), normalize_time_bound(until))
+        if since_n:
+            clauses.append("created >= %s")
+            params.append(since_n)
+        if until_n:
+            clauses.append("created < %s")
+            params.append(until_n)
         return " AND ".join(clauses), params
 
     # 🔴 **候选阶段只回「极轻列 + md5(content)」**（2026-10 ks_pgr 收尾）。
@@ -2059,10 +2082,16 @@ class PgStorage(StorageBase):
         agent_id: str = "",
         is_primary: Optional[bool] = None,
         visible_agents: Optional[Iterable[str]] = None,
+        since: str = "",
+        until: str = "",
     ) -> List[Dict[str, Any]]:
-        """BM25 全文搜索（对外入口：内部薄候选 + 一次取回正文，形状逐字不变）。"""
+        """BM25 全文搜索（对外入口：内部薄候选 + 一次取回正文，形状逐字不变）。
+
+        `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，
+        语义与格式见 `base.StorageBase.search`；空串 = 无约束（基线行为）。
+        """
         results = self._hydrate_thin(self._bm25_thin(query, tag_filter, agent_id, is_primary,
-                                                     visible_agents))
+                                                     visible_agents, since, until))
         self._fire_hits(results)        # 侧写打点：命中 keys，后台 + fail-open
         return results
 
@@ -2073,6 +2102,8 @@ class PgStorage(StorageBase):
         agent_id: str = "",
         is_primary: Optional[bool] = None,
         visible_agents: Optional[Iterable[str]] = None,
+        since: str = "",
+        until: str = "",
     ) -> List[Dict[str, Any]]:
         """BM25 全文搜索（jieba 分词 → tsquery 召回 → **Python 侧真 BM25 打分**）。
 
@@ -2120,7 +2151,7 @@ class PgStorage(StorageBase):
         # 都拿小写词元比对（不清就查不到 tf，BM25 会整批算成 0）。
         lexemes = [t.lower() for t in terms]
         where_sql, params = self._search_filter_sql(tag_filter, agent_id, is_primary,
-                                                     visible_agents)
+                                                     visible_agents, since, until)
 
         # 2. 召回 + 取打分素材。一条 SQL 同时拿：
         #    doclen = 该文档全部词元数（= 入库 jieba 分词后的词数，与分词口径一致）
@@ -2387,10 +2418,16 @@ class PgStorage(StorageBase):
         agent_id: str = "",
         is_primary: Optional[bool] = None,
         visible_agents: Optional[Iterable[str]] = None,
+        since: str = "",
+        until: str = "",
     ) -> List[Dict[str, Any]]:
-        """KNN 向量搜索（对外入口：内部薄候选 + 一次取回正文）。"""
+        """KNN 向量搜索（对外入口：内部薄候选 + 一次取回正文）。
+
+        `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，
+        语义与格式见 `base.StorageBase.search`；空串 = 无约束（基线行为）。
+        """
         return self._hydrate_thin(self._knn_thin(query, tag_filter, agent_id, is_primary,
-                                                  visible_agents))
+                                                  visible_agents, since, until))
 
     def _knn_thin(
         self,
@@ -2399,6 +2436,8 @@ class PgStorage(StorageBase):
         agent_id: str = "",
         is_primary: Optional[bool] = None,
         visible_agents: Optional[Iterable[str]] = None,
+        since: str = "",
+        until: str = "",
     ) -> List[Dict[str, Any]]:
         """KNN 向量搜索（HNSW + 余弦距离），经共用的时间衰减重排后返回。
 
@@ -2425,7 +2464,7 @@ class PgStorage(StorageBase):
             return []
 
         where_sql, params = self._search_filter_sql(tag_filter, agent_id, is_primary,
-                                                     visible_agents)
+                                                     visible_agents, since, until)
         lit = self._vector_literal(vec)
         # 🔴 **内层子查询不带任何过滤**，「活记忆」过滤放在外层 WHERE：
         #   带过滤时规划器把过滤后的行数估成 rows=1218/3655，HNSW 索引路径的
@@ -2487,6 +2526,8 @@ class PgStorage(StorageBase):
         agent_id: str = "",
         is_primary: Optional[bool] = None,
         visible_agents: Optional[Iterable[str]] = None,
+        since: str = "",
+        until: str = "",
     ) -> List[Dict[str, Any]]:
         """统一检索入口（与 RedisStorage.search 同构）。
 
@@ -2495,6 +2536,12 @@ class PgStorage(StorageBase):
           3. v2 后置过滤（剔除 consumed / superseded + 相似度地板）
 
         两步的重排/融合/过滤都走 `storage_shared` 的共用实现，不是副本。
+
+        `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，
+        语义与格式见 `base.StorageBase.search`（`created >= since AND created < until`，
+        闭开区间；`YYYY-MM-DD` / `YYYY-MM-DD HH:MM:SS`；非法格式抛 ValueError；
+        空串 = 无约束 ⇒ 缺省行为与基线逐字节一致）。窗口拼在 `_search_filter_sql`
+        的 WHERE 里（v2 后置过滤之前生效，少算分为先），BM25 / KNN 两路同窗。
 
         🔴 **两路并行**（2026-10 ks_ppar）：改前是 `bm25_thin()` 跑完再
         `knn_thin()` 的**串行**，端到端 = 两路耗时相加（180 实测 1.355s ≈
@@ -2516,13 +2563,15 @@ class PgStorage(StorageBase):
 
         if not self._has_embedder():
             bm25_results = self._bm25_thin(query, tag_filter, effective_agent_id,
-                                            effective_is_primary, visible_agents)
+                                            effective_is_primary, visible_agents,
+                                            since, until)
             final = self._hydrate_thin(self._apply_v2_filters(bm25_results))
             self._fire_hits(final)     # 侧写打点：命中 keys，后台 + fail-open
             return final
 
         knn_results, bm25_results = self._search_parallel(
-            query, tag_filter, effective_agent_id, effective_is_primary, visible_agents)
+            query, tag_filter, effective_agent_id, effective_is_primary, visible_agents,
+            since, until)
         if knn_results:
             fused = self._rrf_fuse(bm25_results, knn_results)
             final = self._hydrate_thin(self._apply_v2_filters(self._tiebreak(fused)))
@@ -2538,6 +2587,8 @@ class PgStorage(StorageBase):
         agent_id: str,
         is_primary: Optional[bool],
         visible_agents: Optional[Iterable[str]] = None,
+        since: str = "",
+        until: str = "",
     ) -> tuple:
         """BM25 与 KNN 两路并行跑，返回 `(knn_results, bm25_results)`。
 
@@ -2554,9 +2605,9 @@ class PgStorage(StorageBase):
         # KNN 先投：它要先做查询向量的 embedder HTTP 调用（最慢的一段），
         # 先投进去让 BM25 的 SQL 与它重叠，而不是排在它后面等。
         f_knn = pool.submit(self._knn_thin, query, tag_filter, agent_id, is_primary,
-                            visible_agents)
+                            visible_agents, since, until)
         f_bm25 = pool.submit(self._bm25_thin, query, tag_filter, agent_id, is_primary,
-                             visible_agents)
+                             visible_agents, since, until)
         # 取 BM25 的结果先（它通常更短），但两路都已 in-flight，取哪个不影响并行度
         bm25_results = f_bm25.result()
         knn_results = f_knn.result()

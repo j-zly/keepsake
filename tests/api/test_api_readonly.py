@@ -116,6 +116,10 @@ ALLOWED_POST_PATHS = {
     # 授权档位一条（ks_credential_scopes）：改这把能用的功能，立即生效
     "/api/v1/agents/{agent_id}/credentials/{cred_id}/scopes",
     "/api/v1/agents/{agent_id}/credentials/{cred_id}/revoke",
+    # 单把凭据管理补三条（2026-12 收编同步：enable/rotate/DELETE 上线时白名单没跟上）
+    "/api/v1/agents/{agent_id}/credentials/{cred_id}/enable",
+    "/api/v1/agents/{agent_id}/credentials/{cred_id}/rotate",
+    "/api/v1/agents/{agent_id}/credentials/{cred_id}",
     # 待办三条（ks_todo 一等公民）：新增 / 改状态 / 真删
     "/api/v1/todos",
     "/api/v1/todos/{todo_id}/status",

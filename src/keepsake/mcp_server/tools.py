@@ -115,6 +115,68 @@ CORE_PREVIEW_CHARS = 200
 #: confirm 要比对的那个整数的取数上限（provider 侧 scan 有上限，超了会显式报错）
 _FRAGMENT_CONFIRM_CAP = 100_000
 
+# --------------------------------------------------------------------------
+# 证据分级（2026-12 ks_read_temporal）：memory_search 的弃权闸
+#
+# 🔴 **判级在 screen 筛选之前、对原始 hits 判**：screen 是「相关性重排」，
+#    evidence 是「这条检索到底有没有像样的证据」——两件事不同层；且弱证据
+#    时 screen 的候选本身就不可信，先判级才能给 agent 弃权信号。
+# 🔴 **只挂在显式 memory_search 上**：provider.prefetch（每轮热注入）零改动，
+#    evidence 行绝不进热注入路径。
+# --------------------------------------------------------------------------
+
+#: 证据分级常量 —— **出处**：阈值复用 v2 后置过滤的相似度地板
+#: （`core/shared.py::apply_v2_filters` 第四道读的 `storage._v2_min_score`，
+#: 缺省 0.05，与存储层同一把尺子）。命中带 `_sim`（rerank 归一后的语义分，
+#: BM25 是 min-max 归一、KNN 是 1-距离/2）就按它判；没有 `_sim` 的替身 /
+#: 外部 provider 退回按 `_combined_score` > 0 判（弱证据兜底，不误判 ok）。
+EVIDENCE_OK = "ok"
+EVIDENCE_WEAK = "weak"
+EVIDENCE_NONE = "none"
+
+#: weak/none 时紧随 `[evidence: …]` 头部行追加的弃权提示（任务书逐字原文）。
+EVIDENCE_HINT = (
+    "⚠ 证据不足：宁可回答\"查无此忆\"，或换关键词/放宽时间窗重搜"
+    "——不要基于低分碎片断言。"
+)
+
+
+def _evidence_grade(hits: List[Dict[str, Any]], provider: Any) -> str:
+    """对**原始 hits**（screen 之前）判证据等级：none / weak / ok。
+
+    * hits 为空 ⇒ `none`（查无证据，agent 该弃权或换词重搜）；
+    * top1 分数低于检索相似度地板 ⇒ `weak`（碎片在场但不像答案，
+      🔴 阈值与 v2 后置过滤同一把尺子：`_v2_min_score`（缺省 0.05）——
+      能过 v2 地板的才配叫 ok，判级判的就是「这条结果在存储层自己眼里
+      算不算高置信」；`_v2_min_score` 取不到时按 0.05 兜底，不引入新魔数）；
+    * 其余 ⇒ `ok`。
+
+    🔴 分数字段选择：命中带 `_sim`（BM25 min-max 归一 / KNN 1-距离/2 的
+    语义分，v2 地板判的就是它）按 `_sim` 判；**没有 `_sim`**（假 provider /
+    外部记忆系统的命中只有 `_combined_score`）退回 `_combined_score > 0`
+    判 weak —— 宁可多提示一句也别把硬凑当 ok。
+    """
+    if not hits:
+        return EVIDENCE_NONE
+    floor = 0.05
+    try:
+        floor = float(getattr(provider, "_v2_min_score", 0.05))
+    except (TypeError, ValueError):
+        floor = 0.05
+    top = hits[0]
+    if "_sim" in top:
+        try:
+            sim = float(top.get("_sim", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return EVIDENCE_WEAK
+        return EVIDENCE_OK if sim >= floor else EVIDENCE_WEAK
+    # 无 `_sim` 的命中：退回综合分（>0 才算 ok —— 0 分命中就是硬凑）
+    try:
+        combined = float(top.get("_combined_score", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return EVIDENCE_WEAK
+    return EVIDENCE_OK if combined > 0.0 else EVIDENCE_WEAK
+
 
 @runtime_checkable
 class StorageIntrospection(Protocol):
@@ -380,11 +442,29 @@ def memory_capabilities(provider: Any) -> Dict[str, Any]:
 
 def memory_search(provider: Any, query: str, limit: int = 10,
                  caller_agent_id: str = "", caller_role: str = "",
-                 box: Any = None, screen: Optional[bool] = None) -> Dict[str, Any]:
+                 box: Any = None, screen: Optional[bool] = None,
+                 since: str = "", until: str = "") -> Dict[str, Any]:
     """按查询检索记忆条目。**后端异常直接往上抛**（契约：检索层绝不静默返回空）。
 
     `caller_agent_id` / `caller_role`（2026-10 ks_share_memory）：调用方身份
     （凭据反查得出）。非 primary 只看得见自己 + 已共享代理的记忆。
+
+    🔴 `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，透传到存储层
+    `search()`——语义 `created >= since AND created < until`（闭开区间，两端
+    均可单独给）；值格式 `YYYY-MM-DD` 或 `YYYY-MM-DD HH:MM:SS`；非法格式
+    显式抛 ValueError（fail-closed，不静默忽略）。空串 = 无约束 ⇒ 与不开窗
+    逐字节一致。🔴 **签名支持才透传**：第三方 provider 的 `search` 没这两个
+    形参时不带（与 `_caller_kwargs` 同款纪律），绝不把 TypeError 吞成空结果。
+
+    🔴 `evidence`（2026-12 ks_read_temporal）：**证据分级**（弃权闸）——
+    `ok` / `weak` / `none` 三级，判级在 screen 之前、对原始 hits 判：
+    hits 为空 ⇒ none；top1 相似度低于检索相似度地板（**复用 v2 后置过滤的
+    `storage._v2_min_score`，缺省 0.05**——判的就是「这条结果能不能过存储层
+    自己那道地板」）⇒ weak；其余 ⇒ ok。weak/none 时 MCP 文本块头部多两行
+    （`[evidence: …]` + 弃权提示），引导 agent 回答「查无此忆」或换词重搜，
+    **不要基于低分碎片断言**。结构化回包同步带 `evidence` 字段；
+    weak/none 再带 `evidence_hint`。🔴 `provider.prefetch`（每轮热注入）
+    **零改动** —— evidence 只出现在显式 memory_search 的返回里。
 
     🔴 `unread_dm`（2026-10 ks_dm_hint）：**顺路带回的未读私信数** ——
     私信是拉取式的，接收方无感知；把提醒寄生在每轮必然发生的检索上，
@@ -402,8 +482,13 @@ def memory_search(provider: Any, query: str, limit: int = 10,
     if not query or not query.strip():
         raise ToolError("query 不能为空")
     limit = max(1, min(int(limit), 100))
-    hits = provider.search(query.strip(), limit=limit,
-                           **_caller_kwargs(provider.search, caller_agent_id, caller_role))
+    kwargs: Dict[str, Any] = dict(
+        _caller_kwargs(provider.search, caller_agent_id, caller_role))
+    if (since or until) and _search_supports_window(provider.search):
+        kwargs["since"] = since
+        kwargs["until"] = until
+    hits = provider.search(query.strip(), limit=limit, **kwargs)
+    grade = _evidence_grade(hits, provider)
     if box is None:
         # 没显式给信箱句柄 ⇒ 问 provider 要它自己那份（宿主 provider 懒创建）。
         box = getattr(provider, _PROVIDER_BOX_ATTR, None)
@@ -424,7 +509,10 @@ def memory_search(provider: Any, query: str, limit: int = 10,
         "count": len(hits),
         "unread_dm": _unread_dm(box, caller_agent_id),
         "results": results,
+        "evidence": grade,
     }
+    if grade != EVIDENCE_OK:
+        out["evidence_hint"] = EVIDENCE_HINT
     if _screen_flag(screen):
         results, meta = _screen_rows(query.strip(), results,
                                       text_of=lambda r: str(r.get("content") or ""))
@@ -432,6 +520,21 @@ def memory_search(provider: Any, query: str, limit: int = 10,
         out["count"] = len(results)
         out["screened"] = meta
     return out
+
+
+def _search_supports_window(fn: Any) -> bool:
+    """provider `search()` 是否认 `since` / `until` 形参（2026-12 ks_read_temporal）。
+
+    🔴 时间窗**不在通用 MemoryProvider 契约里**：keepsake 自家 provider 有，
+    别的记忆系统 provider 没有 ⇒ 先看签名再决定带不带（与 `_caller_kwargs`
+    同款纪律：不猜、不用 try/except 吞异常）。签名取不到（内置/C 扩展）
+    按不支持处理。
+    """
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "since" in params and "until" in params
 
 
 def memory_get(provider: Any, key: str, caller_agent_id: str = "",
@@ -1528,16 +1631,22 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
         name="memory_search",
         description="按查询检索记忆条目，返回 key / tags / score / 正文预览（截断 300 字）；"
                     "unread_dm = 本代理的未读私信条数（0 = 没有）。"
+                    "since / until（可选）：时间窗过滤 created >= since AND created < until"
+                    "（闭开区间，两端可单独给；格式 YYYY-MM-DD 或 YYYY-MM-DD HH:MM:SS，"
+                    "非法格式报错）—— 适合「那段时间什么为真」型问题。"
+                    "evidence = 证据分级（ok/weak/none）：weak/none 表示证据不足，"
+                    "宁可回答「查无此忆」或换关键词/放宽时间窗重搜，不要基于低分碎片断言。"
                     "screen=true 时先经 LLM 候选筛选（默认不筛；开启后结果里带 screened 说明）。"
                     "不传 screen 时按服务端的 default_on 偏好走；显式传 false 一律不筛。",
     )
     def _search(query: str, limit: int = 10,
-                screen: Optional[bool] = None) -> Dict[str, Any]:
+                screen: Optional[bool] = None,
+                since: str = "", until: str = "") -> Dict[str, Any]:
         ident = _authorize("memory_search")
         return memory_search(provider, query, limit,
                              caller_agent_id=str(ident.get("agent_id") or ""),
                              caller_role=str(ident.get("role") or ""),
-                             box=box, screen=screen)
+                             box=box, screen=screen, since=since, until=until)
 
     @server.tool(
         name="memory_get",

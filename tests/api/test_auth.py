@@ -679,7 +679,7 @@ def test_改口令_未初始化_签不出会话所以401(env, audit_dirs):
 
 # ---------------------------------------------------------------- 路由形状 / 不回退
 
-def test_写面仍是五十四条业务写端点加四条auth_POST():
+def test_写面仍是五十七条业务写端点加四条auth_POST():
     """写面清单不许悄悄长/短：多一个端点就是多一条能改数据的路（少一个 = 有人删了功能）。
 
     🆕 批2 审核队列加了 approve / reject 两条（23 → 25）。它们只在控制台会话下
@@ -712,6 +712,9 @@ def test_写面仍是五十四条业务写端点加四条auth_POST():
     ⇒ 都算「能动的口」，进这张名单；闸 = 完整 agent_id + write_guard（见 routers/agents.py）。
     🔴 2026-11 ks_contract_zombie_retire 退役两条：screening 旧端点（读写两面
     归 `/api/v1/settings/ai/{节}`）与 agents 的 POST .../delete 别名（前端只用 DELETE）。
+    🆕 2026-12 收编同步补三条（名单早于账本，本行补记）：单把凭据 enable / rotate /
+    DELETE 三条端点上线时这张表没跟上，`ks_read_temporal_abstention` 收编时暴露为
+    存量红 ⇒ 现入册（重启用/换发旧串即废/删除不可还原，都是「能动的口」）。
     """
     app = create_app()
     write = {r.path for r in flat_routes(app)
@@ -756,6 +759,10 @@ def test_写面仍是五十四条业务写端点加四条auth_POST():
         # 授权档位一条（ks_credential_scopes）
         "/api/v1/agents/{agent_id}/credentials/{cred_id}/scopes",
         "/api/v1/agents/{agent_id}/credentials/{cred_id}/revoke",
+        # 单把凭据管理补三条（2026-12 收编同步）：重启用 / 换发 / 删除
+        "/api/v1/agents/{agent_id}/credentials/{cred_id}/enable",
+        "/api/v1/agents/{agent_id}/credentials/{cred_id}/rotate",
+        "/api/v1/agents/{agent_id}/credentials/{cred_id}",
         "/api/v1/agents/{agent_id}",
         # 记忆共享开关：只改读可见性，不是治理动作
         "/api/v1/agents/{agent_id}/share",

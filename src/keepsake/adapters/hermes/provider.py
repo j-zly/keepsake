@@ -838,6 +838,23 @@ def _owner_kwargs(store_fn: Any, caller_agent_id: str) -> Dict[str, Any]:
     return {"owner_agent_id": owner}
 
 
+def _storage_supports_window(storage: Any) -> bool:
+    """存储层 `search()` 是否认 `since` / `until` 形参（2026-12 ks_read_temporal）。
+
+    🔴 时间窗**不在通用 MemoryProvider 契约里**（与 `owner_agent_id` 同款纪律）：
+    keepsake 自家的 PG / SQLite 后端都有，但测试桩 / 第三方后端没有 —— 先看
+    签名再决定带不带（签名取不到的内置/C 扩展按不支持处理），绝不猜、
+    绝不 try/except 吞 TypeError（那会把「窗口没生效」吞成「全量返回」）。
+    只有调用方真给了非空窗口时才会走到这里（调用点先判空再问签名）。
+    热注入路径不经本方法，零改动。
+    """
+    try:
+        params = inspect.signature(storage.search).parameters
+    except (TypeError, ValueError):       # 签名取不到 ⇒ 按不支持处理
+        return False
+    return "since" in params and "until" in params
+
+
 def _load_json_config() -> dict:
     """从 JSON 配置文件加载配置。
 
@@ -2130,7 +2147,8 @@ class KeepsakeProvider(MemoryProvider):
                 if not any(_has_tag(h.get("tags", ""), t) for t in tags)]
 
     def search(self, query: str, *, limit: int = 10,
-               caller_agent_id: str = "", caller_role: str = "") -> List[Dict[str, Any]]:
+               caller_agent_id: str = "", caller_role: str = "",
+               since: str = "", until: str = "") -> List[Dict[str, Any]]:
         """按查询检索，返回最多 `limit` 条命中。
 
         🔴 显式抛错：后端不可达 / 查询非法都让异常往外走，**绝不返回 []** ——
@@ -2139,14 +2157,25 @@ class KeepsakeProvider(MemoryProvider):
         `caller_agent_id` / `caller_role`（2026-10 ks_share_memory）：**MCP 远端
         调用方**的身份（凭据反查得出）。缺省 = 本进程自己（主脑直连存储），
         此时可见范围与开关上线前逐字一致。
+
+        `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，
+        语义与格式见存储层 `search()`（`created >= since AND created < until`，
+        闭开区间；`YYYY-MM-DD` / `YYYY-MM-DD HH:MM:SS`；非法格式抛 ValueError）。
+        🔴 **签名支持才透传**：老存储替身（测试桩 / 第三方后端）没有这两个形参，
+        带了会 TypeError —— 用 `inspect.signature` 判定，缺省（空串）与不支持时
+        都不带 ⇒ 本方法对旧调用方逐字节不变。热注入路径（每轮上下文注入）
+        不走这里，零改动。
         """
         storage = self._require_storage()
         scope = self._visibility_scope(caller_agent_id, caller_role)
         # 排除闸只对**主脑侧**生效（ks_exclscope，#133）：远端非 primary 调用方
         # 不被剔除（它搜自己名下条目必须搜得到）。
+        kwargs: Dict[str, Any] = dict(self._scope_kwargs(scope))
+        if (since or until) and _storage_supports_window(storage):
+            kwargs["since"] = since
+            kwargs["until"] = until
         hits = self._filter_excluded(
-            list(storage.search(query.strip(), tag_filter=self._tag_filter,
-                                 **self._scope_kwargs(scope))),
+            list(storage.search(query.strip(), tag_filter=self._tag_filter, **kwargs)),
             is_primary=scope.is_primary)
         self._touch("read")      # 活动计数：主脑每轮都在检索，这条路径必须记
         return hits[:limit]

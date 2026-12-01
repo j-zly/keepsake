@@ -122,6 +122,7 @@ from .base import (
     fire_hits,
     idem_cutoff_iso,
     idem_now_iso,
+    normalize_time_bound,
     tombstone_now_iso,
 )
 from . import shared as storage_shared
@@ -2196,6 +2197,8 @@ class SqliteStorage(StorageBase):
         agent_id: str,
         is_primary: Optional[bool],
         visible_agents: Optional[Iterable[str]] = None,
+        since: str = "",
+        until: str = "",
     ) -> Tuple[str, List[Any]]:
         """检索 WHERE 片段（标签 + agent 隔离 + 活记忆），语义逐条对齐 PG/Redis。
 
@@ -2213,6 +2216,14 @@ class SqliteStorage(StorageBase):
         `visible_agents`（2026-10 ks_share_memory）：**额外**可见的归属代理
         （共享集）。缺省 / 空 ⇒ 共享集那一档为空（其余口径见
         `storage_shared.visibility_filter_sql`）。
+
+        `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，
+        `created >= since AND created < until`（闭开区间）。🔴 边界值经
+        `normalize_time_bound` 校验归一（非法格式抛 ValueError，fail-closed）；
+        **空串一段一个条件都不拼**（参数列表同步不加）⇒ 缺省生成的 WHERE
+        与基线逐字节一致，BM25 主路 / 语料统计 / 子串兜底三处共用本片段，
+        自动同窗。参数化占位符（`?`），绝不字符串拼接用户输入。
+        与可见性过滤是 AND 交集（先可见性、后时间窗，拼进同一份 WHERE）。
 
         🔴 2026-10 ks_search_core_filter：非 primary 的**可见性**片段不再由本文件
         自己拼 —— 口径单点挪到 `storage_shared.visibility_filter_sql`（core 与
@@ -2261,6 +2272,16 @@ class SqliteStorage(StorageBase):
         # 超长条目视为噪音跳过。600 旧值曾把 103 条生产正经条目整条隐身（2026-10 ks_lenfloor 案）。
         # 谓词片段与 PG 侧同源（storage_shared.content_len_clause）。
         clauses.append(content_len_clause(self._max_content_len))
+        # 2026-12 ks_read_temporal：时间窗（可选）。`created` 是 TEXT 列存固定宽度
+        # ISO-8601 UTC ⇒ 字典序比较即时序（与上面 valid_until 的字符串比较同款）。
+        # 🔴 空串不拼条件、不加参数 ⇒ 缺省 WHERE 与基线逐字节一致。
+        since_n, until_n = (normalize_time_bound(since), normalize_time_bound(until))
+        if since_n:
+            clauses.append("created >= ?")
+            params.append(since_n)
+        if until_n:
+            clauses.append("created < ?")
+            params.append(until_n)
         return " AND ".join(clauses), params
 
     def _load_synonym_map(self) -> Dict[str, set]:
@@ -2384,7 +2405,8 @@ class SqliteStorage(StorageBase):
 
     def search(self, query: str, tag_filter: str = "", agent_id: str = "",
                is_primary: Optional[bool] = None,
-               visible_agents: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
+               visible_agents: Optional[Iterable[str]] = None,
+               since: str = "", until: str = "") -> List[Dict[str, Any]]:
         """统一检索入口（与 `RedisStorage.search` / `PgStorage.search` 同构）。
 
           1. BM25 全文（jieba + FTS5 + 内建 bm25）
@@ -2397,12 +2419,18 @@ class SqliteStorage(StorageBase):
         `NotImplementedError`。
 
         `visible_agents`：共享集（额外可见的归属代理），语义见 `base.StorageBase`。
+
+        `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，
+        语义与格式见 `base.StorageBase.search`（`created >= since AND created < until`，
+        闭开区间；`YYYY-MM-DD` / `YYYY-MM-DD HH:MM:SS`；非法格式抛 ValueError；
+        空串 = 无约束 ⇒ 缺省行为与基线逐字节一致）。
         """
         effective_agent_id = agent_id if agent_id else self._agent_id
         effective_is_primary = is_primary if is_primary is not None else self._is_primary
 
         bm25_results = self.search_bm25(query, tag_filter, effective_agent_id,
-                                        effective_is_primary, visible_agents)
+                                        effective_is_primary, visible_agents,
+                                        since, until)
         try:
             knn_results = self.search_knn(query, tag_filter, effective_agent_id,
                                           effective_is_primary, visible_agents)
@@ -2462,7 +2490,8 @@ class SqliteStorage(StorageBase):
 
     def search_bm25(self, query: str, tag_filter: str = "", agent_id: str = "",
                     is_primary: Optional[bool] = None,
-                    visible_agents: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
+                    visible_agents: Optional[Iterable[str]] = None,
+                    since: str = "", until: str = "") -> List[Dict[str, Any]]:
         """BM25 全文搜索（jieba 切词 → FTS5 MATCH 召回 → **PG 的同一个 BM25 公式**
         在 Python 侧打分 → 共用 `rerank_with_decay` 重排 → 取 `final_limit` 条）。
 
@@ -2496,7 +2525,7 @@ class SqliteStorage(StorageBase):
             return []
 
         where_sql, params = self._search_filter_sql(tag_filter, agent_id, is_primary,
-                                                     visible_agents)
+                                                     visible_agents, since, until)
         expr = _fts_match_expr(terms)
         try:
             with self._lock:
@@ -2707,8 +2736,11 @@ class SqliteStorage(StorageBase):
 
     def search_knn(self, query: str, tag_filter: str = "", agent_id: str = "",
                    is_primary: Optional[bool] = None,
-                   visible_agents: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
+                   visible_agents: Optional[Iterable[str]] = None,
+                   since: str = "", until: str = "") -> List[Dict[str, Any]]:
         """向量检索 —— 需要 `sqlite-vec` 扩展（第 3 批可选懒加载），本批未实现。
+
+        since/until 仅为对齐接口签名（2026-12 ks_read_temporal）；本方法必抛。
 
         🔴 **绝不静默返回空列表**：向量路不可用时唯一正确的形态是抛错，
         让调用方明确知道「这条路没通」。`search()` 会捕获它并降级为 BM25 单路

@@ -405,12 +405,20 @@ class StorageBase(ABC):
         agent_id: str = "",
         is_primary: Optional[bool] = None,
         visible_agents: Optional[Iterable[str]] = None,
+        since: str = "",
+        until: str = "",
     ) -> List[Dict[str, Any]]:
         """统一检索入口（BM25 + KNN 融合 + v2 后置过滤）。
 
         `visible_agents`：**额外**可见的归属代理 id 集合（2026-10 ks_share_memory）。
         非 primary 时，可见标签 = `agent:<自己>` + `agent:<集合里每个>` +
         `shared` + `core`；集合为空 ⇒ 与开关上线前逐字相同。
+
+        `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，
+        语义 `created >= since AND created < until`（闭开区间，两端均可单独给）。
+        值格式 `YYYY-MM-DD` 或 `YYYY-MM-DD HH:MM:SS`（`created` 列同形态 ⇒
+        字典序比较即时序）；非法格式显式抛 ValueError（fail-closed，不静默忽略）。
+        空串/None = 无约束 ⇒ 不传时生成的 SQL 与基线逐字一致。
         """
 
     @abstractmethod
@@ -421,8 +429,10 @@ class StorageBase(ABC):
         agent_id: str = "",
         is_primary: Optional[bool] = None,
         visible_agents: Optional[Iterable[str]] = None,
+        since: str = "",
+        until: str = "",
     ) -> List[Dict[str, Any]]:
-        """BM25 全文搜索。"""
+        """BM25 全文搜索（since/until 见 `search`，2026-12 ks_read_temporal）。"""
 
     @abstractmethod
     def search_knn(
@@ -432,8 +442,10 @@ class StorageBase(ABC):
         agent_id: str = "",
         is_primary: Optional[bool] = None,
         visible_agents: Optional[Iterable[str]] = None,
+        since: str = "",
+        until: str = "",
     ) -> List[Dict[str, Any]]:
-        """KNN 向量搜索。"""
+        """KNN 向量搜索（since/until 见 `search`，2026-12 ks_read_temporal）。"""
 
     # ------------------------------------------------------------------
     # 加权信号（检索排序用）
@@ -870,3 +882,51 @@ TOMBSTONE_TABLE = "ks_tombstone"
 def tombstone_now_iso() -> str:
     """墓碑 `deleted_at` 列的时间戳（固定宽度 ISO-8601 UTC，秒精度）。"""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------------------
+# 时间窗过滤的边界值（2026-12 ks_read_temporal）—— PG / SQLite 共用同一份
+# ---------------------------------------------------------------------------
+#
+# 🔴 **为什么是字典序比较**：`ks_fragment.created` 在两个后端都是 TEXT 列存
+#    固定宽度 ISO-8601 UTC（`store()` 落 `datetime.now(timezone.utc).isoformat()`，
+#    同一时刻只有一种字符串形态）⇒ 字典序恒等于时序，窗口比较（`created >= ?`）
+#    与 PG timestamptz 的语义等价，且不用引新列、不用动写路径。
+#    本函数把 `YYYY-MM-DD` 归一成 `YYYY-MM-DD 00:00:00`（同为固定宽度），
+#    保证「纯日期」与「日期+时刻」两类输入落在同一条可比轴上。
+
+#: 时间窗参数接受的两种格式（供调用方文档引用；校验入口是 `normalize_time_bound`：
+#: 先固定宽度正则判形、再 strptime 校历法 —— 见该函数说明）。
+TIME_WINDOW_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d")
+
+
+def normalize_time_bound(value: Any) -> str:
+    """校验并归一 search() 时间窗边界值；**空值 = 无约束**，原样回空串。
+
+    接受 `YYYY-MM-DD`（归一成当天 00:00:00）或 `YYYY-MM-DD HH:MM:SS`；
+    非法格式**显式抛 ValueError**（fail-closed：静默忽略会让调用方以为
+    「窗口生效了」，实际全量返回——比抛错坏得多）。返回值与 `created`
+    列同形态（固定宽度 ISO 字符串），供两后端直接进参数化 SQL 比较。
+
+    🔴 正则判形在 `strptime` 之前：`strptime('%Y-%m-%d')` 会放过非补零
+    形态（`2025-3-1`、`2025-03-1`）⇒ 归一产物宽度不齐、字典序不再等于
+    时序（`2025-3-1 00:00:00` < `2025-01-01` 按字典序反而成立）。先按
+    固定宽度正则把形态钉死，再让 strptime 校历法（2 月 30 日照旧抛）。
+    """
+    import re as _re
+
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if not (_re.fullmatch(r"\d{4}-\d{2}-\d{2}", text)
+            or _re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", text)):
+        raise ValueError(
+            f"时间窗边界值格式非法：{text!r}（接受 YYYY-MM-DD 或 YYYY-MM-DD HH:MM:SS）"
+        )
+    try:
+        datetime.strptime(text, "%Y-%m-%d %H:%M:%S" if len(text) > 10 else "%Y-%m-%d")
+    except ValueError:
+        raise ValueError(
+            f"时间窗边界值不是合法日期：{text!r}（接受 YYYY-MM-DD 或 YYYY-MM-DD HH:MM:SS）"
+        ) from None
+    return f"{text} 00:00:00" if len(text) == 10 else text
