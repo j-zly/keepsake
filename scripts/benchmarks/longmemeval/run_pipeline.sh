@@ -5,7 +5,8 @@
 #   bash run_pipeline.sh --dataset D --out O --backend sqlite|pg --limit N \
 #     --reader-mode stub|openai --reader-base-url U --reader-model M --reader-key-file F \
 #     --judge-mode stub|openai --judge-base-url U --judge-model M --judge-key-file F \
-#     --embed-base-url U --embed-model M --embed-key-file F --concurrency C
+#     --embed-base-url U --embed-model M --embed-key-file F --concurrency C \
+#     --multihop
 #
 # 流程: run_bench.py（sqlite 臂，已有，不改动）/ lme_run_pg.py（pg 臂入口）
 #       → judge.py → score.py
@@ -19,6 +20,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ---------------- 参数解析（全部可选，带缺省） ----------------
 DATASET="" ; OUT="" ; BACKEND="sqlite" ; LIMIT=0 ; K=10 ; CONCURRENCY=4 ; MODE="retrieve"
+MULTIHOP=0
 READER_MODE="stub" ; READER_BASE_URL="" ; READER_MODEL="" ; READER_KEY_FILE=""
 JUDGE_MODE="stub" ; JUDGE_BASE_URL="" ; JUDGE_MODEL="" ; JUDGE_KEY_FILE=""
 EMBED_BASE_URL="" ; EMBED_MODEL="" ; EMBED_KEY_FILE=""
@@ -31,6 +33,7 @@ while [[ $# -gt 0 ]]; do
     --limit)            LIMIT="$2"; shift 2 ;;
     --k)                K="$2"; shift 2 ;;
     --mode)             MODE="$2"; shift 2 ;;
+    --multihop)         MULTIHOP=1; shift ;;
     --concurrency)      CONCURRENCY="$2"; shift 2 ;;
     --reader-mode)      READER_MODE="$2"; shift 2 ;;
     --reader-base-url)  READER_BASE_URL="$2"; shift 2 ;;
@@ -72,10 +75,11 @@ if [[ "$READER_MODE" == "openai" ]]; then
   [[ -n "$READER_KEY_FILE" ]] && READER_ARG+=(--reader-key-file "$READER_KEY_FILE")
 fi
 
-echo "== [1/3] 检索产假设（backend=$BACKEND runner=$RUNNER reader=$READER_MODE）"
+echo "== [1/3] 检索产假设（backend=$BACKEND runner=$RUNNER reader=$READER_MODE multihop=$([[ "$MULTIHOP" == 1 ]] && echo on || echo off)）"
 python3 "$HERE/$RUNNER" \
   --dataset "$DATASET" --out "$OUT" --mode "$MODE" --k "$K" \
   ${LIMIT:+--limit "$LIMIT"} \
+  $([[ "$MULTIHOP" == 1 ]] && echo --multihop) \
   "${READER_ARG[@]}"
 
 # ---------------- 第 2 步：judge 判分 ----------------
