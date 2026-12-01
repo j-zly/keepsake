@@ -272,9 +272,10 @@ reader 一次看到一个完整故事（会话内时序保序）而不是碎片�
 评测专用接口，主包 `src/` 零改动；生产化需先在存储层落会话归属（不在本形态
 范围内）。
 
-**离线用例**：`tests/test_agg_session.py`（9 例，假 store + 真镜像库，零网络）。
-黄金场景（真镜像库）：答案 4 轮分属 4 个会话、平铺 top-10 只装进 3 轮 →
-聚合后 4 轮全进（`sessions_kept=5, evicted_partial=1`）。
+**离线用例**：`tests/test_agg_session.py`（v2 起 15 例，假 store + 真镜像库，
+零网络）。黄金场景（真镜像库）：答案 4 轮分属 4 个会话、平铺 top-10 只装进
+3 轮 → 聚合后 4 轮全进（v2 trace：`sessions_kept=6, evicted_partial=2,
+cap=3, rounds_used=2`）。
 
 **已知取舍**：① 整会话填充会**挤占窗口**——高名次会话的 filler 轮可能把
 低名次会话的金标轮推出 top-k（与 C 的 RRF 稀释同源的预算问题），真跑对照
@@ -290,3 +291,42 @@ session id 形如 `	answer_0`/`ts_315`，字典序不携带时序语义 —— �
 窗口挤占在 per_type 上不伤 single-session 类；否则宁可不开。接入点与 C 同款
 ——provider 层 recall 之外包一层（`SessionAggregator(store)`），另需存储层
 落 `session_of` 映射（生产库目前没有会话归属列）。
+
+### D 形态 v2：限槽轮转填充（2025-12-01）
+
+**v1 全量实测负结果（主脑 2025-12-01 四臂对照，oracle 500 题）**：
+
+| 臂 | 总分 | multi-session | preference | temporal |
+|---|---|---|---|---|
+| B 平铺基线 | 77.5 | 60.8 | 89.7 | 69.3 |
+| D v1（整会话填充） | **51.9** | **9.2** | 77.8 | 24.6 |
+
+一句话根因（轨迹数据定位，非猜测）：v1 依序整会话填充不限量，放大池 30 里
+头部会话常占 10+ 条，把 k=10 槽位**整组占满** —— sessions_kept=1 的题占
+133 道 multi-session 里的 ~70%，第二个会话的证据整体被挤出，而
+multi-session 恰恰要求跨 2~5 会话；preference 89.7→77.8、temporal
+69.3→24.6 同病灶。
+
+**v2 机制**：单会话限槽 + 轮转多轮。`SessionAggregator` 新增
+`per_session_cap`（0=动态；>0=显式覆盖），cap 公式
+`max(2, ceil(kf / min(n_sessions, 4)))`；填充从「依序整会话」改为「首屏每
+会话至多 cap 条，未装满 kf 则按 order_sessions 序轮转续取（每会话每轮至多
+cap 条），直到装满或取尽」。会话排序（③）与会话内时序（⑤）未动；
+`n_sessions==1` 时走 v1 逐字路径（单会话零回归）。trace/`agg` 摘要新增
+`cap`（实际生效值）与 `rounds_used`（有产出的轮次数）。
+
+**cap 公式的数据依据**（`gold_session_stats.py` 对 oracle 133 道
+multi-session 的统计，2025-12-01 实测）：
+
+* 金标证据涉及会话数：min 0 / avg 2.32 / max 5，分布
+  {0:8, 1:4, 2:81, 3:21, 4:15, 5:4} —— 60.9%（81/133）散在 2 会话。
+* 每会话金标条数：min 1 / avg 1.06 / max 3（{1:292, 2:16, 3:1}）；
+  每题金标总条数 max 6 ≤ kf=10。
+* ⇒ kf=10 时动态 cap 落在 {3,4,5,10}（2 会话题 cap=5、3 会话题 cap=4），
+  「金标会话数 × cap ≥ 金标条数」在全部 133 题成立（coverable_ratio=1.0）。
+  注：8 题 oracle 未标任何金标轮（官方数据即如此），按 0 值样本计入不剔除。
+
+**结论口径**：v2 增益与否由主脑全量复跑裁决（同一四臂对照、同 reader/
+judge），本仓代码**不构成「已修复」结论** —— 只是把「头部会话垄断槽位」
+这一实测病灶从机制上封掉，离线用例（`tests/test_agg_session.py` 15 例）
+钉住跨会话公平语义。
