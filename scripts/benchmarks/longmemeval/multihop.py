@@ -278,11 +278,15 @@ class MultiHopRecall:
     """
 
     def __init__(self, base_store: Any, k1: int = 10, k_final: int = 10,
-                 max_clues: int = 3):
+                 max_clues: int = 3, bridge_slots: int = 3,
+                 strong_rank: int = 3):
         self._base = base_store
         self._k1 = max(1, int(k1))
         self._k_final = max(1, int(k_final))
         self._max_clues = max(0, int(max_clues))
+        # 保位融合参数：末尾 bridge_slots 个槽可被强桥接新键替换
+        self._bridge_slots = max(0, int(bridge_slots))
+        self._strong_rank = max(1, int(strong_rank))
         self._render = getattr(base_store, "render_texts", None)
 
     # ------------------------------------------------------------------
@@ -314,27 +318,55 @@ class MultiHopRecall:
             {"kind": c.kind, "text": c.text, "src": c.src, "count": c.count}
             for c in selected]
 
-        # ---- RRF 融合（第一轮 + 逐条扩展查询）-----------------------------
-        rrf: Dict[str, float] = {}
-        key_rounds: Dict[str, set] = {}
-        gold: Dict[str, Optional[bool]] = {}
-        for rank, (key, _s, g) in enumerate(r1, start=1):
-            rrf[key] = rrf.get(key, 0.0) + 1.0 / (RRF_K + rank)
-            key_rounds.setdefault(key, set()).add(1)
-            gold[key] = g
+        # ---- 保位融合（v2，11-30 双臂实测后改）：一轮前排钉住，二轮只准以
+        # 强桥接证据（任一扩展查询前 strong_rank 名）替换一轮尾部槽位。
+        # 旧纯 RRF 实测负增益：3 条扩展查询的票海把一轮 rank1 挤出去
+        # （round2_share=100%×500 题，multi recall@10 -3.1），已弃。
+        r2_lists: List[List[Tuple[str, float, Optional[bool]]]] = []
+        gold2: Dict[str, Optional[bool]] = {}
         for clue in selected:
             q2 = compose_query(query, clue)
             hits = list(self._base.recall(q2, self._k1))
             trace["round2_queries"].append(q2)
             trace["round2_hits"].append(len(hits))
-            for rank, (key, _s, g) in enumerate(hits, start=1):
-                rrf[key] = rrf.get(key, 0.0) + 1.0 / (RRF_K + rank)
-                key_rounds.setdefault(key, set()).add(2)
-                if g is not None or key not in gold:
-                    gold[key] = g   # 真值不回退：None 不覆盖已知 flag
+            for key, _s, g in hits:
+                if g is not None or key not in gold2:
+                    gold2[key] = g
+            r2_lists.append(hits)
 
-        ordered = sorted(rrf.items(), key=lambda kv: (-kv[1], kv[0]))[:kf]
-        trace["key_rounds"] = {key: sorted(key_rounds[key]) for key, _s in ordered}
-        trace["keys_from_round2"] = [key for key, rounds in trace["key_rounds"].items()
+        keep = max(1, kf - self._bridge_slots)
+        final: List[Tuple[str, float, Optional[bool], List[int]]] = []
+        for rank, (key, _s, g) in enumerate(r1, start=1):
+            final.append((key, 1.0 / rank, g, [1]))
+        del final[kf:]
+        infinal: set = {item[0] for item in final}
+        # 强桥接新键：仅取当前不在场、且在任一扩展查询里排进前 strong_rank 的
+        bridge: Dict[str, int] = {}
+        for hits in r2_lists:
+            for rank, (key, _s, g) in enumerate(hits, start=1):
+                if key in infinal or rank > self._strong_rank:
+                    continue
+                if key not in bridge or rank < bridge[key]:
+                    bridge[key] = rank
+        # 替换一轮尾部：先记下让位的 r1 尾巴，桥接不够时按原序回填（不缩水）
+        r1_tail = final[keep:]
+        del final[keep:]
+        infinal = {item[0] for item in final}
+        for key, rank in sorted(bridge.items(), key=lambda kv: (kv[1], kv[0])):
+            if len(final) >= kf:
+                break
+            if key in infinal:
+                continue
+            final.append((key, 1.0 / (RRF_K + rank), gold2.get(key), [2]))
+            infinal.add(key)
+        for item in r1_tail:                      # 回填：无强桥接时=纯一轮前 kf
+            if len(final) >= kf:
+                break
+            if item[0] not in infinal:
+                final.append(item)
+                infinal.add(item[0])
+        ordered = final
+        trace["key_rounds"] = {key: rounds for key, _s, _g, rounds in ordered}
+        trace["keys_from_round2"] = [key for key, _s, _g, rounds in ordered
                                      if 2 in rounds]
-        return [(key, score, gold.get(key)) for key, score in ordered], trace
+        return [(key, score, g) for key, score, g, _r in ordered], trace

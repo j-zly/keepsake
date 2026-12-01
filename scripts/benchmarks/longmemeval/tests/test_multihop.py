@@ -185,48 +185,47 @@ def test_clue_merge_and_provenance():
 # ===========================================================================
 
 
-def test_rrf_double_hit_ranks_above_single(tmp_path):
-    """同 key 两轮都命中 → 排名高于任一单轮命中；去重按 key 生效（不重复出现）。"""
+def test_preserve_round1_head_kept_bridge_replaces_tail():
+    """v2 保位语义：一轮按名次钉住（含两轮同击的 K_DOUBLE 保持 rank1），
+    二轮强桥接新键（扩展查询前 3 名）只准替换尾部槽；去重按 key 生效。"""
     store = FakeStore(
         routes={
-            # 具体钩子（二轮线索）在前：二轮查询 "pine question alpha" 命中 alpha
             "alpha": [("K_DOUBLE", 0.6, None), ("K_R2", 0.5, None)],
-            # 宽泛钩子（原问题词面）：一轮 + 二轮查询都含 "pine question"
-            # ⇒ K_DOUBLE 恰好两轮都命中（这正是被测语义）
             "pine question": [("K_DOUBLE", 0.9, None), ("K_ONE", 0.8, None),
                               ("K_TWO", 0.7, None)],
         },
-        # 命中文本除 alpha 外全是纯数字 ⇒ 唯一线索 alpha ⇒ 二轮恰一条查询，
-        # RRF 各项可手算（见断言）
         texts={"K_DOUBLE": "alpha 700 701", "K_ONE": "800 801 802",
                "K_TWO": "900 901", "K_R2": "1000 1001 1002"})
-    results, trace = MultiHopRecall(store, k1=3, k_final=10,
-                                    max_clues=2).recall("pine question", 10)
+    results, trace = MultiHopRecall(store, k1=3, k_final=3, max_clues=2,
+                                    bridge_slots=2, strong_rank=3).recall(
+        "pine question", 3)
     keys = [k for k, _s, _g in results]
-    assert len(keys) == len(set(keys)), "RRF 合并后同 key 只许出现一次"
-    assert keys[0] == "K_DOUBLE", "两轮都命中的 key 必须排第一"
-    assert trace["key_rounds"]["K_DOUBLE"] == [1, 2]
-    assert trace["key_rounds"]["K_ONE"] == [1]
+    assert len(keys) == len(set(keys)), "合并后同 key 只许出现一次"
+    # keep = 3-2 = 1 ⇒ 一轮只保 rank1，K_R2（二轮 rank2 ≤ strong3）顶替尾部
+    assert keys[0] == "K_DOUBLE", "一轮 rank1 必须钉住"
+    assert "K_R2" in keys, "二轮强桥接新键必须补位"
+    assert trace["key_rounds"]["K_DOUBLE"] == [1]
     assert trace["key_rounds"]["K_R2"] == [2]
     assert trace["round2_queries"] == ["pine question alpha"]
-    # 手算对照：K_DOUBLE = 1/61+1/61 > K_ONE = 1/62（同分与 K_R2 按 key 字典序）
-    by_key = {k: s for k, s, _g in results}
-    assert by_key["K_DOUBLE"] == pytest.approx(2 / 61)
-    assert by_key["K_ONE"] == pytest.approx(1 / 62)
-    assert keys.index("K_ONE") < keys.index("K_R2")
-    # 4 个 key 里来自 round2 的占 2 个
-    assert abs(trace_summary(trace)["round2_share"] - 0.5) < 1e-6
+    share = trace_summary(trace)["round2_share"]
+    assert share > 0, "有桥接新键入场时 round2_share 必须非零（取证口径）"
 
 
-def test_rrf_matches_reference_formula():
-    """融合分 = Σ 1/(60+rank)：手工算一遍对照实现输出。"""
+def test_weak_bridge_never_fires():
+    """二轮命中里排不进前 strong_rank 的新键不许入场（v2 防票海的核心闸）。"""
     store = FakeStore(
-        routes={"needle": [("A", 0.9, None), ("B", 0.8, None)]},
-        texts={"A": "", "B": ""})               # 无线索词 ⇒ 无二轮查询
-    results, _trace = MultiHopRecall(store, k1=2, k_final=5).recall("needle", 5)
-    by_key = {k: s for k, s, _g in results}
-    assert by_key["A"] == pytest.approx(1.0 / (60 + 1))
-    assert by_key["B"] == pytest.approx(1.0 / (60 + 2))
+        routes={"needle": [("A", 0.9, None), ("B", 0.8, None), ("C", 0.7, None)],
+                "needle alpha": [("A", 0.9, None), ("B", 0.8, None),
+                                 ("C", 0.7, None), ("W", 0.3, None)]},
+        texts={"A": "alpha 700", "B": "801", "C": "802"})
+    # k_final=3, bridge_slots=1 ⇒ keep=2；二轮新键 W 排 rank4（> strong_rank=3）
+    # ⇒ 不许顶掉一轮的 C
+    results, trace = MultiHopRecall(store, k1=3, k_final=3, max_clues=1,
+                                    bridge_slots=1, strong_rank=3).recall(
+        "needle", 3)
+    keys = [k for k, _s, _g in results]
+    assert keys == ["A", "B", "C"], f"弱桥接不得入场: {keys}"
+    assert trace["keys_from_round2"] == []
 
 
 # ===========================================================================
