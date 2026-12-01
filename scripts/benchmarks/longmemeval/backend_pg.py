@@ -356,6 +356,29 @@ class PGQuestionStore:
     # 对外契约接口
     # ------------------------------------------------------------------
 
+    def session_of(self, keys: List[str]) -> Dict[str, str]:
+        """{frag_key: session_id} —— D 形态（agg.SessionAggregator）的键→会话映射。
+
+        与 sqlite 臂同口径：载体是灌库时登记的内存对照表 ``_turn_of_key``
+        （ingest_turns 本来就记 ``(session_id, session_turn_no)``），零 SQL、
+        零 schema 变化。查不到的键不在返回映射里（agg 侧归 pseudo-session 兜底）。
+        """
+        out: Dict[str, str] = {}
+        for k in keys:
+            tid = self._turn_of_key.get(k)
+            if tid is not None:
+                out[k] = tid[0]
+        return out
+
+    def turn_no_of(self, keys: List[str]) -> Dict[str, int]:
+        """{frag_key: session_turn_no} —— 聚合填充的「会话内原始轮次顺序」来源。"""
+        out: Dict[str, int] = {}
+        for k in keys:
+            tid = self._turn_of_key.get(k)
+            if tid is not None:
+                out[k] = tid[1]
+        return out
+
     def render_texts(self, keys: List[str]) -> Dict[str, str]:
         """{frag_key: 「日期头\\nrole: 正文」}（与 sqlite 臂同模板：Turn.with_header）。"""
         return {k: self._text_of_key[k] for k in keys if k in self._text_of_key}
