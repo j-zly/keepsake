@@ -38,6 +38,13 @@ REQUIRED_FIELDS = (
 #: 会话日期头模板 —— 与 LongMemEval 官方 prompt 口径一致
 DATE_HEADER_FMT = "[Conversation date: {date}]"
 
+#: 摘要条目（G 形态）的日期头模板 —— 视觉上与真轮次区分（防 reader 把
+#: 「summary:」行当对话原文引用），模板括号对齐 DATE_HEADER_FMT
+SUMM_HEADER_FMT = "[Session summary date: {date}]"
+
+#: 摘要条目的会话内轮次号（0 = 排在真轮次之前 —— 真轮次从 1 起）
+SUMM_TURN_NO = 0
+
 #: haystack_dates 原串形如 ``2023/04/10 (Mon) 17:50`` —— 日期与时间之间隔着
 #: ``(Mon)`` 星期中缀，正则必须跳过它（漏了就是把时间整个丢了）
 _DATE_LEAD_RE = re.compile(

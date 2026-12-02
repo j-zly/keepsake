@@ -44,6 +44,8 @@ from backend_pg import make_question_store
 from multihop import MultiHopRecall, trace_summary
 from agg import SessionAggregator, agg_summary
 from evidence_gate import EntityQuery, gate_summary
+from summarize import (SessionSummarizer, inject_summaries,  # noqa: F401 —
+                       summarize_question, summ_key)          # G 形态加料器
 
 # ---------------------------------------------------------------------------
 # 上下文拼装复用 run_bench.build_context（同一份实现，两臂同形上下文）
@@ -54,8 +56,10 @@ def run_question(question: Dict[str, Any], store: Any,
                  reader: Any, mode: str, k: int,
                  multihop: bool = False,
                  agg: str = "none",
-                 gate: str = "none") -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """单题：灌库 → 检索 → 拼上下文 → reader → (假设行, 检索行)。
+                 gate: str = "none",
+                 summarizer: Optional[Any] = None
+                 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """单题：灌库 → [摘要加料] → 检索 → 拼上下文 → reader → (假设行, 检索行)。
 
     与 run_bench.run_question 逐字同口径（金标分母 = 本题 has_answer=true 的
     轮数；弃权题照跑照记；recall_at_k 分母 0 ⇒ None）。store 必须是本题专属
@@ -72,10 +76,26 @@ def run_question(question: Dict[str, Any], store: Any,
     ``gate="coverage"`` 时 recall 走 EntityQuery 证据充分性闸门（E 形态，
     与 sqlite 臂同一套包装）；retrieval 行多带 ``gate`` 摘要字段。缺省
     "none" ⇒ 与基线逐字节一致。三者互斥（叠加口径未验证）。
+
+    ``summarizer`` 非 None 时（G 形态加料，与 sqlite 臂同口径）：灌库后、
+    检索前逐会话生成/读缓存摘要并注入（``SUMM:<sid>`` 键 + ``sess:`` 标签）；
+    retrieval 行多带 ``summ`` 计数字段。None ⇒ 与基线逐字节一致。摘要与
+    ``--agg/--gate/--multihop`` 不互斥（加料，不是换装法）。
     """
     qid = str(question["question_id"])
     turns = list(iter_turns(question))
     store.ingest_turns(turns)
+
+    summ_field: Optional[Dict[str, Any]] = None
+    if summarizer is not None:
+        sids = list(question.get("haystack_session_ids") or [])
+        turns_by_sid: Dict[str, list] = {}
+        for t in turns:
+            turns_by_sid.setdefault(t.session_id, []).append(t)
+        summaries, counts = summarize_question(qid, sids, turns_by_sid,
+                                               summarizer)
+        inject_summaries(store, qid, summaries)
+        summ_field = counts
 
     mh_field: Optional[Dict[str, Any]] = None
     agg_field: Optional[Dict[str, Any]] = None
@@ -128,6 +148,8 @@ def run_question(question: Dict[str, Any], store: Any,
         ret_row["agg"] = agg_field
     if gate_field is not None:
         ret_row["gate"] = gate_field
+    if summ_field is not None:
+        ret_row["summ"] = summ_field
     return hyp_row, ret_row
 
 
@@ -167,6 +189,24 @@ def main(argv: Optional[List[str]] = None) -> int:
                          "下限 k_min=3、上限 k_max=20；缺省 none = 固定 k 条，"
                          "与基线逐字节一致；开启时 retrieval 行新增 gate 摘要"
                          "字段；与 --agg / --multihop 互斥）")
+    ap.add_argument("--summarize", dest="summarize", action="store_true",
+                    default=False,
+                    help="G 形态加料：每会话预生成一条 LLM 摘要作为额外记忆条目"
+                         "注入（键 SUMM:<sid>、tags 带 sess:<sid>+kind:summary），"
+                         "F/agg/gate 装法下按会话归组以「一条顶十条」密度进窗；"
+                         "缺省关 = 行为与基线逐字节一致；与 --agg/--gate/"
+                         "--multihop 不互斥（加料，不是换装法）")
+    ap.add_argument("--summary-base-url", dest="summary_base_url", default="",
+                    help="G 形态：OpenAI 兼容 chat/completions 基址（摘要生成用）")
+    ap.add_argument("--summary-model", dest="summary_model", default="",
+                    help="G 形态：摘要模型名（进磁盘缓存键 —— 换模型即重生成）")
+    ap.add_argument("--summary-key-file", dest="summary_key_file", default="",
+                    help="G 形态：密钥文件（明文不进命令行）")
+    ap.add_argument("--summary-timeout", dest="summary_timeout", type=float,
+                    default=60.0, help="G 形态：单摘要请求超时秒数")
+    ap.add_argument("--summary-cache-dir", dest="summary_cache_dir", default="",
+                    help="G 形态：摘要磁盘缓存目录（缺省 <out>/summ_cache/；"
+                         "命中不发请求 —— 断点续跑的关键）")
     args = ap.parse_args(argv)
     if args.multihop and args.agg == "session":
         ap.error("--multihop 与 --agg session 互斥（D 形态池名次按单轮 recall "
@@ -186,6 +226,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     done = load_done_ids(out_dir)
 
     reader = make_reader(args)
+    # G 形态加料器：--summarize 开 ⇒ 三旗标齐才造；缺省关 = None（摘要路径
+    # 完全跳过）。缓存目录缺省 <out>/summ_cache/。
+    summarizer: Optional[Any] = None
+    if args.summarize:
+        if not (args.summary_base_url and args.summary_model):
+            ap.error("--summarize 需要 --summary-base-url 与 --summary-model")
+        cache_dir = (Path(args.summary_cache_dir) if args.summary_cache_dir
+                     else out_dir / "summ_cache")
+        summarizer = SessionSummarizer(
+            args.summary_base_url, args.summary_model,
+            key_file=args.summary_key_file, timeout_s=args.summary_timeout,
+            max_retries=2, cache_dir=cache_dir)
     # 嵌入器：三旗标齐 --embed-base-url/--embed-model 才造（key-file 可空 =>
     # 主包按「无凭据」降级为纯 BM25 路）；缺省 = 纯 BM25 路
     embedder = None
@@ -209,7 +261,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         try:
             hyp_row, ret_row = run_question(q, store, reader, args.mode, args.k,
                                             multihop=args.multihop, agg=args.agg,
-                                            gate=args.gate)
+                                            gate=args.gate,
+                                            summarizer=summarizer)
         except Exception as e:      # noqa: BLE001 — 单题失败记错继续
             n_fail += 1
             print(f"[fail] {qid}: {type(e).__name__}: {e}", file=sys.stderr)
@@ -230,6 +283,7 @@ def main(argv: Optional[List[str]] = None) -> int:
           f"k={args.k} embed={'on(' + args.embed_model + ')' if embedder else 'off(bm25-only)'} "
           f"multihop={'on' if args.multihop else 'off'} "
           f"agg={args.agg} gate={args.gate} "
+          f"summ={'on(' + args.summary_model + ')' if summarizer else 'off'} "
           f"| 跑通 {n_run} / 跳过(续跑) {n_skip} / 失败 {n_fail} / 总题 {len(questions)}")
     print(f"lme_run_pg: 输出 {hyp_path} + {ret_path}")
     return 0

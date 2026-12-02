@@ -41,6 +41,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+from lme_data import DATE_HEADER_FMT, SUMM_HEADER_FMT, SUMM_TURN_NO  # noqa: F401 — DATE_HEADER_FMT 由 Turn.date_header 使用
 # ---------------------------------------------------------------------------
 # 常量 —— 逐字镜像自主包（镜像: core/pg.py / core/shared.py）
 # ---------------------------------------------------------------------------
@@ -262,6 +263,10 @@ class MemoryStore:
         self._text_of_key: Dict[str, str] = {}
         # {session_id: 已灌 session_turn_no 集合} —— 续跑幂等判重键
         self._ingested_turns: Dict[str, set] = {}
+        # {session_id: (日期原串, ISO)} —— 摘要条目（ingest_summary）的
+        # created/日期头来源（ingest_turns 逐轮登记，同 sid 后到覆先到）
+        self._summary_date_of: Dict[str, str] = {}
+        self._summary_created: Dict[str, str] = {}
         self._ensure_schema()
 
     # ------------------------------------------------------------------
@@ -353,6 +358,10 @@ class MemoryStore:
             self._ingested_turns[turn.session_id].add(tid[1])
             self._turn_of_key[key] = tid
             self._text_of_key[key] = turn.with_header()
+            # 摘要条目（ingest_summary）的 created/日期头来源：同 sid 后到覆先到
+            # （同会话多轮同日期，值恒同 —— 覆盖无信息损失）
+            self._summary_date_of[turn.session_id] = turn.session_date
+            self._summary_created[turn.session_id] = turn.session_date_iso or ""
             if getattr(turn, "gold", False):
                 self._gold_keys[tid] = key
             written += 1
@@ -626,6 +635,75 @@ class MemoryStore:
     def gold_index(self) -> Dict[Tuple[str, int], str]:
         """金标轮对照表 ``{(session_id, session_turn_no): frag_key}``（只读视图）。"""
         return dict(self._gold_keys)
+
+    # ------------------------------------------------------------------
+    # 摘要条目（G 形态：会话摘要中间层；键 SUMM:<sid>，tags 带 sess/kind）
+    # ------------------------------------------------------------------
+
+    def ingest_summary(self, question_id: str, session_id: str,
+                       text: str) -> Optional[str]:
+        """一个会话摘要 → 额外记忆条目（键 ``SUMM:<sid>``）。
+
+        * tags = ``agent:bench sess:<sid> kind:summary``：``sess:`` 标签是
+          生产聚合的归组正路（基准臂走 ``session_of`` 内存映射，两者同值），
+          ``kind:summary`` 供按种类单独识别；tags 进 FTS 第三路（不词干化，
+          与主包口径一致）—— 摘要条目因此可被 ``sess``/``kind`` 词面召回。
+        * 复用轮次条目的写库管线（三路索引/entities/embed/hash 全同路），
+          零 schema 变化；``session_turn_no=0``（真轮次从 1 起 ⇒ session_of/
+          turn_no_of 归组不与真轮撞号，聚合「会话内原始轮次序」把预览板排在
+          会话首轮之前）。
+        * created = 该会话日期 ISO（摘要与本会话轮次同钟，时间衰减不越位）；
+          gold=False（摘要不是金标轮，recall 的 gold 对照天然 False）。
+        * 幂等：同键重复灌入走 SQLite 主键冲突 —— 这里显式先查后插，
+          重复调用返回 None 不重写。
+        * 返回写入的键；``text`` 空白 ⇒ None（宁缺毋滥的入库侧兜底）。
+        """
+        content = str(text or "").strip()
+        if not content:
+            return None
+        key = f"SUMM:{session_id}"
+        conn = self._conn_or_raise()
+        if conn.execute("SELECT 1 FROM ks_fragment WHERE key = ?",
+                        (key,)).fetchone():
+            return None
+        created = self._summary_created.get(session_id, "")
+        tags = f"agent:{AGENT_ID} sess:{session_id} kind:summary"
+        entities = ",".join(sorted({w for w in LEXEME_RE.findall(content)}))[:2000]
+        tokens = _fts_tokens(content, entities, tags)
+        blob = None
+        if self._embedder is not None:
+            vec = self._embedder.get_embedding(content)
+            if vec:
+                blob = struct.pack(f"{len(vec)}f", *vec)
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                "INSERT INTO ks_fragment (key, content, tags, category, source, "
+                "created, sentiment_score, sentiment_label, feedback_score, "
+                "entities, fragment_type, valid_until, is_archived, "
+                "superseded_by, superseded_at, corrected_at, invalid_at, "
+                "is_latest, applicability, "
+                "hash, content_tsv, rev) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (key, content, tags, "summary", "longmemeval",
+                 created, "0", "", "0", entities, "summary", "", "0",
+                 "", "", "", "", "1", "", _sha12(content), tokens, "1"),
+            )
+            if blob:
+                conn.execute("UPDATE ks_fragment SET embed_bin = ? WHERE key = ?",
+                             (sqlite3.Binary(blob), key))
+            conn.execute(f"DELETE FROM {FTS_TABLE} WHERE frag_key = ?", (key,))
+            if tokens:
+                conn.execute(
+                    f"INSERT INTO {FTS_TABLE} (frag_key, content_tok) VALUES (?,?)",
+                    (key, tokens))
+            conn.execute("COMMIT")
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        self._turn_of_key[key] = (session_id, 0)
+        self._text_of_key[key] = f"{SUMM_HEADER_FMT.format(date=self._summary_date_of.get(session_id, ''))}\nsummary: {content}"
+        return key
 
     def turn_count(self) -> int:
         """已灌轮数（已灌条目计数，含空轮）—— 续跑幂等断言用。"""

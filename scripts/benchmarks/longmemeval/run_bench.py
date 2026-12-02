@@ -50,6 +50,8 @@ from memory_store import MemoryStore, make_question_store
 from multihop import MultiHopRecall, trace_summary
 from agg import SessionAggregator, agg_summary
 from evidence_gate import EntityQuery, gate_summary
+from summarize import (SessionSummarizer, inject_summaries,  # noqa: F401 —
+                       summarize_question, summ_key)          # G 形态加料器
 
 # ---------------------------------------------------------------------------
 # Reader 两档
@@ -215,8 +217,10 @@ def run_question(question: Dict[str, Any], store: MemoryStore,
                  reader: Any, mode: str, k: int,
                  multihop: bool = False,
                  agg: str = "none",
-                 gate: str = "none") -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    """单题：灌库 → 检索 → 拼上下文 → reader → (假设行, 检索行)。
+                 gate: str = "none",
+                 summarizer: Optional[Any] = None
+                 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """单题：灌库 → [摘要加料] → 检索 → 拼上下文 → reader → (假设行, 检索行)。
 
     🔴 store 必须是**本题专属**的空库（``make_question_store`` 工厂，用完 close）
     —— LongMemEval 的检索测量是 per-question 的，num_gold / recall@k 分母 /
@@ -234,10 +238,31 @@ def run_question(question: Dict[str, Any], store: MemoryStore,
     充分性闸门（E 形态，store 被 wrap，灌库/close 面不变）；retrieval 行多带
     一个 ``gate`` 摘要字段。缺省 "none" ⇒ 与基线逐字节一致。
     三者互斥：叠加口径未在基准上验证过，harness 入口直接报错。
+
+    ``summarizer`` 非 None 时（G 形态加料）：灌入原始轮次**之后**、检索
+    **之前**，逐会话生成/读缓存摘要并作为额外条目注入（``SUMM:<sid>`` 键 +
+    ``sess:`` 标签 ⇒ F/agg/gate 的归组逻辑自然吃到）；retrieval 行多带一个
+    ``summ`` 计数字段 ``{sessions_total, sessions_done, failed, cached_hits}``
+    （数字卫生全 int）。None ⇒ 完全跳过摘要路径，行为与基线逐字节一致
+    （``--summarize`` 缺省关的回归锁）。摘要与 ``--agg/--gate/--multihop``
+    不互斥 —— 它是加料不是换装法，任何形态都能叠加。
     """
     qid = str(question["question_id"])
     turns = list(iter_turns(question))
     store.ingest_turns(turns)
+
+    summ_field: Optional[Dict[str, Any]] = None
+    if summarizer is not None:
+        # G 形态加料：按会话分组 → 逐会话摘要（缓存优先）→ 注入为额外条目。
+        # 失败的会话宁缺毋滥跳过（不进 summaries，不挡题）。
+        sids = list(question.get("haystack_session_ids") or [])
+        turns_by_sid: Dict[str, list] = {}
+        for t in turns:
+            turns_by_sid.setdefault(t.session_id, []).append(t)
+        summaries, counts = summarize_question(qid, sids, turns_by_sid,
+                                               summarizer)
+        inject_summaries(store, qid, summaries)
+        summ_field = counts
 
     mh_field: Optional[Dict[str, Any]] = None
     agg_field: Optional[Dict[str, Any]] = None
@@ -292,6 +317,8 @@ def run_question(question: Dict[str, Any], store: MemoryStore,
         ret_row["agg"] = agg_field
     if gate_field is not None:
         ret_row["gate"] = gate_field
+    if summ_field is not None:
+        ret_row["summ"] = summ_field
     return hyp_row, ret_row
 
 
@@ -322,6 +349,24 @@ def main(argv: Optional[List[str]] = None) -> int:
                     help="E 形态：证据充分性闸门（覆盖率信号决定每题装几条，"
                          "下限 k_min=3、上限 k_max=20；缺省 none = 固定 k 条，"
                          "行为与基线逐字节一致；与 --agg / --multihop 互斥）")
+    ap.add_argument("--summarize", dest="summarize", action="store_true",
+                    default=False,
+                    help="G 形态加料：每会话预生成一条 LLM 摘要作为额外记忆条目"
+                         "注入（键 SUMM:<sid>、tags 带 sess:<sid>+kind:summary），"
+                         "F/agg/gate 装法下按会话归组以「一条顶十条」密度进窗；"
+                         "缺省关 = 行为与基线逐字节一致；与 --agg/--gate/"
+                         "--multihop 不互斥（加料，不是换装法）")
+    ap.add_argument("--summary-base-url", dest="summary_base_url", default="",
+                    help="G 形态：OpenAI 兼容 chat/completions 基址（摘要生成用）")
+    ap.add_argument("--summary-model", dest="summary_model", default="",
+                    help="G 形态：摘要模型名（进磁盘缓存键 —— 换模型即重生成）")
+    ap.add_argument("--summary-key-file", dest="summary_key_file", default="",
+                    help="G 形态：密钥文件（明文不进命令行）")
+    ap.add_argument("--summary-timeout", dest="summary_timeout", type=float,
+                    default=60.0, help="G 形态：单摘要请求超时秒数")
+    ap.add_argument("--summary-cache-dir", dest="summary_cache_dir", default="",
+                    help="G 形态：摘要磁盘缓存目录（缺省 <out>/summ_cache/；"
+                         "命中不发请求 —— 断点续跑的关键）")
     args = ap.parse_args(argv)
     if args.multihop and args.agg == "session":
         ap.error("--multihop 与 --agg session 互斥（D 形态池名次按单轮 recall "
@@ -341,6 +386,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     done = load_done_ids(out_dir)
 
     reader = make_reader(args)
+    # G 形态加料器：--summarize 开 ⇒ 三旗标齐才造（--summary-base-url /
+    # --summary-model 必填，缺 ⇒ argparse 报错不静默降级）；缺省关 = None，
+    # 摘要路径完全跳过。缓存目录缺省 <out>/summ_cache/。
+    summarizer: Optional[SessionSummarizer] = None
+    if args.summarize:
+        if not (args.summary_base_url and args.summary_model):
+            ap.error("--summarize 需要 --summary-base-url 与 --summary-model")
+        cache_dir = (Path(args.summary_cache_dir) if args.summary_cache_dir
+                     else out_dir / "summ_cache")
+        summarizer = SessionSummarizer(
+            args.summary_base_url, args.summary_model,
+            key_file=args.summary_key_file, timeout_s=args.summary_timeout,
+            max_retries=2, cache_dir=cache_dir)
     n_run = n_skip = n_fail = 0
     for q in questions:
         qid = str(q["question_id"])
@@ -355,7 +413,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         try:
             hyp_row, ret_row = run_question(q, store, reader, args.mode, args.k,
                                             multihop=args.multihop, agg=args.agg,
-                                            gate=args.gate)
+                                            gate=args.gate,
+                                            summarizer=summarizer)
         except Exception as e:      # noqa: BLE001 — 单题失败记错继续
             n_fail += 1
             print(f"[fail] {qid}: {type(e).__name__}: {e}", file=sys.stderr)
@@ -370,6 +429,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"run_bench: dataset={args.dataset} reader={reader.name} mode={args.mode} "
           f"k={args.k} multihop={'on' if args.multihop else 'off'} "
           f"agg={args.agg} gate={args.gate} "
+          f"summ={'on(' + args.summary_model + ')' if summarizer else 'off'} "
           f"| 跑通 {n_run} / 跳过(续跑) {n_skip} / 失败 {n_fail} "
           f"/ 总题 {len(questions)}")
     print(f"run_bench: 输出 {hyp_path} + {ret_path}")
