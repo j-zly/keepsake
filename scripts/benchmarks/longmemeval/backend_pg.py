@@ -40,6 +40,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from lme_data import SUMM_HEADER_FMT  # 摘要条目日期头单点：与 sqlite 臂逐字同模板
+
 logger = logging.getLogger("lme.backend_pg")
 
 #: DSN 环境变量名（与主包 api.config.PG_DSN_ENV 同名；独立声明避免 import 主包）
@@ -172,6 +174,10 @@ class PGQuestionStore:
         self._turn_of_key: Dict[str, Tuple[str, int]] = {}
         # {frag_key: 日期头+正文} —— render_texts 的渲染视图
         self._text_of_key: Dict[str, str] = {}
+        # {session_id: (日期原串, ISO)} —— 摘要条目（ingest_summary）的
+        # created/日期头来源（ingest_turns 逐轮登记，同 sid 后到覆先到）
+        self._summary_date_of: Dict[str, str] = {}
+        self._summary_created: Dict[str, str] = {}
         self._created = False
         self._store: Optional[Any] = None
         self._create_db()
@@ -281,6 +287,9 @@ class PGQuestionStore:
                 raise RuntimeError(f"backend_pg: upsert 失败 key={key}")
             self._turn_of_key[key] = tid
             self._text_of_key[key] = turn.with_header()
+            # 摘要条目（ingest_summary）的 created/日期头来源：同 sid 后到覆先到
+            self._summary_date_of[turn.session_id] = turn.session_date
+            self._summary_created[turn.session_id] = turn.session_date_iso or ""
             if getattr(turn, "gold", False):
                 self._gold_keys[tid] = key
             written += 1
@@ -289,6 +298,48 @@ class PGQuestionStore:
     # ------------------------------------------------------------------
     # 检索（生产混合路：有 embedder = BM25+KNN RRF 融合；无 = BM25 单路）
     # ------------------------------------------------------------------
+
+    # ------------------------------------------------------------------
+    # 摘要条目（G 形态：会话摘要中间层；与 sqlite 臂同口径）
+    # ------------------------------------------------------------------
+
+    def ingest_summary(self, question_id: str, session_id: str,
+                       text: str) -> Optional[str]:
+        """一个会话摘要 → 额外记忆条目（键 ``SUMM:<sid>``）。
+
+        与 ``memory_store.MemoryStore.ingest_summary`` 逐字同口径：tags =
+        ``agent:bench sess:<sid> kind:summary``（``sess:`` 归组正路 +
+        ``kind:`` 识别），created = 该会话日期 ISO，gold=False，
+        ``session_turn_no=0``（不与真轮撞号）。走 ``upsert_fragment`` 既有
+        API（upsert 幂等 —— 重复调用覆盖同键，不重复计数）。返回键；
+        ``text`` 空白 ⇒ None（宁缺毋滥的入库侧兜底）。
+        """
+        content = str(text or "").strip()
+        if not content:
+            return None
+        key = f"SUMM:{session_id}"
+        fields = {
+            "key": key,
+            "content": content,
+            "tags": f"agent:bench sess:{session_id} kind:summary",
+            "category": "summary",
+            "source": "longmemeval",
+            "created": self._summary_created.get(session_id, ""),
+            "sentiment_score": "0",
+            "sentiment_label": "",
+            "feedback_score": "0",
+            "fragment_type": "summary",
+            "valid_until": "",
+            "is_archived": "0",
+            "invalid_at": "",
+        }
+        if not self._store.upsert_fragment(fields):
+            raise RuntimeError(f"backend_pg: upsert 失败 key={key}")
+        self._turn_of_key[key] = (session_id, 0)
+        self._text_of_key[key] = (
+            f"{SUMM_HEADER_FMT.format(date=self._summary_date_of.get(session_id, ''))}"
+            f"\nsummary: {content}")
+        return key
 
     def recall(self, query: str, k: int = 10) -> List[Tuple[str, float, Optional[bool]]]:
         """检索 top-k：``[(fragment_key, score, gold_flag_or_None)]``。

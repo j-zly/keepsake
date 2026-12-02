@@ -380,3 +380,54 @@ k_min 条（两种退化语义在 trace 里可区分）；store 无 `render_text
 k=20、target/k_min/k_max 缺省值是否合适，**由主脑全量复跑（500 题，对照
 固定 k=10 与 k=20、同 reader/judge 同 limit、看 per_type）裁决** —— 本仓
 代码与 README 只提供机制与诊断字段，不构成结论。
+
+## G 形态：会话摘要中间层（session summary injection，每会话一条整墙预览）
+
+**机制**：`summarize.py` 不换检索器 —— 每题的**每个会话**预生成一条 LLM
+摘要，作为**额外记忆条目**混入库：键 ``SUMM:<sid>``、tags 含 ``sess:<sid>``
+与 ``kind:summary``（键前缀与标签**双保险**）。检索侧任何按 sess 归组的
+逻辑自动把它归进本会话的组 —— 基准臂走 ``SessionAggregator`` 的
+``session_of`` 映射、生产 F 装法走 ``sess:`` 标签，两路同值；会话内时序按
+``turn_no=0`` 排在真轮次之前（预览板置顶）。F 装法下它以「一条顶十条」的
+密度参与限槽填充 —— 装进窗口的不再全是碎砖，多了一块整墙的预览板。
+
+**与 F 的关系（容量 vs 密度）**：F（限槽聚合 + 放大池，85.1）修的是
+「装不下」—— 窗口槽位跨会话公平分配；G 修的是「装进去的都是碎砖」——
+每个槽位里的信息密度。两者正交可叠加：``--summarize --agg session --k 20``
+即 G 臂推荐组合（摘要与 ``--agg/--gate/--multihop`` **不互斥**，它是加料
+不是换装法；与 ``--mode score/judge`` 阶段无关）。
+
+**旗标用法**：`run_bench.py` / `lme_run_pg.py` 加 `--summarize`（开关）+
+`--summary-base-url/--summary-model/--summary-key-file`（OpenAI 兼容
+chat/completions，judge.py 同款参数风格，密钥只从文件读）+
+`--summary-timeout`（缺省 60s）+ `--summary-cache-dir`（缺省
+``<out>/summ_cache/``）。**缺省关 ⇒ 行为与基线逐字节一致**（retrieval 行无
+``summ`` 字段、库里无 SUMM 键；fixture 回归锁在
+`tests/test_summarize.py`）。开启时 `retrieval.jsonl` 每题行新增 ``summ``
+计数字段：`{sessions_total, sessions_done, failed, cached_hits}`（数字卫生
+全 int；failed 高 ⇒ 摘要模型/网络不稳，宁缺毋滥语义生效中）。
+
+**失败语义（宁缺毋滥，红线级）**：单会话摘要调用失败（网络 / HTTP 非 200 /
+响应形状坏 / 坏 JSON / 空正文）⇒ 该会话**不产摘要条目**，trace 记
+``failed``，stderr 记定位，不挡题 —— **绝不重试超过 max_retries（钉死 2
+发）、绝不用模板话填假摘要**。坏摘要比没有更毒：一条错误或幻觉的「整墙
+预览」会以高密度挤占检索窗口，污染 reader 视野且难以从分数上归因。失败
+不落缓存（可能只是网络抖动；缓存失败等于永久放弃重试机会）。
+
+**磁盘缓存（断点续跑的关键）**：缓存键 = sha256(question_id|sid|model) 前
+16 hex（原文不进文件名），文件带 ``model`` 字段双保险（换模型复用同 out
+目录按 miss 重生成）。命中不发请求 —— 500 题 × 平均会话数（oracle 实测
+~1.9 会话/题，最重题几十个会话）≈ **~950 次轻量调用**（预算公式：题数 ×
+平均会话数 × ~1；任务书按重尾分布估 4000 次 —— 以缓存目录文件数为准），
+一次跑完不挂是奢望，中断后重跑靠缓存秒回已完成的会话。
+
+**离线用例与演示**：`tests/test_summarize.py`（23 例，stub LLM —— ask 注入
+callable + stdlib 假服务两条路，零真网络）。demo：
+`demo_summarize.py`（3 题端到端，RC=0 打印 `DEMO_SUMM=PASS`）。
+
+**生产前置（须 G 臂全量坐实才谈接线）**：本形态目前**只在基准 harness
+里**，主包 `src/` 一律未动。接线门槛：LongMemEval 全量（500 题）G 臂
+（推荐 `--summarize --agg session --k 20`，对照 F 纯装法同 reader/judge 同
+limit）**总分净增益 ≥ 4 点噪声地板**，且 per_type 上不伤 single-session
+类；否则宁可不开 —— 摘要中间层的收益假设是「密度」，若真数据上不成立，
+多出来的调用与摘要延迟就是纯成本。
