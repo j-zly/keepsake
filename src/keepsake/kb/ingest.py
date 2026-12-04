@@ -81,6 +81,44 @@ DEFAULT_CONTENT_TYPE = CONTENT_TYPE_NOTE
 #: 单块字符上限（v3 同值）。中文按字符切，不是按字节。
 MAX_CHUNK_LEN = 1200
 
+# --------------------------------------------------------------------------
+# 分词对齐列（chunks.text_seg）：检索分词单源在 KB 的落点
+# --------------------------------------------------------------------------
+# 🔴 **本模块是这根列的唯一定义处**（纪律同 `AGENT_ID_COLUMN`）。
+# 列的迁移 SQL 在 `TEXT_SEG_MIGRATION_HINT`（docs/sql/20261204_kb_text_seg.sql
+# 同款）；写入经 `replace_chunks`（chunk 落库的唯一路径）。
+#
+# 🔴 **分词口径只有一份**：`core.shared.tsv_lexemes`（与记忆侧 `content_tsv`
+# 同一个函数）—— 在 KB 侧另写一份 to_tsvector/分词 =「只放宽读、禁第二副本」
+# 要防的那类漂移，不许。
+#
+# 🔴 **为什么存「词元串」而不是直接写 tsvector**：`tsv_seg` 是
+# `GENERATED ALWAYS AS to_tsvector('simple', text_seg)` 的生成列（PG 侧单点），
+# Python 只喂原料。`to_tsvector('simple', "记忆 存储")` 对**已切好的词元串**
+# 不再二次分词（空格即边界），索引词元 = `tsv_lexemes` 的输出逐字同形。
+
+#: chunks 分词对齐列名。
+TEXT_SEG_COLUMN = "text_seg"
+#: 老库补列的迁移 SQL —— 报给人看的（生产迁移由主脑执行；完整脚本见
+#: `docs/sql/20261204_kb_text_seg.sql`，含 tsv_seg 生成列与 GIN 索引）。
+TEXT_SEG_MIGRATION_HINT = (
+    "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS text_seg text;"
+    " ALTER TABLE chunks ADD COLUMN IF NOT EXISTS tsv_seg tsvector "
+    "GENERATED ALWAYS AS (to_tsvector('simple', coalesce(text_seg,''))) STORED;"
+    " CREATE INDEX IF NOT EXISTS chunks_tsv_seg_idx ON chunks USING gin(tsv_seg);"
+)
+
+
+def chunk_text_seg(text: str) -> str:
+    """chunk 正文 → 词元串（`" ".join(tsv_lexemes(text))`，写 `text_seg` 专用）。
+
+    🔴 与查询侧（`kb/service.py` 的 `query_lexemes`）**同一个单源**的两半：
+    这半是索引侧。空正文返回空串（生成列 `to_tsvector('simple','')` = 空 tsv，
+    该块 tsquery 查不到 —— 与 ILIKE 路径「空正文不命中非空查询」同语义）。
+    """
+    from keepsake.core.shared import tsv_lexemes        # noqa: PLC0415 — 延迟导入，避免加载期环
+    return " ".join(tsv_lexemes(text or ""))
+
 #: 灌入器负责的来源类型（死文档清理范围，只此两个）。清理的**判据本身**在
 #: `scripts/kb_ingest.py`（灌入器专属：按 `(source_type, meta->>'node',
 #: meta->>'skill')` 元组比对 v3 的 live 集，不属"两处共用"），这里只留类型白名单。
@@ -135,6 +173,11 @@ DEFAULT_NAMES: Dict[str, str] = {
     "chunk_ord": "ord",
     "chunk_text": "text",
     "chunk_path": "source_path",
+    # KB 检索分词对齐（2026-12 kb_seg_recall_fix）：chunk 正文按 `tsv_lexemes`
+    # 切好的词元串。🟡 **可选列**（同上面 tags/status/agent 的纪律）：老库未迁移
+    # 时这根键探不到 ⇒ 调用方不传（空串）就压根不往这根列写（读路径的
+    # `tsv_seg` 探不到会退回旧 `tsv`/ILIKE，见 kb/service.py 的检索分叉）。
+    "chunk_seg": TEXT_SEG_COLUMN,
 }
 
 #: 标题行（Markdown 1~4 级）—— 分段的判据
@@ -270,7 +313,18 @@ def agent_source_key(source_type: str, title: str, content: str,
 # --------------------------------------------------------------------------
 
 def _names(names: Optional[Dict[str, str]]) -> Dict[str, str]:
-    return {**DEFAULT_NAMES, **(names or {})}
+    """DEFAULT_NAMES 打底 + 调用方覆盖。
+
+    🔴 **调用方「显式摘掉的键」保持摘掉**（2026-12 kb_seg_recall_fix）：老库没有
+    `text_seg` 列时，灌入器/_write_names 会从覆盖 dict 里**删掉** `chunk_seg` 键
+    （探到列才给）—— 这里若用 DEFAULT_NAMES 打底就会把键**偷偷接回去**，
+    replace_chunks 立刻给老库发带 text_seg 的 INSERT（UndefinedColumn）。
+    区分「没给」（用默认）与「给了空值」（禁写）：键存在但值为空串/None ⇒ 该列**不写**。
+    """
+    merged = {**DEFAULT_NAMES, **(names or {})}
+    if names is not None and "chunk_seg" not in names:
+        merged.pop("chunk_seg", None)
+    return merged
 
 
 def _tags_col(n: Dict[str, str]) -> str:
@@ -362,16 +416,31 @@ def replace_chunks(cur: Any, schema: str, doc_id: Any, text: str,
 
     🔴 **切块走 `chunk_document`（按类型注册表）而不是直接 `split_chunks`**：
     link 是单块，改文档时也必须仍按 link 单块重存，否则「改个摘要把 URL 切没了」。
+
+    🆕 text_seg（2026-12 kb_seg_recall_fix）：chunk 落库的**同一事务**里顺手把
+    分词词元串写进 `names["chunk_seg"]` 那根列 —— 调用方探到列才传（`write_names`
+    / 灌入器 CLI 探不到就给空串 ⇒ **老库无此列时一字不写**，向后兼容，v3 口径的
+    INSERT 列清单不变）。词元串经 `chunk_text_seg`（=`tsv_lexemes` 单源），
+    `tsv_seg` 生成列由 PG 自动算。
     """
     n = _names(names)
     cur.execute(f"DELETE FROM {schema}.{n['chunks']} WHERE {n['chunk_doc']} = %s",
                 [doc_id])
     rows = [(doc_id, i, c, source_path)
             for i, c in enumerate(chunk_document(text, content_type, title=title, url=url))]
+    seg_col = n.get("chunk_seg") or ""
     for row in rows:
-        cur.execute(f"INSERT INTO {schema}.{n['chunks']}"
-                    f"({n['chunk_doc']}, {n['chunk_ord']}, {n['chunk_text']}, {n['chunk_path']}) "
-                    f"VALUES(%s, %s, %s, %s)", row)
+        if seg_col:
+            # 分词列在：四个 v3 字段 + text_seg 一起落（同一条 INSERT，同一事务）
+            cur.execute(f"INSERT INTO {schema}.{n['chunks']}"
+                        f"({n['chunk_doc']}, {n['chunk_ord']}, {n['chunk_text']}, "
+                        f"{n['chunk_path']}, {seg_col}) "
+                        f"VALUES(%s, %s, %s, %s, %s)",
+                        (*row, chunk_text_seg(row[2])))
+        else:
+            cur.execute(f"INSERT INTO {schema}.{n['chunks']}"
+                        f"({n['chunk_doc']}, {n['chunk_ord']}, {n['chunk_text']}, {n['chunk_path']}) "
+                        f"VALUES(%s, %s, %s, %s)", row)
     return len(rows)
 
 

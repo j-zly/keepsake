@@ -37,6 +37,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from keepsake.api import audit, config
+from keepsake.core.shared import query_lexemes, tsv_lexemes
 from keepsake.govern.registry import SHARE_KB_COLUMN
 from keepsake.govern.visibility import can_remove_fragment, visible_agent_ids
 from keepsake.kb import ingest
@@ -82,6 +83,9 @@ _CAND_ID = ("id", "chunk_id", "key", "uuid")
 _CAND_DOC = ("doc_id", "document_id", "doc", "knowledge_id")
 _CAND_TITLE = ("title", "name", "doc_title", "document_title")
 _CAND_TSV = ("content_tsv", "tsv", "search_vector", "content_vector_ts")
+#: 分词对齐列（chunks.text_seg，2026-12 kb_seg_recall_fix）。**可选探测**：
+#: 老库未迁移时探不到 ⇒ 查询侧退回旧 `tsv`/ILIKE 路径（fail-open）。
+_CAND_TSV_SEG = (ingest.TEXT_SEG_COLUMN,)
 #: documents 表的时间列（可选）：探到就用，探不到就留空串 —— 时间列不是识别表结构的硬要求
 _CAND_TIME = ("updated_at", "modified_at", "last_modified_at", "updated", "created_at", "date")
 
@@ -322,6 +326,8 @@ def write_names(schema: str) -> Dict[str, str]:
         "chunk_ord": pick(chunks, _CAND_ORD, c, "切片序号"),
         "chunk_text": pick(chunks, _CAND_TEXT, c, "正文"),
         "chunk_path": pick(chunks, _CAND_SRC_PATH, c, "来源路径"),
+        # 分词对齐列：探不到 ⇒ 空串（老库未迁移；写路径不写、读路径退旧索引）。
+        "chunk_seg": next((ident(x) for x in _CAND_TSV_SEG if x in chunks), ""),
     }
 
 
@@ -501,6 +507,15 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
     与控制台检索同一口径（pending 阶段压根没切块，这里仍要带上谓词：防的是
     「批准前的行被人绕过写面塞了块」与已驳回行残留的旧块）。
     老库没有 status 列 ⇒ 不加这个谓词（存量行照常可检索，与迁移前一字不差）。
+
+    🆕 分词查询路（2026-12 kb_seg_recall_fix，`mode="seg"`）：探到 chunks 的
+    分词对齐列（`text_seg` ⇒ 生成列 `tsv_seg`）时优先走 —— 查询词先过
+    `query_lexemes(tsv_lexemes(q))`（与记忆侧**逐字同口径**的单源），再拼
+    `to_tsquery('simple', '词元' | …)` 召回 + `ts_rank` 排序；多词 AND（每个
+    分词都要命中）由同列上的 AND 式 tsquery 复核闸补齐。
+    🔴 **fail-open**：分词列不存在（老库未迁移）**或**查询词归一后为空 ⇒
+    退回旧 `tsv`/ILIKE 路径 —— 行为一字不变（旧 `tsv` 列原样保留当 fallback，
+    迁移 SQL 不回灌不删它）。
     """
     q = str(query or "").strip()
     if not q:
@@ -518,6 +533,8 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
     c_doc = pick(chunks, _CAND_DOC, config.KB_TABLE_CHUNKS, "外键(文档)")
     d_id = pick(docs, _CAND_ID, config.KB_TABLE_DOCUMENTS, "主键")
     c_tsv = next((ident(c) for c in _CAND_TSV if c in chunks), None)
+    # 分词对齐列（text_seg/生成列 tsv_seg）。老库未迁移 ⇒ None ⇒ 走旧路径。
+    c_seg = next((ident(c) for c in _CAND_TSV_SEG if c in chunks), None)
 
     joined = (f"FROM {schema}.{config.KB_TABLE_CHUNKS} c "
               f"LEFT JOIN {schema}.{config.KB_TABLE_DOCUMENTS} d "
@@ -532,11 +549,44 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
     d_status = next((ident(c) for c in _CAND_STATUS if c in docs), None)
     d_agent = next((ident(c) for c in _CAND_AGENT_ID if c in docs), None)
 
-    if c_tsv:
+    # 查询词归一：**与记忆侧逐字同口径**（`query_lexemes(tsv_lexemes(q))`，
+    # 同一个单源 `core.shared` —— 在 KB 侧另写一份分词正是「禁第二副本」要防的）。
+    # 只增不减：词干/子词/去重都在单源里做，这里不加工。
+    seg_lex = query_lexemes(tsv_lexemes(q)) if c_seg else []
+    # 分词列在但配不上生成列名（迁移形状被改过，不该发生）⇒ fail-open 退旧路。
+    # 生成列名 = text_seg 的前缀 `tsv` + `_seg`（`text_seg` → `tsv_seg`，迁移 SQL 配套）。
+    if c_seg and not (c_seg.endswith("_seg") and "tsv" + c_seg[-4:] in chunks):
+        c_seg = None
+        seg_lex = []
+
+    if c_seg and seg_lex:
+        # ---- 分词查询路（新，2026-12 kb_seg_recall_fix）----
+        # 列名不另写死：分词列探到的是 `text_seg`，其生成列就是 `tsv` 前缀 +
+        # `_seg` 后缀（`text_seg` → `tsv_seg`）—— 两根列在迁移 SQL 里一对一配套
+        # （docs/sql/20261204_kb_text_seg.sql）；上面已验过生成列真在探到的列集里。
+        tsv_seg = "tsv" + c_seg[-4:]
+        # 每个词元单引号引用（词内含 : ' 也不破语法；' 靠写两遍转义），
+        # OR 召回 + ts_rank 排序（**同一个** to_tsquery：召回与打分同口径）。
+        tsquery = " | ".join("'" + lex.replace("'", "''") + "'" for lex in seg_lex)
+        seg_tq = "to_tsquery('simple', %s)"
+        mode, where, params = "seg", f"c.{tsv_seg} @@ {seg_tq}", [tsquery]
+        rank = f"ts_rank(c.{tsv_seg}, {seg_tq})"
+        rank_params = [tsquery]
+        # 🔴 多词 AND：OR 召回吃 GIN 索引，候选里却混着「只命中部分词元」的行
+        #    ⇒ 收尾追加同一根列上的 AND 式 tsquery（`词元1 & 词元2 & …`，
+        #    每个词元都要命中 —— 与「每个分词都要命中」同义；tsvector 对 tsvector
+        #    的 `@>` 在 PG 里没有操作符，AND 复核就用 tsquery 的 & 组合）。
+        #    单/零词元不进这支（len(seg_lex) ≤ 1 时 OR 即 AND）。
+        if len(seg_lex) > 1:
+            and_query = " & ".join("'" + lex.replace("'", "''") + "'"
+                                   for lex in seg_lex)
+            where, params = f"{where} AND c.{tsv_seg} @@ {seg_tq}", [*params, and_query]
+    elif c_tsv:
+        # ---- 旧 tsvector 路（fallback，行为一字不变）----
         # 中文语料用 simple 分词（PG 默认 english 会把中文切成一坨）
         mode, where, params = "tsvector", f"c.{c_tsv} @@ plainto_tsquery('simple', %s)", [q]
         rank = f"ts_rank(c.{c_tsv}, plainto_tsquery('simple', %s))"
-        rank_params: List[Any] = [q]
+        rank_params = [q]
     else:
         mode, where, params = "ilike", f"c.{c_text} ILIKE %s", [f"%{q}%"]
         rank, rank_params = "0.0::float8", []

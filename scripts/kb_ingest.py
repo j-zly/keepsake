@@ -73,6 +73,15 @@ MAIN_CATEGORY = "main"
 #: 主文档文件名：它不拼进 title（v3 口径）
 MAIN_DOC = "SKILL.md"
 
+# 目标库（KB_PG_*）的默认连接参数 —— v3 既有口径**单点常量化**：
+# `_connect`（落库）与 `_dst_conn_params`（探 text_seg 列）共用同一份，
+# 默认值漂了就会出现「探的是 A 库、写的是 B 库」。
+KB_PG_DEFAULT_HOST = "127.0.0.1"
+KB_PG_DEFAULT_PORT = "5432"
+KB_PG_DEFAULT_DBNAME = "keepsake"
+KB_PG_DEFAULT_USER = "kbapp"
+KB_PG_DEFAULT_PASS_FILE = "/root/.kb_pgapp.pass"
+
 
 # --------------------------------------------------------------------------
 # 连库
@@ -240,6 +249,67 @@ def delete_dead_docs(cur: Any, schema: str, doc_ids: Sequence[Any],
 # 主流程
 # --------------------------------------------------------------------------
 
+def _seg_names(dsn_params: Dict[str, str], names: Dict[str, str]) -> Dict[str, str]:
+    """探测 chunks 有没有分词对齐列（text_seg）：有 ⇒ DEFAULT_NAMES 原样传
+    （含 `chunk_seg` 键），replace_chunks 才会写；没有（老库未迁移）⇒ 摘掉这根键，
+    落库口径与改前逐字一致（向后兼容，绝不给老库发带 text_seg 的 INSERT）。
+    探测只读 information_schema，不动数据。"""
+    seg = names.get("chunk_seg")
+    if not seg:
+        return names
+    driver = _driver()
+    if "dsn" in dsn_params:
+        with driver.connect(dsn_params["dsn"], connect_timeout=30) as conn, \
+                conn.cursor() as cur:
+            if _seg_col_exists(cur, dsn_params.get("schema") or "public", seg):
+                return names
+    else:
+        with driver.connect(**dsn_params) as conn, conn.cursor() as cur:
+            if _seg_col_exists(cur, dsn_params.get("schema") or _conn_schema(dsn_params),
+                               seg):
+                return names
+    return {k: v for k, v in names.items() if k != "chunk_seg"}
+
+
+def _seg_col_exists(cur: Any, schema: str, seg: str) -> bool:
+    """information_schema 探一根列（`_seg_names` 的单点）。"""
+    cur.execute("SELECT COUNT(*) FROM information_schema.columns "
+                "WHERE table_schema = %s AND table_name = %s AND column_name = %s",
+                [schema, "chunks", seg])
+    return int(cur.fetchone()[0]) > 0
+
+
+def _conn_schema(params: Dict[str, str]) -> str:
+    """连接参数里的 schema（`options=-c search_path=...` 或缺省 public）。"""
+    import re
+
+    opts = str(params.get("options") or "")
+    m = re.search(r"search_path=([A-Za-z_][A-Za-z0-9_]*)", opts)
+    return m.group(1) if m else "public"
+
+
+def _dst_conn_params() -> Dict[str, str]:
+    """还原目标库（KB_PG_*）的连接参数 —— `_seg_names` 探列复用同一套口径。
+
+    🔴 默认值**抄 `_connect` 的同款**（KB_PG_DSN/口令文件/host 三者优先级一致）：
+    探列连接与落库连接指向同一个库，否则探的是 A 库、写的是 B 库。
+    （口令文件路径是 `_connect` 既有默认，本函数不复述 —— 见那边的 default 形参。）
+    """
+    pw_path = Path((os.environ.get("KB_PG_PASS_FILE") or "").strip()
+                   or KB_PG_DEFAULT_PASS_FILE)
+    params: Dict[str, str] = {
+        "host": os.environ.get("KB_PG_HOST", KB_PG_DEFAULT_HOST),
+        "port": os.environ.get("KB_PG_PORT", KB_PG_DEFAULT_PORT),
+        "dbname": os.environ.get("KB_PG_DBNAME", KB_PG_DEFAULT_DBNAME),
+        "user": os.environ.get("KB_PG_USER", KB_PG_DEFAULT_USER),
+    }
+    if os.environ.get("KB_PG_DSN", "").strip():
+        params = {"dsn": os.environ["KB_PG_DSN"].strip()}
+    elif pw_path.exists():
+        params["password"] = pw_path.read_text(encoding="utf-8").strip()
+    return params
+
+
 def ingest(args: argparse.Namespace) -> Dict[str, Any]:
     schema = args.schema
     names = DEFAULT_NAMES
@@ -254,9 +324,15 @@ def ingest(args: argparse.Namespace) -> Dict[str, Any]:
     src = _connect("KB_SRC_DSN", "KB_SRC_PASS_FILE", "/root/.kbpublisher.pass",
                    host="127.0.0.1", port="5432", dbname="keepsake", user="kbpublisher",
                    prefix="KB_SRC")
-    dst = _connect("KB_PG_DSN", "KB_PG_PASS_FILE", "/root/.kb_pgapp.pass",
-                   host="127.0.0.1", port="5432", dbname="keepsake", user="kbapp",
+    dst = _connect("KB_PG_DSN", "KB_PG_PASS_FILE", KB_PG_DEFAULT_PASS_FILE,
+                   host=KB_PG_DEFAULT_HOST, port=KB_PG_DEFAULT_PORT,
+                   dbname=KB_PG_DEFAULT_DBNAME, user=KB_PG_DEFAULT_USER,
                    prefix="KB_PG")
+    # 分词对齐列探测：目标库有 text_seg ⇒ names 带 chunk_seg（落库顺手填词元串）；
+    # 老库没有 ⇒ 摘掉（写法退回 v3 口径）。目标库连接参数从 env 还原一份供探测。
+    _dst_params = _dst_conn_params()
+    _dst_params["schema"] = os.environ.get("KB_PG_SCHEMA", "")
+    names = _seg_names(_dst_params, names)
     with src, src.cursor() as scur, dst, dst.cursor() as dcur:
         # ORDER BY：幂等对照要行序同构，逐字段对 JSON 才干净
         scur.execute("SELECT source_node, skill_name, category, sha256, body "
