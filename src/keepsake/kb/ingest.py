@@ -29,8 +29,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+logger = logging.getLogger("keepsake.kb.ingest")
 
 #: 手动文档的 source_type。**灌入器的死文档清理只碰 skill/skill_hk，永不碰它**
 #: —— 控制台新增/导入的东西不会被当晚那轮清理扫掉。
@@ -99,6 +102,19 @@ MAX_CHUNK_LEN = 1200
 
 #: chunks 分词对齐列名。
 TEXT_SEG_COLUMN = "text_seg"
+
+#: chunks 语义向量列名（2026-12 kb_embedding_hybrid）。🔴 **本模块是这根列的
+#: 唯一定义处**（纪律同 `TEXT_SEG_COLUMN` / `AGENT_ID_COLUMN`）：迁移 SQL 见
+#: `KB_EMBEDDING_MIGRATION_HINT`（docs/sql/20261205_kb_embedding.sql 同款，
+#: 历史列 `vec_glm_e3` 收编改名）；写入经 `replace_chunks(embedder=...)`，
+#: 与 INSERT 同事务。维度 1024 = bge-m3（config `embedder` 节的登记维度），
+#: 查询侧 KNN 见 kb/service.py 的 hybrid 路。
+KB_EMBEDDING_COLUMN = "embedding"
+#: 老库补列的迁移 SQL —— 报给人看的（生产迁移由主脑执行；完整脚本见
+#: `docs/sql/20261205_kb_embedding.sql`，含 vec_glm_e3 收编改名与 HNSW 索引）。
+KB_EMBEDDING_MIGRATION_HINT = (
+    "DO 块收编/补列 + CREATE INDEX，见 docs/sql/20261205_kb_embedding.sql"
+)
 #: 老库补列的迁移 SQL —— 报给人看的（生产迁移由主脑执行；完整脚本见
 #: `docs/sql/20261204_kb_text_seg.sql`，含 tsv_seg 生成列与 GIN 索引）。
 TEXT_SEG_MIGRATION_HINT = (
@@ -178,6 +194,10 @@ DEFAULT_NAMES: Dict[str, str] = {
     # 时这根键探不到 ⇒ 调用方不传（空串）就压根不往这根列写（读路径的
     # `tsv_seg` 探不到会退回旧 `tsv`/ILIKE，见 kb/service.py 的检索分叉）。
     "chunk_seg": TEXT_SEG_COLUMN,
+    # 语义向量列（chunks.embedding，2026-12 kb_embedding_hybrid）。🟡 **可选列**
+    # （同上面 chunk_seg 的纪律）：老库未迁移时这根键探不到 ⇒ 调用方不传
+    # （空串）就压根不往这根列写。给键不给 embedder 同样不写（无向量可写）。
+    "chunk_emb": KB_EMBEDDING_COLUMN,
 }
 
 #: 标题行（Markdown 1~4 级）—— 分段的判据
@@ -324,6 +344,10 @@ def _names(names: Optional[Dict[str, str]]) -> Dict[str, str]:
     merged = {**DEFAULT_NAMES, **(names or {})}
     if names is not None and "chunk_seg" not in names:
         merged.pop("chunk_seg", None)
+    # 语义向量列同款纪律：调用方显式摘掉的键保持摘掉（老库无 embedding 列 ⇒
+    # 列清单与改前逐字一致，绝不给老库发带 embedding 的 INSERT）。
+    if names is not None and "chunk_emb" not in names:
+        merged.pop("chunk_emb", None)
     return merged
 
 
@@ -408,7 +432,8 @@ def replace_chunks(cur: Any, schema: str, doc_id: Any, text: str,
                    *, names: Optional[Dict[str, str]] = None,
                    source_path: str = "",
                    content_type: str = DEFAULT_CONTENT_TYPE,
-                   title: str = "", url: str = "") -> int:
+                   title: str = "", url: str = "",
+                   embedder: Any = None) -> int:
     """删掉该文档的旧切片 + 按 `content_type` 整体重插，返回新切片条数。
 
     必须在调用方的事务里（删+插要么都成要么都不成）；`source_path` 写回
@@ -422,6 +447,13 @@ def replace_chunks(cur: Any, schema: str, doc_id: Any, text: str,
     / 灌入器 CLI 探不到就给空串 ⇒ **老库无此列时一字不写**，向后兼容，v3 口径的
     INSERT 列清单不变）。词元串经 `chunk_text_seg`（=`tsv_lexemes` 单源），
     `tsv_seg` 生成列由 PG 自动算。
+
+    🆕 embedding（2026-12 kb_embedding_hybrid）：**同一事务**里再把语义向量写进
+    `names["chunk_emb"]` 那根列 —— 前提是**列与 embedder 两者都在**（探到列才带
+    键；embedder=None ⇒ 纯词法，与改前一字不差）。🔴 **不阻断入库**：单块算向量
+    异常 / 返回 None ⇒ 该行 embedding 写 NULL + warning 一次（词法检索照常可用，
+    语义路缺这一块，但「存不进知识库」比「少一路召回」坏得多）。向量列名探到而
+    调用方没传 embedder 时同样一字不写（没值可写的列不出现在 INSERT 里）。
     """
     n = _names(names)
     cur.execute(f"DELETE FROM {schema}.{n['chunks']} WHERE {n['chunk_doc']} = %s",
@@ -429,19 +461,61 @@ def replace_chunks(cur: Any, schema: str, doc_id: Any, text: str,
     rows = [(doc_id, i, c, source_path)
             for i, c in enumerate(chunk_document(text, content_type, title=title, url=url))]
     seg_col = n.get("chunk_seg") or ""
+    emb_col = n.get("chunk_emb") or ""
+    # 列在但没给 embedder ⇒ 与「列不在」同形：一字不写（纯词法，改前行为）
+    if emb_col and embedder is None:
+        emb_col = ""
+    warned = False
     for row in rows:
-        if seg_col:
+        vec: Optional[List[float]] = None
+        if emb_col:
+            try:
+                vec = embedder.get_embedding(row[2])
+            except Exception as e:                # noqa: BLE001 —— 单块失败不阻断入库
+                if not warned:
+                    logger.warning("kb.ingest: chunk embedding 失败（该行写 NULL，"
+                                   "入库照常）：%s", e)
+                    warned = True
+                vec = None
+            if vec is None and not warned:
+                logger.warning("kb.ingest: embedder 返回 None（该行 embedding 写 NULL，"
+                               "入库照常）")
+                warned = True
+        if seg_col and emb_col:
+            # 分词列与向量列都在：v3 四字段 + text_seg + embedding（同一条 INSERT）
+            cur.execute(f"INSERT INTO {schema}.{n['chunks']}"
+                        f"({n['chunk_doc']}, {n['chunk_ord']}, {n['chunk_text']}, "
+                        f"{n['chunk_path']}, {seg_col}, {emb_col}) "
+                        f"VALUES(%s, %s, %s, %s, %s, %s::vector)",
+                        (*row, chunk_text_seg(row[2]),
+                         _vector_literal(vec) if vec else None))
+        elif seg_col:
             # 分词列在：四个 v3 字段 + text_seg 一起落（同一条 INSERT，同一事务）
             cur.execute(f"INSERT INTO {schema}.{n['chunks']}"
                         f"({n['chunk_doc']}, {n['chunk_ord']}, {n['chunk_text']}, "
                         f"{n['chunk_path']}, {seg_col}) "
                         f"VALUES(%s, %s, %s, %s, %s)",
                         (*row, chunk_text_seg(row[2])))
+        elif emb_col:
+            cur.execute(f"INSERT INTO {schema}.{n['chunks']}"
+                        f"({n['chunk_doc']}, {n['chunk_ord']}, {n['chunk_text']}, "
+                        f"{n['chunk_path']}, {emb_col}) "
+                        f"VALUES(%s, %s, %s, %s, %s::vector)",
+                        (*row, _vector_literal(vec) if vec else None))
         else:
             cur.execute(f"INSERT INTO {schema}.{n['chunks']}"
                         f"({n['chunk_doc']}, {n['chunk_ord']}, {n['chunk_text']}, {n['chunk_path']}) "
                         f"VALUES(%s, %s, %s, %s)", row)
     return len(rows)
+
+
+def _vector_literal(vec: Sequence[float]) -> str:
+    """向量 → pgvector 文本字面量（`[1.0,2.0]`），经 `%s::vector` 转型。
+
+    与记忆侧（core/pg.py `_vector_literal`）同款口径：pgvector 的 Python 适配器
+    本机没装，psycopg 原生把 text 按 `::vector` 转型，零新依赖。
+    """
+    return "[" + ",".join(repr(float(x)) for x in vec) + "]"
 
 
 def upsert_document(cur: Any, schema: str, *, source_type: str, source_key: str,
@@ -450,7 +524,8 @@ def upsert_document(cur: Any, schema: str, *, source_type: str, source_key: str,
                     content_type: str = DEFAULT_CONTENT_TYPE,
                     url: str = "", tags: Optional[Sequence[str]] = None,
                     status: Optional[str] = None, chunk: bool = True,
-                    agent_id: Optional[str] = None) -> Tuple[str, Any, int]:
+                    agent_id: Optional[str] = None,
+                    embedder: Any = None) -> Tuple[str, Any, int]:
     """按 `(source_type, source_key)` 幂等落一篇文档，返回 `(状态, doc_id, 切片数)`。
 
     状态判据与 v3 同款，三种：
@@ -534,7 +609,8 @@ def upsert_document(cur: Any, schema: str, *, source_type: str, source_key: str,
     if not chunk:
         return ("updated" if row is not None else "added"), doc_id, 0
     count = replace_chunks(cur, schema, doc_id, text, names=names, source_path=source_key,
-                           content_type=content_type, title=title, url=url)
+                           content_type=content_type, title=title, url=url,
+                           embedder=embedder)
     return ("updated" if row is not None else "added"), doc_id, count
 
 

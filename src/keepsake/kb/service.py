@@ -30,6 +30,7 @@ fastapi 是**可选依赖**（`pyproject.toml` 里没有它）—— 代理侧�
 
 from __future__ import annotations
 
+import logging
 import re
 import threading
 from contextlib import contextmanager
@@ -42,12 +43,16 @@ from keepsake.govern.registry import SHARE_KB_COLUMN
 from keepsake.govern.visibility import can_remove_fragment, visible_agent_ids
 from keepsake.kb import ingest
 
+logger = logging.getLogger("keepsake.kb.service")
+
 __all__ = [
     "KbError",
     "clean_tags",
     "connect",
     "get_document",
+    "kb_embedder",
     "remove_document",
+    "rrf_fuse",
     "search_documents",
     "store_document",
     "table_columns",
@@ -86,6 +91,14 @@ _CAND_TSV = ("content_tsv", "tsv", "search_vector", "content_vector_ts")
 #: 分词对齐列（chunks.text_seg，2026-12 kb_seg_recall_fix）。**可选探测**：
 #: 老库未迁移时探不到 ⇒ 查询侧退回旧 `tsv`/ILIKE 路径（fail-open）。
 _CAND_TSV_SEG = (ingest.TEXT_SEG_COLUMN,)
+#: 语义向量列（chunks.embedding，2026-12 kb_embedding_hybrid）。**可选探测**：
+#: 老库未迁移时探不到 ⇒ 语义路整个放弃、行为与改前一字不差（fail-open）。
+_CAND_EMB = (ingest.KB_EMBEDDING_COLUMN,)
+
+#: hybrid 检索逃生门（config `retrieval.kb_hybrid`，缺省 true）。读法随
+#: `retrieval` 节既有惯例（core.shared / govern.registry 同款：`cfg.get("retrieval")`
+#: 非字典 ⇒ 当没配）。false ⇒ 强制走 seg 路（语义路整个放弃）。
+KB_HYBRID_DEFAULT = True
 #: documents 表的时间列（可选）：探到就用，探不到就留空串 —— 时间列不是识别表结构的硬要求
 _CAND_TIME = ("updated_at", "modified_at", "last_modified_at", "updated", "created_at", "date")
 
@@ -225,6 +238,10 @@ def connect() -> Any:
     return pg.connect(dsn, connect_timeout=5, **_connect_kwargs(pg, row_factory))
 
 
+#: 测试接缝：monkeypatch 这个别名（而不是动 search_documents 签名）即可替换取数连接
+_connect = connect
+
+
 @contextmanager
 def write_conn() -> Iterator[Any]:
     """写连接：**成功提交 / 异常回滚 / 结束必关**。
@@ -328,12 +345,115 @@ def write_names(schema: str) -> Dict[str, str]:
         "chunk_path": pick(chunks, _CAND_SRC_PATH, c, "来源路径"),
         # 分词对齐列：探不到 ⇒ 空串（老库未迁移；写路径不写、读路径退旧索引）。
         "chunk_seg": next((ident(x) for x in _CAND_TSV_SEG if x in chunks), ""),
+        # 语义向量列：探不到 ⇒ 空串（老库未迁移；写路径不写、读路径无 KNN 路）。
+        "chunk_emb": next((ident(x) for x in _CAND_EMB if x in chunks), ""),
     }
+
+
+def _vector_literal(vec: Sequence[float]) -> str:
+    """向量 → pgvector 文本字面量（`[1.0,2.0]`），经 `%s::vector` 转型。
+
+    与记忆侧（core/pg.py `_vector_literal`）/ ingest 侧同一个口径：pgvector 的
+    Python 适配器不引入依赖，psycopg 原生按 text → `::vector` 转型。
+    """
+    return "[" + ",".join(repr(float(x)) for x in vec) + "]"
+
+
+def _kb_hybrid_enabled() -> bool:
+    """config `retrieval.kb_hybrid`（缺省 true）—— **逃生门**：false ⇒ 强制 seg。
+
+    读法随 `retrieval` 节既有惯例（core.shared.max_content_len_from_config /
+    govern.registry.migrate_exclude_tags 同款：config 读不到/节不是字典 ⇒ 缺省，
+    绝不因配置坏了把检索整个打死）。只认布尔：其他值一律按缺省 true（宁可多一路
+    召回也不让一个写错的值静默关掉语义路 —— 真要关就写 false）。
+    """
+    try:
+        from keepsake.core.factory import load_config   # noqa: PLC0415 — 延迟导入
+        cfg = load_config()
+    except Exception:                                   # noqa: BLE001 — 配置读不到 = 缺省
+        return KB_HYBRID_DEFAULT
+    retrieval = cfg.get("retrieval")
+    raw = retrieval.get("kb_hybrid") if isinstance(retrieval, dict) else None
+    if raw is None:
+        return KB_HYBRID_DEFAULT
+    return raw if isinstance(raw, bool) else KB_HYBRID_DEFAULT
 
 
 def _now_iso() -> str:
     """审核痕迹里的时间戳（UTC ISO，与注册表 `Registry._now_iso` 同款口径）。"""
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+# --------------------------------------------------------------------------
+# 语义路共用件（2026-12 kb_embedding_hybrid）：embedder 取用 + RRF 纯函数
+# --------------------------------------------------------------------------
+
+def kb_embedder() -> Any:
+    """KB 写/查两路共用的 embedder —— **storage 侧已建的同一个实例**。
+
+    🔴 **禁止新造 embedder / 禁止第二份 build 逻辑**：embedder 的构造只有一处
+    （`core.factory._build_embedder`），storage 单例持有它（`api.deps.get_storage`
+    → `PgStorage._embedder` / `SqliteStorage._embedder`，同一份实例）。这里只从
+    既有实例上**取**（属性名按持有形状探，不 new、不再读一遍 config 重建）——
+    再造一份 = 第二份 base_url/key 读取口径，改配置页迁移 key 时两边必然漂。
+
+    拿不到的形状（MCP 直连不装控制台 deps、storage 未初始化、embedder 段没配、
+    `_registered=False` 即维度哨兵 0）⇒ None ⇒ KB 写路径不写向量、查询路纯词法
+    （= 改前行为，fail-open，绝不抛）。
+    """
+    try:
+        from keepsake.api.deps import get_storage       # noqa: PLC0415 — 延迟导入：
+        # 控制台 fastapi 是可选依赖（见模块 docstring），MCP 直连时取不到就 None
+        storage = get_storage()
+    except Exception:                                   # noqa: BLE001 — 取不到 = 没有语义路
+        return None
+    emb = getattr(storage, "_embedder", None)
+    if emb is None or not hasattr(emb, "get_embedding"):
+        return None
+    if not getattr(emb, "_registered", True):
+        # 维度哨兵 0（模型未登记）：与 PgStorage._has_embedder 同一判据 ——
+        # 不可用的 embedder 不许把未知维度的向量灌进 chunks
+        return None
+    return emb
+
+
+def rrf_fuse(seg_items: List[Dict[str, Any]], knn_items: List[Dict[str, Any]],
+             k: int = 60, limit: int = 10) -> List[Dict[str, Any]]:
+    """RRF 融合 —— 🔴 **纯函数**：不碰库、不碰 config，任何环境可单测。
+
+    score(chunk) = Σ 1/(k + 该路排名)，k=60（业界常用值，与记忆侧
+    `core.shared.rrf_fuse` 同 k 不同键 —— 记忆侧按 content 去重，KB 的天然
+    主键是 chunk_id，按它合并）。规则：
+
+    * 只在某一路出现的条目得该路排名分；两路都出现 ⇒ 分数叠加（交叉验证排前）；
+    * **平手按 chunk_id 升序**（两路各自已按分数排好 ⇒ 输入序跨次运行不保证
+      完全一致，固定 tiebreaker 才有确定序 —— 与记忆侧 `tiebreak_by_key` 同款纪律）；
+    * 融合后取前 `limit` 条，条目对象**原样透传**（调用方拿到的还是各路 SELECT
+      出来的 dict，不重建）。
+
+    与记忆侧那台 RRF **不共用**：那边耦合 `storage._final_limit` 与 content 去重键，
+    KB 的身份键/limit 语义都不同，硬套一个函数会互迁出双份语义（本函数保持无状态，
+    记忆侧的成熟口径以注释对照，不再抄第二个 storage 耦合进来）。
+    """
+    scores: Dict[str, float] = {}
+    items: Dict[str, Dict[str, Any]] = {}
+    for rank, row in enumerate(seg_items, 1):
+        cid = str(row.get("chunk_id") or "")
+        if not cid:
+            continue
+        scores[cid] = scores.get(cid, 0.0) + 1.0 / (k + rank)
+        items.setdefault(cid, row)
+    for rank, row in enumerate(knn_items, 1):
+        cid = str(row.get("chunk_id") or "")
+        if not cid:
+            continue
+        scores[cid] = scores.get(cid, 0.0) + 1.0 / (k + rank)
+        items.setdefault(cid, row)
+    # 排序键 (-score, chunk_id)：同分按 chunk_id 升序（确定序，输入序无关）
+    ordered = sorted(items.values(),
+                     key=lambda r: (-scores[str(r.get("chunk_id") or "")],
+                                    str(r.get("chunk_id") or "")))
+    return ordered[: max(1, int(limit))]
 
 
 # --------------------------------------------------------------------------
@@ -478,7 +598,11 @@ def store_document(*, title: str, content: str, tags: Sequence[str] = (),
                 # 等批准时才 replace_chunks —— 未审正文不进检索索引。
                 status=ingest.STATUS_PENDING if pending else None,
                 chunk=not pending,
-                agent_id=agent_id or None)
+                agent_id=agent_id or None,
+                # 🆕 语义向量：embedder 可用 + names 探到 chunk_emb 列 ⇒ 同事务写
+                # embedding（replace_chunks 内部单块失败不阻断入库）；否则与改前
+                # 一字不差（列清单/事务形状零变化）。
+                embedder=kb_embedder() if names.get("chunk_emb") else None)
             # `unchanged` = 同键同 hash，一行都没动 ⇒ 不许往已生效那篇的
             # review_meta 里塞「待审正文」（那会把一篇在用的文档搅进审核台账）。
             staged = pending and status != "unchanged"
@@ -516,6 +640,20 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
     🔴 **fail-open**：分词列不存在（老库未迁移）**或**查询词归一后为空 ⇒
     退回旧 `tsv`/ILIKE 路径 —— 行为一字不变（旧 `tsv` 列原样保留当 fallback，
     迁移 SQL 不回灌不删它）。
+
+    🆕 hybrid 语义路（2026-12 kb_embedding_hybrid，`mode="hybrid"`）：**三个
+    条件全满足**才走 —— 分词列在 ∧ embedder 可用（`kb_embedder()`）∧ chunks
+    有 embedding 列（且 config `retrieval.kb_hybrid` 未显式关掉，缺省 true）。
+    两路各取 top30，RRF（k=60，`rrf_fuse` 纯函数）融合后取 limit：
+
+    * **seg 路** = 现逻辑原样（`ORDER BY score DESC LIMIT 30`）；
+    * **KNN 路** = `ORDER BY c.embedding <=> %s::vector LIMIT 30`（查询向量 =
+      `embedder.get_embedding(q)`；返回 None ⇒ 整路放弃退回 seg）；
+    * 🔴 **谓词拆两束（r3）**：`q_where`（分词 tsquery / 多词 AND 复核）只进
+      seg 主查询；`g_where`（status 过滤 + agent_scope 可见性）**两路都必须带**
+      —— KNN 路漏了 status 就是 pending 文档泄题；KNN 路**不带查询谓词**（带了
+      就被词法预过滤成 0 行，语义召回失效）；
+    * 任一条件不满足 ⇒ 行为与改前**一字不差**（seg/tsvector/ilike 三态原样）。
     """
     q = str(query or "").strip()
     if not q:
@@ -535,6 +673,11 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
     c_tsv = next((ident(c) for c in _CAND_TSV if c in chunks), None)
     # 分词对齐列（text_seg/生成列 tsv_seg）。老库未迁移 ⇒ None ⇒ 走旧路径。
     c_seg = next((ident(c) for c in _CAND_TSV_SEG if c in chunks), None)
+    # 语义向量列（embedding）。老库未迁移 ⇒ None ⇒ 无 KNN 路。
+    c_emb = next((ident(c) for c in _CAND_EMB if c in chunks), None)
+    # hybrid 逃生门（config `retrieval.kb_hybrid` 缺省 true；false ⇒ 强制 seg）
+    if not _kb_hybrid_enabled():
+        c_emb = None
 
     joined = (f"FROM {schema}.{config.KB_TABLE_CHUNKS} c "
               f"LEFT JOIN {schema}.{config.KB_TABLE_DOCUMENTS} d "
@@ -567,9 +710,11 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
         tsv_seg = "tsv" + c_seg[-4:]
         # 每个词元单引号引用（词内含 : ' 也不破语法；' 靠写两遍转义），
         # OR 召回 + ts_rank 排序（**同一个** to_tsquery：召回与打分同口径）。
+        # 🔴 q_where/q_params = 查询相关谓词束（r3 拆束）：只进 seg 主查询，
+        #    KNN 语义路不带（语义路必须能召回词法漏检的块）。
         tsquery = " | ".join("'" + lex.replace("'", "''") + "'" for lex in seg_lex)
         seg_tq = "to_tsquery('simple', %s)"
-        mode, where, params = "seg", f"c.{tsv_seg} @@ {seg_tq}", [tsquery]
+        mode, q_where, q_params = "seg", f"c.{tsv_seg} @@ {seg_tq}", [tsquery]
         rank = f"ts_rank(c.{tsv_seg}, {seg_tq})"
         rank_params = [tsquery]
         # 🔴 多词 AND：OR 召回吃 GIN 索引，候选里却混着「只命中部分词元」的行
@@ -580,25 +725,70 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
         if len(seg_lex) > 1:
             and_query = " & ".join("'" + lex.replace("'", "''") + "'"
                                    for lex in seg_lex)
-            where, params = f"{where} AND c.{tsv_seg} @@ {seg_tq}", [*params, and_query]
+            q_where, q_params = f"{q_where} AND c.{tsv_seg} @@ {seg_tq}", [*q_params, and_query]
     elif c_tsv:
         # ---- 旧 tsvector 路（fallback，行为一字不变）----
         # 中文语料用 simple 分词（PG 默认 english 会把中文切成一坨）
-        mode, where, params = "tsvector", f"c.{c_tsv} @@ plainto_tsquery('simple', %s)", [q]
+        mode, q_where, q_params = "tsvector", f"c.{c_tsv} @@ plainto_tsquery('simple', %s)", [q]
         rank = f"ts_rank(c.{c_tsv}, plainto_tsquery('simple', %s))"
         rank_params = [q]
     else:
-        mode, where, params = "ilike", f"c.{c_text} ILIKE %s", [f"%{q}%"]
+        mode, q_where, q_params = "ilike", f"c.{c_text} ILIKE %s", [f"%{q}%"]
         rank, rank_params = "0.0::float8", []
+
+    # 🔴 **谓词拆两束**（2026-12 kb_embedding_hybrid r3，修「KNN 路被词法谓词
+    # 预过滤成 0 行」——语义召回等于没上的设计级缺陷）：
+    #   * `q_where / q_params` = **查询相关谓词**（分词 tsquery 及多词 AND 复核，
+    #     或旧 tsv / ILIKE 匹配条件）—— **只进 seg 主查询**；
+    #   * `g_where / g_params` = **守卫谓词**（status 过滤 + agent_scope 可见性，
+    #     沿用原拼装逻辑）—— **两路都必须带**：seg 路漏了是泄题，KNN 路漏了
+    #     status 同样是 pending 泄题（KNN 排序只看向量距离，待审块与已生效块
+    #     的向量毫无区别）。反过来，KNN 路**绝不带查询谓词** —— 词法切不出
+    #     查询词的目标块正是要靠语义路捞的，带了就退回「词法预过滤成 0 行」，
+    #     hybrid 形同虚设。
+    g_wheres: List[str] = []
+    g_params: List[Any] = []
     if d_status:
-        where, params = f"{where} AND d.{d_status} = %s", [*params, ingest.STATUS_EFFECTIVE]
+        g_wheres.append(f"d.{d_status} = %s")
+        g_params.append(ingest.STATUS_EFFECTIVE)
     if agent_scope is not None and d_agent:
         # 🔴 可见性谓词：**无主人人可见** + 归属在可见集里的。
         # 「无主」= NULL **或空串**（空串 = 没人认领，与记忆侧「空归属 = 无归属」
         # 同一把尺子；判成「有主但没人叫那个名字」会把无主文档藏起来）。
         # 归属列不存在（老库未迁移）⇒ 全库无主 ⇒ 不过滤（与「无主=可见」同口径）。
-        where, params = (f"{where} AND (d.{d_agent} IS NULL OR d.{d_agent} = '' OR "
-                         f"d.{d_agent} = ANY(%s::text[]))"), [*params, list(agent_scope)]
+        g_wheres.append(f"(d.{d_agent} IS NULL OR d.{d_agent} = '' OR "
+                        f"d.{d_agent} = ANY(%s::text[]))")
+        g_params.append(list(agent_scope))
+    g_where = " AND ".join(g_wheres)
+    # seg 主查询：WHERE = q_where AND g_where（🔴 查询谓词在前、守卫在后，params 同序）。
+    where = f"{q_where} AND {g_where}" if g_where else q_where
+    params = [*q_params, *g_params]
+
+    # KNN 路的占位符顺序（🔴 照 SQL 文本逐字对齐）：SELECT 投影
+    # `(c.{c_emb} <=> %s::vector) AS distance` 是第 1 个（位置在 WHERE **之前**），
+    # WHERE 只放守卫束（status → 可见性，按 g_where 语序），ORDER BY 的
+    # `%s::vector` 是最后 1 个 ⇒ knn_params = [向量字面量, *g_params, 向量字面量]
+    # （同一个字面量传两份：首尾各一）。
+    knn_sql = ""
+    knn_params: List[Any] = []
+    if c_emb and c_seg:
+        emb = kb_embedder()
+        q_vec = emb.get_embedding(q) if emb is not None else None
+        if q_vec:
+            # 🔴 KNN 的 WHERE **只用守卫束 g_where**：语义路必须能召回词法漏检
+            # 的块（这正是 hybrid 的意义）；查询谓词是 seg 路的私产。
+            g_clause = f" WHERE {g_where}" if g_where else ""
+            knn_sql = (
+                f"SELECT c.{c_id} AS chunk_id, CAST(c.{c_doc} AS text) AS doc_id, "
+                f"{select_doc} AS title, LEFT(c.{c_text}, 300) AS snippet, "
+                f"{select_ctype} AS content_type, {select_tags} AS tags, "
+                f"(c.{c_emb} <=> %s::vector) AS distance {joined}{g_clause} "
+                f"ORDER BY c.{c_emb} <=> %s::vector LIMIT 30"
+            )
+            lit = _vector_literal(q_vec)
+            # 占位符按 SQL 文本出现序绑：SELECT 投影的 %s::vector 在 WHERE 之前
+            # ⇒ [lit, *g_params, lit]（同一字面量首尾各一份）。
+            knn_params = [lit, *g_params, lit]
 
     sql = (
         f"SELECT c.{c_id} AS chunk_id, CAST(c.{c_doc} AS text) AS doc_id, "
@@ -607,6 +797,11 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
         f"{rank} AS score {joined} WHERE {where} "
         f"ORDER BY score DESC, chunk_id ASC LIMIT %s OFFSET %s"
     )
+    # 🔴 取数连接走 `connect()`（**模块属性查名访问**）：测试接缝靠
+    # monkeypatch.setattr(kb_service, "connect", ...) 生效 —— 别名 `_connect`
+    # 在 import 时已绑定原函数对象，patch `connect` 不影响它（r3 修
+    # test_kb_share_kb_scope 的 fake_kb 夹具被别名绕过的回归）。`_connect`
+    # 别名保留：hybrid 执行级用例显式 patch 两个名字。
     with connect() as conn:
         with conn.cursor() as cur:
             # 🔴 占位符顺序 = SQL 文本里的出现顺序：ts_rank(%s) 在 SELECT（第 1 个），
@@ -617,14 +812,41 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
             # 走 ILIKE 路径，逮不住这个错位 —— 回归判据见 test_kb_review 的 tsvector 用例）。
             cur.execute(sql, [*rank_params, *params, limit, (page - 1) * limit])
             rows = cur.fetchall()
-    return {"mode": mode, "items": [
-        {"chunk_id": str(r["chunk_id"]), "doc_id": str(r["doc_id"] or ""),
-         "title": str(r["title"] or ""), "snippet": str(r["snippet"] or ""),
-         "content_type": str(r.get("content_type") or ""),
-         "tags": _tags_out(r.get("tags")),
-         "score": round(float(r["score"] or 0.0), 6)}
-        for r in rows
-    ]}
+            knn_rows: List[Any] = []
+            if knn_sql:
+                # KNN 路：knn_params = [向量字面量, *g_params(守卫), 向量字面量]
+                # —— 🔴 WHERE 只带守卫束（status/可见性两路同带，漏了就是 pending
+                # 泄题），不带查询谓词（语义路必须能召回词法漏检的块）。执行失败
+                # （老 pgvector / 维度漂移等）⇒ 整路放弃退回 seg，不阻断检索。
+                try:
+                    cur.execute(knn_sql, knn_params)
+                    knn_rows = cur.fetchall()
+                except Exception as e:              # noqa: BLE001 —— 语义路 fail-open
+                    logger.warning("kb.service: KNN 路执行失败，退回纯词法（seg）: %s", e)
+                    knn_rows = []
+    if knn_rows:
+        # ---- hybrid（RRF 融合，k=60）----
+        # 两路 SELECT 的投影同形 ⇒ 出参归一只写一份（rrf_fuse 是纯函数，条目
+        # 原样透传）；seg 路 score 是 ts_rank，KNN 路 distance 是余弦距离
+        # （越小越近，仅展示用 —— 排序判据是 RRF 名次分，不是这个数）。
+        seg_items = [_row_out(r, score_key="score") for r in rows]
+        knn_items = [_row_out(r, score_key="distance") for r in knn_rows]
+        fused = rrf_fuse(seg_items, knn_items, k=60, limit=limit)
+        return {"mode": "hybrid", "items": fused}
+    return {"mode": mode, "items": [_row_out(r, score_key="score") for r in rows]}
+
+
+def _row_out(r: Any, *, score_key: str) -> Dict[str, Any]:
+    """一行 SELECT 结果 → 检索出参 dict（seg 路与 KNN 路投影同形，归一只写一份）。
+
+    `score_key`：seg 路 = `score`（ts_rank），KNN 路 = `distance`（余弦距离，
+    越小越近 —— 原样放进 `score` 字段仅作展示，排序判据是 RRF 名次分）。
+    """
+    return {"chunk_id": str(r["chunk_id"]), "doc_id": str(r["doc_id"] or ""),
+            "title": str(r["title"] or ""), "snippet": str(r["snippet"] or ""),
+            "content_type": str(r.get("content_type") or ""),
+            "tags": _tags_out(r.get("tags")),
+            "score": round(float(r.get(score_key) or 0.0), 6)}
 
 
 def _doc_int(raw: Any) -> int:
