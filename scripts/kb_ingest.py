@@ -249,11 +249,17 @@ def delete_dead_docs(cur: Any, schema: str, doc_ids: Sequence[Any],
 # 主流程
 # --------------------------------------------------------------------------
 
-def _seg_names(dsn_params: Dict[str, str], names: Dict[str, str]) -> Dict[str, str]:
+def _seg_names(dsn_params: Dict[str, str], names: Dict[str, str],
+               *, schema: str = "") -> Dict[str, str]:
     """探测 chunks 有没有分词对齐列（text_seg）：有 ⇒ DEFAULT_NAMES 原样传
     （含 `chunk_seg` 键），replace_chunks 才会写；没有（老库未迁移）⇒ 摘掉这根键，
     落库口径与改前逐字一致（向后兼容，绝不给老库发带 text_seg 的 INSERT）。
-    探测只读 information_schema，不动数据。"""
+    探测只读 information_schema，不动数据。
+
+    `schema` 是**探列用的 schema 名**，与连接参数分家传（🔴 `dsn_params` 会被
+    非 DSN 分支 `connect(**)` 展开 —— 里面混进非 libpq 选项的键就是
+    `invalid connection option "schema"` 实雷）；空串时 DSN 分支缺省 public、
+    分离参数分支退回连接 `options` 的 search_path（`_conn_schema`）。"""
     seg = names.get("chunk_seg")
     if not seg:
         return names
@@ -261,12 +267,11 @@ def _seg_names(dsn_params: Dict[str, str], names: Dict[str, str]) -> Dict[str, s
     if "dsn" in dsn_params:
         with driver.connect(dsn_params["dsn"], connect_timeout=30) as conn, \
                 conn.cursor() as cur:
-            if _seg_col_exists(cur, dsn_params.get("schema") or "public", seg):
+            if _seg_col_exists(cur, schema or "public", seg):
                 return names
     else:
         with driver.connect(**dsn_params) as conn, conn.cursor() as cur:
-            if _seg_col_exists(cur, dsn_params.get("schema") or _conn_schema(dsn_params),
-                               seg):
+            if _seg_col_exists(cur, schema or _conn_schema(dsn_params), seg):
                 return names
     return {k: v for k, v in names.items() if k != "chunk_seg"}
 
@@ -329,10 +334,12 @@ def ingest(args: argparse.Namespace) -> Dict[str, Any]:
                    dbname=KB_PG_DEFAULT_DBNAME, user=KB_PG_DEFAULT_USER,
                    prefix="KB_PG")
     # 分词对齐列探测：目标库有 text_seg ⇒ names 带 chunk_seg（落库顺手填词元串）；
-    # 老库没有 ⇒ 摘掉（写法退回 v3 口径）。目标库连接参数从 env 还原一份供探测。
+    # 老库没有 ⇒ 摘掉（写法退回 v3 口径）。目标库连接参数从 env 还原一份供探测；
+    # 🔴 探列 schema 走独立入参，**不许**塞进连接参数字典（非 DSN 分支
+    # connect(**params) 会把它当 libpq 连接选项展开 ⇒ 探列即崩）。
     _dst_params = _dst_conn_params()
-    _dst_params["schema"] = os.environ.get("KB_PG_SCHEMA", "")
-    names = _seg_names(_dst_params, names)
+    names = _seg_names(_dst_params, names,
+                       schema=os.environ.get("KB_PG_SCHEMA", ""))
     with src, src.cursor() as scur, dst, dst.cursor() as dcur:
         # ORDER BY：幂等对照要行序同构，逐字段对 JSON 才干净
         scur.execute("SELECT source_node, skill_name, category, sha256, body "
