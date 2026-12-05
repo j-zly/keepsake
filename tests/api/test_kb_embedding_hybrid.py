@@ -53,6 +53,15 @@ from test_kb_crud import (  # noqa: E402
 #: 不再按「非纯数字 IP」误伤 IP 形的合法测试库。
 PROD_HOSTS = {"180.76.115.8", "162.251.92.88"}
 
+# 🔴 环境隔离（kb_rerank_r4）：生产 config 可能开启 `reranker` 节；本文件的
+# hybrid 用例只钉 base 融合层（mode == "hybrid"）。不钉住的话，主脑在「已配
+# reranker」的环境跑测试会真打外部 /rerank、mode 变 hybrid+rerank ⇒ 环境相关红。
+# 重排层自身的红绿由 tests/api/test_kb_rerank.py 覆盖（每例显式 monkeypatch）。
+@pytest.fixture(autouse=True)
+def _no_ambient_rerank(monkeypatch):
+    monkeypatch.setattr(kb_service, "_kb_reranker", lambda: None, raising=True)
+
+
 # ---------------------------------------------------------------- 假 embedder
 
 #: 1024 维（= chunks.embedding vector(1024) = bge-m3 登记维度）。
@@ -794,3 +803,23 @@ def test_迁移SQL_幂等_三分支(hybrid_kb):
                     "WHERE schemaname=%s AND indexname='chunks_embedding_hnsw'",
                     [hybrid_kb.schema])
         assert cur.fetchone() is not None
+
+
+# ---------------------------------------------------------------- 环境隔离守卫（kb_rerank_r4）
+
+
+@PG_ONLY
+def test_环境隔离_ambient配置开reranker也不影响本文件(hybrid_kb, monkeypatch, tmp_path):
+    """🔴 本文件的 autouse 夹具钉住「无重排层」：即使 KEEPSAKE_CONFIG 指向一份
+    开了 reranker 的配置，`_kb_reranker()` 仍返回 None、hybrid 用例 mode 仍是
+    "hybrid"（不真打外部 API、不变成 hybrid+rerank）。"""
+    cfg = tmp_path / "config.json"
+    cfg.write_text(
+        '{"reranker": {"provider": "openai", "base_url": "https://x.invalid/v1",'
+        ' "model": "bge-reranker-v2-m3", "api_key": "k"}}',
+        encoding="utf-8")
+    monkeypatch.setenv("KEEPSAKE_CONFIG", str(cfg))
+    assert kb_service._kb_reranker() is None      # autouse 钉住（去掉夹具此断言必红）
+    _seed_direct(hybrid_kb, "词法目标", "发布前 checklist 里的灰度开关清单")
+    out = _search("灰度开关", limit=5)
+    assert out["mode"] == "hybrid"
