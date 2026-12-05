@@ -38,6 +38,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from keepsake.api import audit, config
+from keepsake.core.reranker import MAX_RERANK_DOCS, reranker_from_config
 from keepsake.core.shared import query_lexemes, tsv_lexemes
 from keepsake.govern.registry import SHARE_KB_COLUMN
 from keepsake.govern.visibility import can_remove_fragment, visible_agent_ids
@@ -457,6 +458,100 @@ def rrf_fuse(seg_items: List[Dict[str, Any]], knn_items: List[Dict[str, Any]],
 
 
 # --------------------------------------------------------------------------
+# 重排层（2026-12 kb_rerank）：融合后接 rerank —— 🔴 全链 fail-open
+# --------------------------------------------------------------------------
+
+#: KB 检索重排的送排上限：融合候选取前 30 条（KNN 路的 LIMIT 30 同源同一份
+#: 常量 —— core.reranker.MAX_RERANK_DOCS，不各写一份数字）。
+
+
+def _kb_reranker() -> Any:
+    """KB 检索共用的 reranker —— 从 config `reranker` 节构造（**每次读热配置**）。
+
+    与 `kb_embedder()` 的差别：embedder 是 storage 单例持有的既有实例（写路径
+    也用，必须同源）；reranker **只有检索这一个消费方**，且 v2 管线的 config
+    读取口自带 mtime 热载 —— 从 `load_config()` 每次现取，改 config 立即生效，
+    不需要第三个单例缓存。缺节 / 读不到 / 构造失败 ⇒ None ⇒ 重排层整个不存在
+    （= 改前行为，与 embedder 红线同口径：缺配置只降级、绝不打断检索）。
+
+    🔴 **模块级别名是测试接缝**：monkeypatch `kb_service._kb_reranker`
+    即可注入假 reranker，不用动 `search_documents` 签名（`_connect` 别名
+    同款纪律）。
+    """
+    try:
+        from keepsake.core.factory import load_config   # noqa: PLC0415 — 延迟导入
+        return reranker_from_config(load_config())
+    except Exception:                                   # noqa: BLE001 — 配置读不到 = 没有重排层
+        return None
+
+
+def _apply_rerank(query: str, items: List[Dict[str, Any]], *,
+                  mode: str, limit: Optional[int] = None) -> Dict[str, Any]:
+    """融合后的候选接 rerank 层（**纯排序变换**，不碰库）。
+
+    * 送排池 = max(limit, 30)（仅 page=1 的 hybrid 路由调用方扩容传入），回参
+      条数 = limit，送排条数 = min(池, 30)。候选取前 `MAX_RERANK_DOCS`（30）条
+      送排；正文字段用**已有的 snippet
+      截断文本**（doc 文本 = snippet，不再取全 chunk 正文 —— 检索主路零额外
+      查询）；可见性 / status 谓词在 SQL 守卫束里已生效，送进 rerank 的
+      必然是已过闸的候选；
+    * reranker 可用且成功 ⇒ 按 `relevance_score` 降序重排，`score` 字段替换
+      为 relevance_score（保留 6 位，`_row_out` 同款精度），`mode` 追加
+      `+rerank`；排序判据在服务层：/rerank 协议不约定回包有序，`_apply_rerank`
+      自身按 relevance_score 降序（平手按原下标升序）。
+    * reranker 缺席 / rerank 返 None（失败/超时/异常，内部已吞成 None）⇒
+      原 RRF 序原样返回、`mode` 不变 —— **fail-open 是设计，不是缺陷**；
+    * 回参条数 = limit：超出 limit 的重排结果按分序截回（不返超过 limit 条）；
+      送排池 = max(limit, 30)（仅 page=1 的 hybrid 路），回参条数 = limit，
+      送排条数 = min(池, 30)。
+    """
+    def _cap(out: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        # 池扩到 30 是为了「送排」；**回参条数仍必须等于调用方要的 limit**
+        # （console/分页契约），故重排完再截回。
+        return out[: int(limit)] if limit is not None else out
+
+    if not items:
+        return {"mode": mode, "items": _cap(items)}
+    # 送排条数 = min(池, 30)：显式 min 与切片同义（不足 30 送全部），
+    # MAX_RERANK_DOCS 是送排上限的唯一来源（与 pool 扩容行同源）。
+    cand = items[: min(len(items), MAX_RERANK_DOCS)]
+    rr = _kb_reranker()
+    if rr is None:
+        return {"mode": mode, "items": _cap(items)}
+    try:
+        pairs = rr.rerank(query,
+                          [str(it.get("snippet") or "") for it in cand],
+                          top_n=len(cand))
+    except Exception as e:                              # noqa: BLE001 —— 重排失败绝不打断检索
+        # 真客户端（core.reranker）自己把网络/超时/解析吞成 None，走不到这；
+        # 这里兜的是实现面之外的意外（假实现/bug）—— 行级守卫与 None 守卫
+        # 同款口径：原 RRF 序不动、mode 不变。
+        logger.warning("kb.service: rerank 调用失败，按无重排层处理: %s", e)
+        return {"mode": mode, "items": _cap(items)}
+    if not pairs:
+        # None / 空回包：原序不动（rerank 一次 WARN 的纪律在 reranker 内部）
+        return {"mode": mode, "items": _cap(items)}
+    # 🔴 排序判据落在这里，不依赖上游：/rerank 协议只约定 results[{index,
+    # relevance_score}]，**不约定回包有序**（core.reranker 现在自己排了，
+    # 但 _apply_rerank 是服务层契约，换任何 Reranker 实现都必须成立）。
+    pairs = sorted(pairs, key=lambda p: (-float(p[1]), int(p[0])))
+    # relevance_score 贴回候选：只认送出去的那批下标；分数字段按任务口径
+    # 整体替换（score = relevance_score，6 位精度）。不在回包里的候选（
+    # 服务端 top_n 截尾等）⇒ 排在已重排的后面、保持原相对序，不丢条目。
+    ranked: List[Dict[str, Any]] = []
+    seen: set[int] = set()
+    for idx, rel in pairs:
+        if not 0 <= idx < len(cand) or idx in seen:
+            continue
+        seen.add(idx)
+        it = dict(cand[idx])
+        it["score"] = round(float(rel), 6)
+        ranked.append(it)
+    tail = [it for i, it in enumerate(items) if i not in seen]
+    return {"mode": f"{mode}+rerank", "items": _cap(ranked + tail)}
+
+
+# --------------------------------------------------------------------------
 # 标签净化（控制台写端点与代理面共用同一份口径）
 # --------------------------------------------------------------------------
 
@@ -769,12 +864,21 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
     # WHERE 只放守卫束（status → 可见性，按 g_where 语序），ORDER BY 的
     # `%s::vector` 是最后 1 个 ⇒ knn_params = [向量字面量, *g_params, 向量字面量]
     # （同一个字面量传两份：首尾各一）。
+    # 🔴 送排候选池（kb_rerank_r3，修 F2）：hybrid 路的重排要从 30 条里挑，
+    # 融合前就不能先把池截到 limit。只对 page=1 的 hybrid 路扩容；seg/旧路
+    # 与深翻页保持原分页口径（页间不重叠）。缺省 = limit（旧三态路）。
+    # 🔴 池判定后置于 q_vec（拿到查询向量才能断定 hybrid 路成立 = 任务书口径
+    # 「knn_sql 非空」；但必须先于 knn_sql 拼装求值 —— f-string 求值顺序，
+    # LIMIT {int(pool)} 写进 KNN SQL 文本，池后置即 NameError）。
+    pool = int(limit)
     knn_sql = ""
     knn_params: List[Any] = []
     if c_emb and c_seg:
         emb = kb_embedder()
         q_vec = emb.get_embedding(q) if emb is not None else None
         if q_vec:
+            if int(page) == 1:
+                pool = max(int(limit), MAX_RERANK_DOCS)
             # 🔴 KNN 的 WHERE **只用守卫束 g_where**：语义路必须能召回词法漏检
             # 的块（这正是 hybrid 的意义）；查询谓词是 seg 路的私产。
             g_clause = f" WHERE {g_where}" if g_where else ""
@@ -783,7 +887,7 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
                 f"{select_doc} AS title, LEFT(c.{c_text}, 300) AS snippet, "
                 f"{select_ctype} AS content_type, {select_tags} AS tags, "
                 f"(c.{c_emb} <=> %s::vector) AS distance {joined}{g_clause} "
-                f"ORDER BY c.{c_emb} <=> %s::vector LIMIT 30"
+                f"ORDER BY c.{c_emb} <=> %s::vector LIMIT {int(pool)}"
             )
             lit = _vector_literal(q_vec)
             # 占位符按 SQL 文本出现序绑：SELECT 投影的 %s::vector 在 WHERE 之前
@@ -810,7 +914,7 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
             # status 值后，[*params, *rank_params] 会把 'effective' 喂给 tsquery、
             # 把 q 喂给 status ⇒ 迁移后生产（有 tsv 列）检索恒 0（91 测试库无 tsv 列
             # 走 ILIKE 路径，逮不住这个错位 —— 回归判据见 test_kb_review 的 tsvector 用例）。
-            cur.execute(sql, [*rank_params, *params, limit, (page - 1) * limit])
+            cur.execute(sql, [*rank_params, *params, pool, (page - 1) * limit])
             rows = cur.fetchall()
             knn_rows: List[Any] = []
             if knn_sql:
@@ -831,8 +935,8 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
         # （越小越近，仅展示用 —— 排序判据是 RRF 名次分，不是这个数）。
         seg_items = [_row_out(r, score_key="score") for r in rows]
         knn_items = [_row_out(r, score_key="distance") for r in knn_rows]
-        fused = rrf_fuse(seg_items, knn_items, k=60, limit=limit)
-        return {"mode": "hybrid", "items": fused}
+        fused = rrf_fuse(seg_items, knn_items, k=60, limit=pool)
+        return _apply_rerank(q, fused, mode="hybrid", limit=int(limit))
     return {"mode": mode, "items": [_row_out(r, score_key="score") for r in rows]}
 
 

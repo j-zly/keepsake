@@ -204,7 +204,11 @@ def test_查询侧_KNN形状锚_两路谓词同源():
     KNN 带了就把语义召回词法预过滤成 0 行）。"""
     src = inspect.getsource(kb_service.search_documents)
     assert "<=> %s::vector" in src                       # KNN 排序算子
-    assert "ORDER BY c.{c_emb} <=> %s::vector LIMIT 30" in src
+    # 🔴 kb_rerank_r3 起 KNN 路 LIMIT = 送排候选池 pool（page=1 的 hybrid 路
+    # 扩到 max(limit,30)，深翻页/旧路 = limit）—— 字面锚从 LIMIT 30 随契约
+    # 演进为 LIMIT {int(pool)}（送排上限本身仍由 MAX_RERANK_DOCS=30 单源钉住，
+    # 见 test_reranker_max_docs常量_单源 与 test_kb_rerank 的 T2/T3）。
+    assert "ORDER BY c.{c_emb} <=> %s::vector LIMIT {int(pool)}" in src
     # seg 主查询 WHERE = q_where AND g_where（查询谓词在前、守卫在后）
     assert 'where = f"{q_where} AND {g_where}"' in src
     # KNN 路 WHERE 只挂守卫束 g_clause（不引用合成 where）
