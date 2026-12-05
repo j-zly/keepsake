@@ -697,7 +697,10 @@ def store_document(*, title: str, content: str, tags: Sequence[str] = (),
                 # 🆕 语义向量：embedder 可用 + names 探到 chunk_emb 列 ⇒ 同事务写
                 # embedding（replace_chunks 内部单块失败不阻断入库）；否则与改前
                 # 一字不差（列清单/事务形状零变化）。
-                embedder=kb_embedder() if names.get("chunk_emb") else None)
+                embedder=kb_embedder() if names.get("chunk_emb") else None,
+                # 🆕 修订审计操作者：代理面 = 调用方归属；夜间灌入器（agent_id 空）
+                # 记 source_type（= skill/skill_hk，看得出是哪个域灌的）。
+                revision_by=agent_id or st)
             # `unchanged` = 同键同 hash，一行都没动 ⇒ 不许往已生效那篇的
             # review_meta 里塞「待审正文」（那会把一篇在用的文档搅进审核台账）。
             staged = pending and status != "unchanged"
@@ -784,6 +787,10 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
     d_tags = next((ident(c) for c in _CAND_TAGS if c in docs), None)
     # 老库没有 tags 列 ⇒ 投影**空数组**（不是 NULL、不是缺键）
     select_tags = f"COALESCE(d.{d_tags}, '{{}}'::text[])" if d_tags else "'{}'::text[]"
+    # 来源路径列（chunks.source_path，v3 起每块落 source_key —— 溯源断点收口）。
+    # 🔴 可选探测（同 chunk_text 探列纪律）：老库无此列 ⇒ 投影空串，不崩不缺键。
+    c_path = next((ident(c) for c in _CAND_SRC_PATH if c in chunks), None)
+    select_path = f"COALESCE(c.{c_path}, '')" if c_path else "''"
     d_status = next((ident(c) for c in _CAND_STATUS if c in docs), None)
     d_agent = next((ident(c) for c in _CAND_AGENT_ID if c in docs), None)
 
@@ -886,6 +893,7 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
                 f"SELECT c.{c_id} AS chunk_id, CAST(c.{c_doc} AS text) AS doc_id, "
                 f"{select_doc} AS title, LEFT(c.{c_text}, 300) AS snippet, "
                 f"{select_ctype} AS content_type, {select_tags} AS tags, "
+                f"{select_path} AS source_path, "
                 f"(c.{c_emb} <=> %s::vector) AS distance {joined}{g_clause} "
                 f"ORDER BY c.{c_emb} <=> %s::vector LIMIT {int(pool)}"
             )
@@ -898,6 +906,7 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
         f"SELECT c.{c_id} AS chunk_id, CAST(c.{c_doc} AS text) AS doc_id, "
         f"{select_doc} AS title, LEFT(c.{c_text}, 300) AS snippet, "
         f"{select_ctype} AS content_type, {select_tags} AS tags, "
+        f"{select_path} AS source_path, "
         f"{rank} AS score {joined} WHERE {where} "
         f"ORDER BY score DESC, chunk_id ASC LIMIT %s OFFSET %s"
     )
@@ -945,11 +954,14 @@ def _row_out(r: Any, *, score_key: str) -> Dict[str, Any]:
 
     `score_key`：seg 路 = `score`（ts_rank），KNN 路 = `distance`（余弦距离，
     越小越近 —— 原样放进 `score` 字段仅作展示，排序判据是 RRF 名次分）。
+    🆕 `source_path`（溯源断点收口）：命中块的出处（建库时落的 source_key）；
+    老库无该列时投影空串（键恒在，取不到 = 没有出处语义，与 ctype/tags 同款降级）。
     """
     return {"chunk_id": str(r["chunk_id"]), "doc_id": str(r["doc_id"] or ""),
             "title": str(r["title"] or ""), "snippet": str(r["snippet"] or ""),
             "content_type": str(r.get("content_type") or ""),
             "tags": _tags_out(r.get("tags")),
+            "source_path": str(r.get("source_path") or ""),
             "score": round(float(r.get(score_key) or 0.0), 6)}
 
 

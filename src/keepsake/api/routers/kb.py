@@ -1234,7 +1234,8 @@ def kb_update_document(id: str, body: KbUpdateBody,
                         # 🔴 重切按**文档自身类型**分派：link 仍是单块
                         count = ingest.replace_chunks(cur, schema, doc_id, content,
                                                       names=names, source_path=key,
-                                                      content_type=ctype, title=title, url=url)
+                                                      content_type=ctype, title=title, url=url,
+                                                      revision_by=str(writer.get("agent_id") or "console"))
     except HTTPException:
         raise
     except Exception as e:                    # noqa: BLE001 —— 唯一约束撞车 → 409
@@ -1484,7 +1485,7 @@ def _approve_one(id: int, action: str, who: str) -> Dict[str, Any]:
                         [ingest.STATUS_EFFECTIVE, doc_id])
             count = ingest.replace_chunks(cur, schema, doc_id, content, names=names,
                                           source_path=key, content_type=ctype,
-                                          title=title, url=url)
+                                          title=title, url=url, revision_by=who)
             ingest.patch_review_meta(cur, schema, doc_id, {
                 "approved_by": who, "approved_at": _now_iso(),
             }, names=names)

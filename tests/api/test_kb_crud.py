@@ -616,7 +616,11 @@ def test_导出_jsonl每行一篇带切片(kb):
     assert len(rows) == 2
     manual = [x for x in rows if x["source_type"] == "manual"][0]
     assert manual["title"] == "值班手册" and "张三" in "".join(manual["chunks"])
-    assert manual["meta"] == {"origin": "console"}
+    # 🆕 2026-12 kb_traceability：meta 现在多一个 `revisions` 审计键（本单新契约），
+    # 其余字段仍逐字相等 —— 摘掉审计键再比，判据不放宽。
+    _meta = dict(manual["meta"])
+    _meta.pop("revisions", None)
+    assert _meta == {"origin": "console"}
 
 
 @PG_ONLY
@@ -738,9 +742,12 @@ def test_新增_link_单块正文与meta_不抓网页(kb):
     assert body["content_type"] == "link" and body["chunks_count"] == 1
     assert raw(kb, 'SELECT text FROM "{s}".chunks WHERE document_id=%s ORDER BY ord',
                [body["id"]]) == [("PG 教程\nhttps://example.com/pg\n一篇讲 PG 的文章",)]
-    assert raw(kb, 'SELECT meta FROM "{s}".documents WHERE id=%s',
-               [body["id"]]) == [({"origin": "console", "url": "https://example.com/pg",
-                                   "summary": "一篇讲 PG 的文章"},)]
+    # 🆕 2026-12 kb_traceability：摘掉新增的 `revisions` 审计键再比（其余逐字相等）
+    _m = dict(raw(kb, 'SELECT meta FROM "{s}".documents WHERE id=%s',
+                  [body["id"]])[0][0])
+    _m.pop("revisions", None)
+    assert _m == {"origin": "console", "url": "https://example.com/pg",
+                  "summary": "一篇讲 PG 的文章"}
 
 
 @PG_ONLY
@@ -850,10 +857,12 @@ def test_改_按文档自身类型重切_link改摘要仍单块(kb):
     assert r.json()["chunks_count"] == 1 and r.json()["content_type"] == "link"
     assert raw(kb, 'SELECT text FROM "{s}".chunks WHERE document_id=%s',
                [doc["id"]]) == [("PG 教程\nhttps://example.com/pg\n新摘要",)]
-    # meta 里的 url 保留（没传 url 就不能丢）
-    assert raw(kb, 'SELECT meta FROM "{s}".documents WHERE id=%s',
-               [doc["id"]]) == [({"origin": "console", "url": "https://example.com/pg",
-                                   "summary": "新摘要"},)]
+    # meta 里的 url 保留（没传 url 就不能丢）；摘掉新增的 `revisions` 审计键再比
+    _m = dict(raw(kb, 'SELECT meta FROM "{s}".documents WHERE id=%s',
+                  [doc["id"]])[0][0])
+    _m.pop("revisions", None)
+    assert _m == {"origin": "console", "url": "https://example.com/pg",
+                  "summary": "新摘要"}
 
 
 @PG_ONLY

@@ -433,7 +433,8 @@ def replace_chunks(cur: Any, schema: str, doc_id: Any, text: str,
                    source_path: str = "",
                    content_type: str = DEFAULT_CONTENT_TYPE,
                    title: str = "", url: str = "",
-                   embedder: Any = None) -> int:
+                   embedder: Any = None,
+                   revision_by: str = "") -> int:
     """删掉该文档的旧切片 + 按 `content_type` 整体重插，返回新切片条数。
 
     必须在调用方的事务里（删+插要么都成要么都不成）；`source_path` 写回
@@ -454,6 +455,12 @@ def replace_chunks(cur: Any, schema: str, doc_id: Any, text: str,
     异常 / 返回 None ⇒ 该行 embedding 写 NULL + warning 一次（词法检索照常可用，
     语义路缺这一块，但「存不进知识库」比「少一路召回」坏得多）。向量列名探到而
     调用方没传 embedder 时同样一字不写（没值可写的列不出现在 INSERT 里）。
+
+    🆕 `revision_by`（2026-12 kb_traceability）：chunk 落库**同事务**收尾追加一条
+    修订审计行进 `documents.meta.revisions`（`{"ts","by","chunks"}`，保留最近
+    10 条）。🔴 **fail-open**：meta 列探不到 / jsonb_set 失败 ⇒ WARN + 跳过，
+    **绝不阻断切块主操作**（修订史是锦上添花，正文入库才是根本）；空串按
+    `"system"` 记（灌入器等没报身份的调用方）。
     """
     n = _names(names)
     cur.execute(f"DELETE FROM {schema}.{n['chunks']} WHERE {n['chunk_doc']} = %s",
@@ -506,7 +513,48 @@ def replace_chunks(cur: Any, schema: str, doc_id: Any, text: str,
             cur.execute(f"INSERT INTO {schema}.{n['chunks']}"
                         f"({n['chunk_doc']}, {n['chunk_ord']}, {n['chunk_text']}, {n['chunk_path']}) "
                         f"VALUES(%s, %s, %s, %s)", row)
+    _append_revision(cur, schema, doc_id, n, by=revision_by, chunks=len(rows))
     return len(rows)
+
+
+#: 修订审计保留条数（最近 10 条，丢最旧）—— 任务书口径，改这里即改全局。
+REVISIONS_KEEP = 10
+
+
+def _append_revision(cur: Any, schema: str, doc_id: Any,
+                     n: Dict[str, str], *, by: str, chunks: int) -> None:
+    """往 `documents.meta.revisions` 追加一条修订审计行（**fail-open**）。
+
+    与 chunk INSERT 同事务、同一个 cur（调用方的连接持有提交权）。meta 列探不到
+    （老库未迁移）⇒ 一个字都不发；jsonb_set 执行失败 ⇒ WARN + 跳过 ——
+    「修订史没记上」绝不把「切块入库」拖死。
+
+    条目形状：`{"ts": <UTC ISO>, "by": <操作者>, "chunks": <本次块数>}`；
+    追加后截到最近 `REVISIONS_KEEP` 条（`jsonb_path_query_array` 取尾段，
+    丢最旧；数组不足保留数时整段原样返回，越界安全）。
+    """
+    meta_col = n.get("meta") or ""
+    if not meta_col:
+        return                                  # 老库无 meta 列：修订史整个不存在，跳过
+    entry = json.dumps({"ts": _now_iso(), "by": str(by or "") or "system",
+                        "chunks": int(chunks)}, ensure_ascii=False)
+    try:
+        cur.execute(
+            f"UPDATE {schema}.{n['documents']} SET {meta_col} = "
+            f"jsonb_set(COALESCE({meta_col}, '{{}}'::jsonb), '{{revisions}}', "
+            f"jsonb_path_query_array("
+            f"COALESCE({meta_col}->'revisions', '[]'::jsonb) || %s::jsonb, "
+            f"'$[(last-{REVISIONS_KEEP - 1}) to last]')) "
+            f"WHERE {n['doc_id']} = %s",
+            [entry, doc_id])
+    except Exception as e:                      # noqa: BLE001 —— fail-open：主操作照常
+        logger.warning("kb.ingest: 修订审计行追加失败（跳过，切块照常）：%s", e)
+
+
+def _now_iso() -> str:
+    """修订条目的时间戳（UTC ISO，与 service 层审核痕迹同款口径）。"""
+    from datetime import datetime, timezone     # noqa: PLC0415 —— 延迟导入，免顶层新增
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 def _vector_literal(vec: Sequence[float]) -> str:
@@ -525,7 +573,8 @@ def upsert_document(cur: Any, schema: str, *, source_type: str, source_key: str,
                     url: str = "", tags: Optional[Sequence[str]] = None,
                     status: Optional[str] = None, chunk: bool = True,
                     agent_id: Optional[str] = None,
-                    embedder: Any = None) -> Tuple[str, Any, int]:
+                    embedder: Any = None,
+                    revision_by: str = "") -> Tuple[str, Any, int]:
     """按 `(source_type, source_key)` 幂等落一篇文档，返回 `(状态, doc_id, 切片数)`。
 
     状态判据与 v3 同款，三种：
@@ -558,6 +607,9 @@ def upsert_document(cur: Any, schema: str, *, source_type: str, source_key: str,
     🆕 `agent_id`：**`None` = 不碰这根列**（站内手建路径：库里留着 NULL = 无主，
     存量语义不变）；给了就在 **INSERT 时**写死归属（**不进 ON CONFLICT 的 SET** ——
     归属是这篇文档的身份，撞键时那一行已经有个归属了，不许被后来的写入改掉）。
+
+    🆕 `revision_by`：透传给 `replace_chunks`（修订审计行的操作者；切块路径只有
+    那一处）。
     """
     n = _names(names)
     if status is not None and status not in STATUSES:
@@ -610,7 +662,7 @@ def upsert_document(cur: Any, schema: str, *, source_type: str, source_key: str,
         return ("updated" if row is not None else "added"), doc_id, 0
     count = replace_chunks(cur, schema, doc_id, text, names=names, source_path=source_key,
                            content_type=content_type, title=title, url=url,
-                           embedder=embedder)
+                           embedder=embedder, revision_by=revision_by)
     return ("updated" if row is not None else "added"), doc_id, count
 
 
@@ -697,6 +749,11 @@ def load_document(cur: Any, schema: str, doc_id: Any, *,
     与未迁移时的既有行为一字不差）。
     🔴 缺 agent_id 列时这里给空串 = **无主**（与「库里就是 NULL」同义）——
     存量文档全是无主，缺列不能把可见性判成「不可见」。
+
+    🆕 `meta`（2026-12 kb_traceability）：整列原样带回（dict / None 都不加工）——
+    修订史计数（`meta.revisions`）与 link 的 url/summary 都从这儿读；旧形状 jsonb
+    驱动给回字符串时由调用方归一（不在这儿猜类型）。meta 是**必需列**（`pick`
+    判据），探不到⇒ KeyError 会当场炸 —— 走 `_val` 同款兜底（None 不炸）。
     """
     n = _names(names)
     # 显式 AS：dict_row 拿的是列名，裸 `SELECT ''` 的键是 "?column?"，取不到
@@ -704,7 +761,8 @@ def load_document(cur: Any, schema: str, doc_id: Any, *,
     sel_status = f"{n['status']} AS status" if n.get("status") else "'' AS status"
     sel_agent = f"{n['agent']} AS agent_id" if n.get("agent") else "'' AS agent_id"
     cur.execute(f"SELECT {n['doc_id']}, {n['src_type']}, {n['src_key']}, "
-                f"{n['title']}, {n['hash']}, {sel_ctype}, {sel_status}, {sel_agent} "
+                f"{n['title']}, {n['hash']}, {sel_ctype}, {sel_status}, {sel_agent}, "
+                f"{n['meta']} AS meta "
                 f"FROM {schema}.{n['documents']} WHERE {n['doc_id']} = %s", [doc_id])
     row = cur.fetchone()
     if row is None:
@@ -716,7 +774,8 @@ def load_document(cur: Any, schema: str, doc_id: Any, *,
             "content_hash": _val(row, n["hash"], 4),
             "content_type": _val(row, "content_type", 5) or DEFAULT_CONTENT_TYPE,
             "status": _val(row, "status", 6) or DEFAULT_STATUS,
-            "agent_id": str(_val(row, "agent_id", 7) or "")}
+            "agent_id": str(_val(row, "agent_id", 7) or ""),
+            "meta": _val(row, "meta", 8)}
 
 
 def document_chunks(cur: Any, schema: str, doc_id: Any, *,

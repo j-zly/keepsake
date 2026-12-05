@@ -57,6 +57,7 @@ import 的 `..api.audit` / `..govern.registry` / `..kb.service` 是 keepsake 自
 from __future__ import annotations
 
 import inspect
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -1874,7 +1875,11 @@ def kb_search(query: str, limit: int = 10, *, caller_agent_id: str = "",
                     limit=max(1, min(int(limit), 100)), agent_scope=scope)
     results = [
         {"id": r["doc_id"], "title": r["title"], "snippet": r["snippet"],
-         "chunk_id": r["chunk_id"]}
+         "chunk_id": r["chunk_id"],
+         # 🆕 溯源（2026-12 kb_traceability）：命中块的出处（建库时落的
+         # source_key）。🔴 代理面**不是自动生效** —— 本函数自己重组 dict，
+         # 漏这行代理就拿不到出处。
+         "source_path": r.get("source_path", "")}
         for r in out["items"]
     ]
     res: Dict[str, Any] = {
@@ -1904,6 +1909,17 @@ def kb_get(id: Union[str, int], *, caller_agent_id: str = "", caller_role: str =
     doc = _kb_call(kb_service.get_document, doc_id=id, agent_scope=scope)
     if not doc:
         raise ToolError(f"知识库文档不存在：{id}")
+    # 🆕 修订史计数（2026-12 kb_traceability）：documents.meta.revisions 的**条数**
+    # （只给计数不回全量 meta —— 防响应膨胀；代理要知道「改过几回」看这个数）。
+    # meta 是 jsonb：psycopg3 给 dict、psycopg2/别的客户端可能给字符串/NULL ——
+    # 字符串先 parse（解析不了当没有），再取 revisions 数组的长度。
+    meta = doc.get("meta")
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except ValueError:
+            meta = None
+    revisions = meta.get("revisions") if isinstance(meta, dict) else None
     return {"id": str(doc.get("id") or id),
             "title": str(doc.get("title") or ""),
             "content": str(doc.get("content") or ""),
@@ -1911,7 +1927,8 @@ def kb_get(id: Union[str, int], *, caller_agent_id: str = "", caller_role: str =
             "source_type": str(doc.get("source_type") or ""),
             "content_type": str(doc.get("content_type") or ""),
             "status": str(doc.get("status") or ""),
-            "agent_id": str(doc.get("agent_id") or "")}
+            "agent_id": str(doc.get("agent_id") or ""),
+            "revisions": len(revisions) if isinstance(revisions, list) else 0}
 
 
 def kb_remove(id: Union[str, int], confirm: bool = False, *, caller_agent_id: str = "",
