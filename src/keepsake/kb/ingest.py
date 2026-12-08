@@ -1,6 +1,5 @@
 """切块 + 幂等 upsert —— **知识库写入的唯一判据来源**。
 
-收编自 180 本机灌入器 `kb_ingest_v3.py`（见 `scripts/kb_ingest.py`）：切块逻辑
 `split_chunks`、内容 hash 判据、`documents`/`chunks` 的落库顺序全部**逐字保持**
 v3 口径，控制台的写端点（`api/routers/kb.py`）也走这里 —— 两处各切一次块，
 同一篇文档在页面上的切片数和检索命中就会对不上。
@@ -10,7 +9,7 @@ v3 口径，控制台的写端点（`api/routers/kb.py`）也走这里 —— �
 （一张卡片一条记录，切碎会命中半截裸 URL）。类型分派与切块必须同一个函数，
 否则「link 被切碎」要等到检索命中才看得见。
 
-🔴 **本模块不碰连接、不碰事务、不碰驱动**：`upsert_document` 只往调用方给的
+**本模块不碰连接、不碰事务、不碰驱动**：`upsert_document` 只往调用方给的
 游标上执行 SQL，提交/回滚由调用方持有（同事务里连带删 chunks 才靠得住）。
 列名/表名走 `names` 覆盖（生产表结构是默认口径；API 侧按探出来的真实列名传）。
 
@@ -22,8 +21,7 @@ v3 口径，控制台的写端点（`api/routers/kb.py`）也走这里 —— �
 列的定义（`AGENT_ID_COLUMN` / `AGENT_ID_COLUMN_DECL`）与迁移 SQL
 （`AGENT_ID_MIGRATION_HINT`）**只此一处**（纪律同 `govern.registry` 的
 `share_memory` 列）；写路径经 `upsert_document(agent_id=...)`，**只在 INSERT 时
-写**（撞键不改归属 —— 归属是文档的身份）。控制台手建**不传**这根列 ⇒ NULL = 无主。
-"""
+写**（撞键不改归属 —— 归属是文档的身份）。控制台手建**不传**这根列 ⇒ NULL = 无主。"""
 
 from __future__ import annotations
 
@@ -64,7 +62,7 @@ CONTENT_TYPES = (CONTENT_TYPE_SKILL, CONTENT_TYPE_NOTE, CONTENT_TYPE_ARTICLE,
 # 灌入器与站内会话写进来的直接 `effective`（可信来源，不劳审）；**代理身份**写进来的
 # 落 `pending`，进控制台待审队列。
 #
-# 🔴 **pending 阶段不切块**：正文存在 review_meta.body 里，等批准时才 chunk_document
+# **pending 阶段不切块**：正文存在 review_meta.body 里，等批准时才 chunk_document
 # 落 chunks —— 「先入库再等审核」等于让未经审的正文先污染检索索引，等审核人的动作
 # 只是事后洗白（而 pending 的文档又被检索过滤掉了，切出来的那堆块永远没人看）。
 # 代价是 documents 没有正文列这件事必须靠 review_meta 兜住（见 `patch_review_meta`）。
@@ -87,15 +85,15 @@ MAX_CHUNK_LEN = 1200
 # --------------------------------------------------------------------------
 # 分词对齐列（chunks.text_seg）：检索分词单源在 KB 的落点
 # --------------------------------------------------------------------------
-# 🔴 **本模块是这根列的唯一定义处**（纪律同 `AGENT_ID_COLUMN`）。
+# **本模块是这根列的唯一定义处**（纪律同 `AGENT_ID_COLUMN`）。
 # 列的迁移 SQL 在 `TEXT_SEG_MIGRATION_HINT`（docs/sql/20261204_kb_text_seg.sql
 # 同款）；写入经 `replace_chunks`（chunk 落库的唯一路径）。
 #
-# 🔴 **分词口径只有一份**：`core.shared.tsv_lexemes`（与记忆侧 `content_tsv`
+# **分词口径只有一份**：`core.shared.tsv_lexemes`（与记忆侧 `content_tsv`
 # 同一个函数）—— 在 KB 侧另写一份 to_tsvector/分词 =「只放宽读、禁第二副本」
 # 要防的那类漂移，不许。
 #
-# 🔴 **为什么存「词元串」而不是直接写 tsvector**：`tsv_seg` 是
+# **为什么存「词元串」而不是直接写 tsvector**：`tsv_seg` 是
 # `GENERATED ALWAYS AS to_tsvector('simple', text_seg)` 的生成列（PG 侧单点），
 # Python 只喂原料。`to_tsvector('simple', "记忆 存储")` 对**已切好的词元串**
 # 不再二次分词（空格即边界），索引词元 = `tsv_lexemes` 的输出逐字同形。
@@ -103,19 +101,14 @@ MAX_CHUNK_LEN = 1200
 #: chunks 分词对齐列名。
 TEXT_SEG_COLUMN = "text_seg"
 
-#: chunks 语义向量列名（2026-12 kb_embedding_hybrid）。🔴 **本模块是这根列的
 #: 唯一定义处**（纪律同 `TEXT_SEG_COLUMN` / `AGENT_ID_COLUMN`）：迁移 SQL 见
 #: `KB_EMBEDDING_MIGRATION_HINT`（docs/sql/20261205_kb_embedding.sql 同款，
-#: 历史列 `vec_glm_e3` 收编改名）；写入经 `replace_chunks(embedder=...)`，
 #: 与 INSERT 同事务。维度 1024 = bge-m3（config `embedder` 节的登记维度），
 #: 查询侧 KNN 见 kb/service.py 的 hybrid 路。
 KB_EMBEDDING_COLUMN = "embedding"
-#: 老库补列的迁移 SQL —— 报给人看的（生产迁移由主脑执行；完整脚本见
-#: `docs/sql/20261205_kb_embedding.sql`，含 vec_glm_e3 收编改名与 HNSW 索引）。
 KB_EMBEDDING_MIGRATION_HINT = (
     "DO 块收编/补列 + CREATE INDEX，见 docs/sql/20261205_kb_embedding.sql"
 )
-#: 老库补列的迁移 SQL —— 报给人看的（生产迁移由主脑执行；完整脚本见
 #: `docs/sql/20261204_kb_text_seg.sql`，含 tsv_seg 生成列与 GIN 索引）。
 TEXT_SEG_MIGRATION_HINT = (
     "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS text_seg text;"
@@ -128,10 +121,9 @@ TEXT_SEG_MIGRATION_HINT = (
 def chunk_text_seg(text: str) -> str:
     """chunk 正文 → 词元串（`" ".join(tsv_lexemes(text))`，写 `text_seg` 专用）。
 
-    🔴 与查询侧（`kb/service.py` 的 `query_lexemes`）**同一个单源**的两半：
+     与查询侧（`kb/service.py` 的 `query_lexemes`）**同一个单源**的两半：
     这半是索引侧。空正文返回空串（生成列 `to_tsvector('simple','')` = 空 tsv，
-    该块 tsquery 查不到 —— 与 ILIKE 路径「空正文不命中非空查询」同语义）。
-    """
+    该块 tsquery 查不到 —— 与 ILIKE 路径「空正文不命中非空查询」同语义）。"""
     from keepsake.core.shared import tsv_lexemes        # noqa: PLC0415 — 延迟导入，避免加载期环
     return " ".join(tsv_lexemes(text or ""))
 
@@ -143,7 +135,7 @@ INGEST_SOURCE_TYPES = ("skill", "skill_hk")
 # --------------------------------------------------------------------------
 # 归属列（documents.agent_id）：这篇文档是**哪个代理**存进来的
 # --------------------------------------------------------------------------
-# 🔴 **本模块是这根列的唯一定义处**（建表与补列共用同一份 ⇒ 两边不会漂），
+# **本模块是这根列的唯一定义处**（建表与补列共用同一份 ⇒ 两边不会漂），
 # 纪律与 `govern.registry` 的 `share_memory` 列同款。
 #:
 #: 列名。
@@ -152,7 +144,6 @@ AGENT_ID_COLUMN = "agent_id"
 #: 与 `share_memory` 那种 NOT NULL + 默认值不同：这里「没有值」本身就是一种状态
 #: （无主 = 收紧前的公共数据）。
 AGENT_ID_COLUMN_DECL = "text NULL"
-#: 老库补列的迁移 SQL —— **报给人看的，不自己跑**（生产迁移由主脑执行；
 #: 代码擅自 ALTER 生产表不是本项目的活）。与 `content_type` / `tags` / `status`
 #: 那几条提示同款纪律。
 AGENT_ID_MIGRATION_HINT = (
@@ -169,16 +160,16 @@ DEFAULT_NAMES: Dict[str, str] = {
     "src_type": "source_type",
     "src_key": "source_key",
     "ctype": "content_type",
-    # 自由标签列。🟡 **可选列**（与 ctype 同款纪律）：老库未迁移时这根键探不到，
+# 自由标签列。 **可选列**（与 ctype 同款纪律）：老库未迁移时这根键探不到，
     # 读路径降级、写路径由调用方先确认（API 侧 `_need_tags()` 给人话 500）。
     # 灌入器不传 tags ⇒ 压根不往这根列写（技能文档恒为 '{}'，界面上不给它开打标入口）。
     "tags": "tags",
-    # 审核状态与审核痕迹。🟡 同样是可选列，但**灌入器一个字都不往这两根写**
+# 审核状态与审核痕迹。 同样是可选列，但**灌入器一个字都不往这两根写**
     # （不传 status ⇒ 靠列的 DEFAULT 'effective'），老库未迁移时控制台写路径
     # 由 `_need_status()` 给人话 500，读路径按「缺列 = 全 effective」降级。
     "status": "status",
     "rmeta": "review_meta",
-    # 归属列（存这篇的代理 id）。🟡 **可选列**：老库未迁移时探不到这根键，
+# 归属列（存这篇的代理 id）。 **可选列**：老库未迁移时探不到这根键，
     # 读路径降级（空串=无主）、写路径由调用方先确认（不给就不碰这根列）。
     "agent": AGENT_ID_COLUMN,
     "title": "title",
@@ -189,12 +180,10 @@ DEFAULT_NAMES: Dict[str, str] = {
     "chunk_ord": "ord",
     "chunk_text": "text",
     "chunk_path": "source_path",
-    # KB 检索分词对齐（2026-12 kb_seg_recall_fix）：chunk 正文按 `tsv_lexemes`
-    # 切好的词元串。🟡 **可选列**（同上面 tags/status/agent 的纪律）：老库未迁移
+# 切好的词元串。 **可选列**（同上面 tags/status/agent 的纪律）：老库未迁移
     # 时这根键探不到 ⇒ 调用方不传（空串）就压根不往这根列写（读路径的
     # `tsv_seg` 探不到会退回旧 `tsv`/ILIKE，见 kb/service.py 的检索分叉）。
     "chunk_seg": TEXT_SEG_COLUMN,
-    # 语义向量列（chunks.embedding，2026-12 kb_embedding_hybrid）。🟡 **可选列**
     # （同上面 chunk_seg 的纪律）：老库未迁移时这根键探不到 ⇒ 调用方不传
     # （空串）就压根不往这根列写。给键不给 embedder 同样不写（无向量可写）。
     "chunk_emb": KB_EMBEDDING_COLUMN,
@@ -248,11 +237,10 @@ def split_chunks(text: str, max_len: int = MAX_CHUNK_LEN) -> List[str]:
 def link_body(title: str, url: str, summary: str = "") -> str:
     """链接卡片的**唯一一块**正文：`标题\\nURL\\n摘要`（摘要可空 ⇒ 省略该行）。
 
-    🟡 **刻意为之**：链接不进 `split_chunks` 的标题分段/硬切 —— 一张卡片是
+    **刻意为之**：链接不进 `split_chunks` 的标题分段/硬切 —— 一张卡片是
     一条记录，硬切出来的后半截是断头链接（"## 标题" 段 + 裸 URL 段），
-    检索命中后 snippet 是半句话。摘要再长也不切（`ponytail:` 上限即调用方
-    应控的摘要长度；要放开就改成按 max_len 切并保留 URL 行作为每块前缀）。
-    """
+    检索命中后 snippet 是半句话。摘要再长也不切（上限即调用方
+    应控的摘要长度；要放开就改成按 max_len 切并保留 URL 行作为每块前缀）。"""
     return "\n".join(p for p in (title, url, summary) if p)
 
 
@@ -315,14 +303,13 @@ def agent_source_key(source_type: str, title: str, content: str,
                      agent_id: str = "") -> str:
     """**代理写入**的文档键：`<source_type>:<agent_id>:<sha256(title+content)[:12]>`。
 
-    🔴 **键里必须带归属代理 id**：`(source_type, source_key)` 是唯一约束，
+     **键里必须带归属代理 id**：`(source_type, source_key)` 是唯一约束，
     键不带代理 ⇒ 两个代理存同一篇内容会撞成**同一行**（后写的覆盖先写的，
     归属也被改写成后写的那个 —— 代理的归属被别人的写入悄悄改掉，是最难查的一类坏）。
     带归属 id ⇒ 各自一行、各自的归属；同代理同内容重复提交仍是 `unchanged`
     （内容级幂等不变）。
 
-    无归属（`agent_id` 空）⇒ 退成 `<source_type>:<hash>`（本机手建路径）。
-    """
+    无归属（`agent_id` 空）⇒ 退成 `<source_type>:<hash>`（本机手建路径）。"""
     owner = str(agent_id or "").strip()
     digest = _digest(title, content)[:12]
     return f"{source_type}:{owner}:{digest}" if owner else f"{source_type}:{digest}"
@@ -335,12 +322,10 @@ def agent_source_key(source_type: str, title: str, content: str,
 def _names(names: Optional[Dict[str, str]]) -> Dict[str, str]:
     """DEFAULT_NAMES 打底 + 调用方覆盖。
 
-    🔴 **调用方「显式摘掉的键」保持摘掉**（2026-12 kb_seg_recall_fix）：老库没有
     `text_seg` 列时，灌入器/_write_names 会从覆盖 dict 里**删掉** `chunk_seg` 键
     （探到列才给）—— 这里若用 DEFAULT_NAMES 打底就会把键**偷偷接回去**，
     replace_chunks 立刻给老库发带 text_seg 的 INSERT（UndefinedColumn）。
-    区分「没给」（用默认）与「给了空值」（禁写）：键存在但值为空串/None ⇒ 该列**不写**。
-    """
+    区分「没给」（用默认）与「给了空值」（禁写）：键存在但值为空串/None ⇒ 该列**不写**。"""
     merged = {**DEFAULT_NAMES, **(names or {})}
     if names is not None and "chunk_seg" not in names:
         merged.pop("chunk_seg", None)
@@ -440,33 +425,28 @@ def replace_chunks(cur: Any, schema: str, doc_id: Any, text: str,
     必须在调用方的事务里（删+插要么都成要么都不成）；`source_path` 写回
     source_key（v3 同款，检索结果里看得出这块来自哪个 key）。
 
-    🔴 **切块走 `chunk_document`（按类型注册表）而不是直接 `split_chunks`**：
+     **切块走 `chunk_document`（按类型注册表）而不是直接 `split_chunks`**：
     link 是单块，改文档时也必须仍按 link 单块重存，否则「改个摘要把 URL 切没了」。
 
-    🆕 text_seg（2026-12 kb_seg_recall_fix）：chunk 落库的**同一事务**里顺手把
     分词词元串写进 `names["chunk_seg"]` 那根列 —— 调用方探到列才传（`write_names`
     / 灌入器 CLI 探不到就给空串 ⇒ **老库无此列时一字不写**，向后兼容，v3 口径的
     INSERT 列清单不变）。词元串经 `chunk_text_seg`（=`tsv_lexemes` 单源），
     `tsv_seg` 生成列由 PG 自动算。
 
-    🆕 embedding（2026-12 kb_embedding_hybrid）：**同一事务**里再把语义向量写进
     `names["chunk_emb"]` 那根列 —— 前提是**列与 embedder 两者都在**（探到列才带
-    键；embedder=None ⇒ 纯词法，与改前一字不差）。🔴 **不阻断入库**：单块算向量
+    键；embedder=None ⇒ 纯词法，与改前一字不差）。 **不阻断入库**：单块算向量
     异常 / 返回 None ⇒ 该行 embedding 写 NULL + warning 一次（词法检索照常可用，
     语义路缺这一块，但「存不进知识库」比「少一路召回」坏得多）。向量列名探到而
     调用方没传 embedder 时同样一字不写（没值可写的列不出现在 INSERT 里）。
 
-    🆕 `revision_by`（2026-12 kb_traceability）：chunk 落库**同事务**收尾追加一条
     修订审计行进 `documents.meta.revisions`（`{"ts","by","chunks"}`，保留最近
-    10 条）。🔴 **fail-open**：meta 列探不到 / jsonb_set 失败 ⇒ WARN + 跳过，
+    10 条）。 **fail-open**：meta 列探不到 / jsonb_set 失败 ⇒ WARN + 跳过，
     **绝不阻断切块主操作**（修订史是锦上添花，正文入库才是根本）；空串按
     `"system"` 记（灌入器等没报身份的调用方）。
 
-    🆕 **修订快照**（2026-12 kb_revision_rollback）：删旧块**之前**取改前全文，
     与审计行**同一个事务**写 `kb_doc_revisions`（seq=旧最大+1，首次改文档先补记
-    「改前当前版」为 seq=1）。🔴 fail-open 与 S5 完全同款：表不存在（探表
-    `to_regclass`）/ INSERT 抛 ⇒ WARN 跳过，**绝不阻断正文入库主操作**。
-    """
+    「改前当前版」为 seq=1）。 fail-open 与 S5 完全同款：表不存在（探表
+    `to_regclass`）/ INSERT 抛 ⇒ WARN 跳过，**绝不阻断正文入库主操作**。"""
     n = _names(names)
     _snapshot_revision(cur, schema, doc_id, n,
                        content_type=content_type, by=revision_by)
@@ -524,21 +504,19 @@ def replace_chunks(cur: Any, schema: str, doc_id: Any, text: str,
     return len(rows)
 
 
-#: 修订审计保留条数（最近 10 条，丢最旧）—— 任务书口径，改这里即改全局。
 REVISIONS_KEEP = 10
 
 # --------------------------------------------------------------------------
-# 修订快照表（2026-12 kb_revision_rollback）：回滚的正文真源
 # --------------------------------------------------------------------------
 # S5 的审计行只记 `{ts,by,chunks}` 计数，没存内容 —— 改坏了恢复不回来。
 # 本期把「回滚」补全：`replace_chunks` 每次重灌**前**的旧正文快照落进
 # `kb_doc_revisions`（seq 每文档递增，每文档保留最近 REVISIONS_KEEP 条），
 # 控制台回滚端点从这儿取快照走正常更新链写回。
 #
-# 🔴 **列定义只此一处**（纪律同 AGENT_ID_COLUMN / TEXT_SEG_COLUMN）；迁移 SQL 见
+# **列定义只此一处**（纪律同 AGENT_ID_COLUMN / TEXT_SEG_COLUMN）；迁移 SQL 见
 # `KB_REVISIONS_MIGRATION_HINT`（docs/sql/20261207_kb_revisions.sql 同款）。
 #
-# 🔴 **fail-open 与 S5 完全同款**：表不存在（老库未迁移）⇒ 探表 `to_regclass`
+# **fail-open 与 S5 完全同款**：表不存在（老库未迁移）⇒ 探表 `to_regclass`
 # 返回 NULL，一个字都不发；INSERT 抛 ⇒ WARN + 跳过，**绝不阻断正文入库主操作**
 # （快照是锦上添花，入库才是根本 —— 同一事务里也不能让快照的失败拖死主操作）。
 
@@ -596,10 +574,9 @@ def _now_iso() -> str:
 def _snapshot_body(cur: Any, schema: str, doc_id: Any, n: Dict[str, str]) -> str:
     """改前正文快照 = 全部切片按 ord 拼接（与读接口 `get_document.content` 同口径）。
 
-    🔴 必须在 DELETE 旧 chunks **之前**调（`replace_chunks` 开头），删完就没原料了。
+     必须在 DELETE 旧 chunks **之前**调（`replace_chunks` 开头），删完就没原料了。
     待审/空文档 0 块 ⇒ 空串（首次重灌前的 pending 文档正文还在 review_meta 里，
-    那份由审核痕迹兜着，快照不重复管）。
-    """
+    那份由审核痕迹兜着，快照不重复管）。"""
     cur.execute(f"SELECT {n['chunk_text']} FROM {schema}.{n['chunks']} "
                 f"WHERE {n['chunk_doc']} = %s ORDER BY {n['chunk_ord']} ASC", [doc_id])
     return "\n\n".join(str(_val(r, n["chunk_text"], 0)) for r in cur.fetchall())
@@ -609,20 +586,18 @@ def _snapshot_revision(cur: Any, schema: str, doc_id: Any, n: Dict[str, str],
                        *, content_type: str, by: str) -> None:
     """把改前旧正文快照写 `kb_doc_revisions`（**fail-open，与 S5 完全同款**）。
 
-    seq 判据（任务书口径）：seq = 旧最大 seq + 1（`COALESCE(MAX(seq),0)+1`）；
     **首次改文档**时表里无该 doc 的历史 ⇒ MAX 为 0，seq 自然落 1 —— 那条就是
     **改前当前版**（快照在 DELETE 之前取，取到的正是要被覆盖的这份正文）。
     之后每次重灌各追加一条；回滚写回也是一次重灌 ⇒ 自身也进历史（回滚可再回滚）。
 
-    🔴 探表用 `to_regclass`：老库无表 ⇒ 一个 INSERT 都不发（零改动）+ WARN 一条
+     探表用 `to_regclass`：老库无表 ⇒ 一个 INSERT 都不发（零改动）+ WARN 一条
     （提个醒去跑迁移）。取正文 / INSERT / 截尾 DELETE 抛 ⇒ WARN + 跳过 ——
-    🔴 **整个快照块（含取改前正文）都在 try 里**：任何一步失败都**绝不阻断正文
+     **整个快照块（含取改前正文）都在 try 里**：任何一步失败都**绝不阻断正文
     入库主操作**（同一事务里抛出去会把整次入库回滚，正是 S5 纪律要防的
     「锦上添花拖死根本」）。
 
     截尾：INSERT 后 `DELETE ... WHERE seq <= MAX(seq) - 保留数`（每文档只留
-    最近 `REVISION_SNAPSHOT_KEEP` 条，丢最旧）。
-    """
+    最近 `REVISION_SNAPSHOT_KEEP` 条，丢最旧）。"""
     try:
         # 改前正文 = 当前全部切片按序拼接（必须在 DELETE 之前取，删完就没原料了）
         body = _snapshot_body(cur, schema, doc_id, n)
@@ -677,32 +652,31 @@ def upsert_document(cur: Any, schema: str, *, source_type: str, source_key: str,
 
     `meta` 序列化成 jsonb（v3 同款 `%s::jsonb`）；`updated_at` 交给库里的 `now()`。
 
-    🔴 `content_type` 显式随 INSERT 写死（不走列 DEFAULT）：DEFAULT 只保证
+     `content_type` 显式随 INSERT 写死（不走列 DEFAULT）：DEFAULT 只保证
     **存量/别的写入方**能落，本函数的值是调用方的判断（灌入器=skill、控制台按
     用户选的类型），靠 DEFAULT 兜底等于把这判断丢掉。
 
-    🆕 `tags`：🔴 **`None` = 不碰这根列**（灌入器口径：技能文档恒为 `{}`，
+     `tags`： **`None` = 不碰这根列**（灌入器口径：技能文档恒为 `{}`，
     灌入器一个字都不往这写，界面上也不给它开打标入口）；给了列表才整列覆盖写
     （**替换不是追加**，净化已在上游做完）。`%s::text[]` 显式 cast：PG 推不出
     Python 列表的类型，不写 cast 要么驱动乱适配、要么 `could not determine
     data type of parameter`。
 
-    🆕 `status`（审核状态）：**`None` = 不碰这根列**（灌入器与站内会话都走这条 ——
+     `status`（审核状态）：**`None` = 不碰这根列**（灌入器与站内会话都走这条 ——
     可信来源直进 effective，不劳审；老库未迁移时它们照样能写）。给了就整列写死，
     并参与 ON CONFLICT 的 SET：**内容变了的代理重提交会把这一行重新打回 pending**
     （新正文还没人看过，不能沿用旧正文的批准）。取值非法直接抛，不写进库里。
 
-    🆕 `chunk=False`：**不切块**（pending 阶段的专用姿势）。返回的切片数是 0，
+     `chunk=False`：**不切块**（pending 阶段的专用姿势）。返回的切片数是 0，
     正文改由调用方存进 review_meta.body，等批准时才 `replace_chunks` ——
     未经审的正文不落 chunks，检索索引就不会被它污染。
 
-    🆕 `agent_id`：**`None` = 不碰这根列**（站内手建路径：库里留着 NULL = 无主，
+     `agent_id`：**`None` = 不碰这根列**（站内手建路径：库里留着 NULL = 无主，
     存量语义不变）；给了就在 **INSERT 时**写死归属（**不进 ON CONFLICT 的 SET** ——
     归属是这篇文档的身份，撞键时那一行已经有个归属了，不许被后来的写入改掉）。
 
-    🆕 `revision_by`：透传给 `replace_chunks`（修订审计行的操作者；切块路径只有
-    那一处）。
-    """
+     `revision_by`：透传给 `replace_chunks`（修订审计行的操作者；切块路径只有
+    那一处）。"""
     n = _names(names)
     if status is not None and status not in STATUSES:
         raise RuntimeError(f"非法 status：{status!r}（只能是 {list(STATUSES)}）")
@@ -740,7 +714,7 @@ def upsert_document(cur: Any, schema: str, *, source_type: str, source_key: str,
         cols.append(acol)
         vals += ", %s::text"
         params.append(str(agent_id))
-        # 🔴 **归属只在 INSERT 时写**（不进 ON CONFLICT 的 SET）：归属是这篇文档的
+# **归属只在 INSERT 时写**（不进 ON CONFLICT 的 SET）：归属是这篇文档的
         # **身份**，写进去就不该被后来的写入悄悄改掉 —— 键相同（内容级幂等）时
         # 那一行已经有个归属了，改它等于「别人的文档被我抢了归属」。
     cur.execute(
@@ -794,7 +768,7 @@ def update_document(cur: Any, schema: str, doc_id: Any, *, title: str,
                     status: Optional[str] = None) -> None:
     """按 **id** 改文档行（控制台改文档走这条，不走 `upsert_document`）。
 
-    🔴 **必须按 id 改**：手动域的 `source_key` 是 `sha256(title+content)` 派生，
+     **必须按 id 改**：手动域的 `source_key` 是 `sha256(title+content)` 派生，
     改正文/标题后键会变 —— 按新键 upsert 会**另起一行**、把旧行留成孤儿文档。
     这里同时把 `source_key` 改成新值，于是「改完之后再导一次同一篇」仍然是
     命中同一行（内容级幂等不破）。`content_hash=None` 表示只改标题。
@@ -802,12 +776,11 @@ def update_document(cur: Any, schema: str, doc_id: Any, *, title: str,
     撞上已存在的键 ⇒ 驱动抛 UniqueViolation，**由调用方翻译成 409**
     （别在这里吞成「更新成功」，那会静默把两篇合成一篇）。
 
-    🆕 `tags=None` 表示**不动标签**（只改标题/正文时零影响）；给了列表就是
+     `tags=None` 表示**不动标签**（只改标题/正文时零影响）；给了列表就是
     **整体替换**（不是追加 —— 见 `upsert_document` 同款语义）。
 
-    🆕 `status=None` 表示**不动审核状态**（站内会话改文档：现行为零变化）；
-    代理改了正文才给 `pending`，把这一行打回待审队列。
-    """
+     `status=None` 表示**不动审核状态**（站内会话改文档：现行为零变化）；
+    代理改了正文才给 `pending`，把这一行打回待审队列。"""
     n = _names(names)
     if status is not None and status not in STATUSES:
         raise RuntimeError(f"非法 status：{status!r}（只能是 {list(STATUSES)}）")
@@ -833,20 +806,18 @@ def load_document(cur: Any, schema: str, doc_id: Any, *,
     `content_hash`/`content_type`/`status`/`agent_id`），不存在 ⇒ None。
     调用方不用关心真实列名。
 
-    🟡 `content_type` / `status` / `agent_id` 是**可选投影**：`names["ctype"]` /
+     `content_type` / `status` / `agent_id` 是**可选投影**：`names["ctype"]` /
     `names["status"]` / `names["agent"]` 为假值（调用方探到表里没这列）时
     SELECT `''` —— 老库未迁移时读路径照常返回，不裸炸（写路径另由 `_write_names`
     的必需列判据挡住，见 `routers/kb.py`）。
-    🔴 缺 status 列时这里给 `effective`：**缺列 = 全 effective**（存量行全可见，
+     缺 status 列时这里给 `effective`：**缺列 = 全 effective**（存量行全可见，
     与未迁移时的既有行为一字不差）。
-    🔴 缺 agent_id 列时这里给空串 = **无主**（与「库里就是 NULL」同义）——
+     缺 agent_id 列时这里给空串 = **无主**（与「库里就是 NULL」同义）——
     存量文档全是无主，缺列不能把可见性判成「不可见」。
 
-    🆕 `meta`（2026-12 kb_traceability）：整列原样带回（dict / None 都不加工）——
     修订史计数（`meta.revisions`）与 link 的 url/summary 都从这儿读；旧形状 jsonb
     驱动给回字符串时由调用方归一（不在这儿猜类型）。meta 是**必需列**（`pick`
-    判据），探不到⇒ KeyError 会当场炸 —— 走 `_val` 同款兜底（None 不炸）。
-    """
+    判据），探不到⇒ KeyError 会当场炸 —— 走 `_val` 同款兜底（None 不炸）。"""
     n = _names(names)
     # 显式 AS：dict_row 拿的是列名，裸 `SELECT ''` 的键是 "?column?"，取不到
     sel_ctype = f"{n['ctype']} AS content_type" if n.get("ctype") else "'' AS content_type"

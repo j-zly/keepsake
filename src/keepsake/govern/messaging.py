@@ -1,6 +1,5 @@
 """代理互聊信箱（`ks_message`）—— 代理之间**直接传话**的存储层。
 
-2026-10 ks_agent_messaging：此前代理之间传话只能由人转述（「你去问下 X」）。
 本模块给出一条**不经人**的通路：已批准的代理把消息投进对方的信箱，对方收信。
 
 ## 三后端一份语义
@@ -8,27 +7,22 @@
 * PG / SQLite：`ks_message` 行表，DDL 由 **本模块唯一定义**
   （`KS_MESSAGE_DDL_PG` / `KS_MESSAGE_DDL_SQLITE`），两个后端各 import 自己的那一份
   —— 建表语句复制两份必然漂，而漂的后果是「信箱在换后端时静默消失」。
-* （2026-11）Redis 的 LIST 双写兼容形态随该后端整体移除；只剩 SQL 行表。
 
 对外形状（`fetch_inbox` / `recent_between` 的返回）两后端逐字段相同：
 `{seq, from_id, to_id, content, thread_id, created, read_at}`，时刻一律 **ISO 字符串**
 （PG 的 `timestamptz` 读出来是 datetime ⇒ 规范化时转 ISO；SQLite 本来就是字符串）。
 
-## 🔴 三条语义纪律
+## 三条语义纪律
 
 1. **只信 agent_id**：本模块的 API 一律由调用方传 `agent_id`（发件人身份由**凭据
    反查**得来，见 `mcp_server/tools.py`），**不认任何调用侧自带的 from**。
 2. **fetch 即标读**：`fetch_inbox` 收走的行当场标 `read_at`（收信 = 消费）。
    `recent_between` **不动** `read_at`（看历史不该把对方的消息吃掉）。
-3. **老数据兼容**：（历史：Redis 侧没有 `read_at` 列，该后端已移除。）
-   PG/SQLite 的 `read_at` 允许 NULL（= 未读）。
+3. **老数据兼容**：PG/SQLite 的 `read_at` 允许 NULL（= 未读）。
 
-（2026-11：Redis 侧取舍段整体退场 —— 该后端已移除。）
-
-`ponytail:` 现在这三套（全局 LIST + 每收件人 LIST + 已读 hash）够用；
 升级路径 = 把 `keepsake:msg` 换成 ZSET（`ZRANGE by score` 取最近 N 条），
-已读状态那套不动。
-"""
+已读状态那套不动。现状三套结构（全局 LIST + 每收件人 LIST + 已读 hash）
+够用；信箱**只能**由收件人本人取，发件人也撤不回已投出的消息（投递即生效）。"""
 
 from __future__ import annotations
 
@@ -70,7 +64,7 @@ LIMIT_MAX = 200
 #: 未读计数寄生在检索热路径上，DDL 失败时不能每轮都重试建表。
 SCHEMA_RETRY_COOLDOWN_S = 60.0
 
-#: 🔴 `ks_message` 的 DDL **唯一定义处**（本模块）。PG 与 SQLite 各一份 ——
+#:  `ks_message` 的 DDL **唯一定义处**（本模块）。PG 与 SQLite 各一份 ——
 #: 两边**方言不同**（`BIGSERIAL` / `timestamptz` vs `INTEGER PRIMARY KEY` /
 #: ISO 文本时刻），但**列名、语义、索引完全同构**。
 KS_MESSAGE_DDL_PG = """
@@ -103,7 +97,6 @@ KS_MESSAGE_INDEX_SQL = (
 )
 
 # --------------------------------------------------------------------------
-# （2026-11）Redis key 布局随该后端移除
 # --------------------------------------------------------------------------
 
 #: 全部消息（只增不减，与 SQL 表同款）
@@ -163,11 +156,10 @@ def _clamp_page(page: Any) -> int:
 def _like_escape(needle: str) -> str:
     """转义 LIKE 里的通配符（`%` / `_` / 转义符本身）。
 
-    🔴 不转义的话，用户搜一个 `100%` 会匹配到**全部**消息 —— 一个搜索词
+     不转义的话，用户搜一个 `100%` 会匹配到**全部**消息 —— 一个搜索词
     悄悄变成「全库倒出来」，那不是搜索，那是意外的全量导出。
     转义符取 `!`（反斜杠在 PG 侧还要看 `standard_conforming_strings`，
-    `!` 没这层讲究）。
-    """
+    `!` 没这层讲究）。"""
     return needle.replace("!", "!!").replace("%", "!%").replace("_", "!_")
 
 
@@ -178,18 +170,16 @@ def _like_escape(needle: str) -> str:
 class _MsgSqlBackend(_SqlBase):
     """PG / SQLite：一张行表。
 
-    🔴 读/写原语**直接继承** `govern.registry._SqlBase`（占位符、事务入口、
-    「先查后补」补列那一套）—— 与注册表同源，不复制第二份。
-    """
+     读/写原语**直接继承** `govern.registry._SqlBase`（占位符、事务入口、
+    「先查后补」补列那一套）—— 与注册表同源，不复制第二份。"""
 
     def ensure_schema(self) -> bool:
         """建表 + 建索引（**幂等**）。
 
-        🔴 本模块**自己发 DDL**（与注册表不同）：`ks_message` 的表不在
+         本模块**自己发 DDL**（与注册表不同）：`ks_message` 的表不在
         `core/pg.py` / `core/sqlite.py` 的建表清单里，而那两处的 DDL 清单
-        不在本单的改动范围内 —— 复制一份建表语句进 core 只会多一处漂移源。
-        `CREATE ... IF NOT EXISTS` ⇒ 重复调用不炸。
-        """
+        不在本模块改动范围 —— 复制一份建表语句进 core 只会多一处漂移源。
+        `CREATE ... IF NOT EXISTS` ⇒ 重复调用不炸。"""
         if not super().ensure_schema():
             return False
         ddl = KS_MESSAGE_DDL_PG if self.kind == "postgres" else KS_MESSAGE_DDL_SQLITE
@@ -312,12 +302,11 @@ class _MsgSqlBackend(_SqlBase):
                       page: int, size: int) -> Tuple[List[Dict[str, Any]], int]:
         """全库消息的一页（按 seq **倒序** = 新的在前）+ 过滤后的总数。
 
-        🔴 **只读**：本方法**一个字段都不改**（尤其不动 `read_at`）——
+         **只读**：本方法**一个字段都不改**（尤其不动 `read_at`）——
         看历史不该把对方的消息吃掉（与 `recent_between` 同纪律）。
 
         过滤三件：代理（发件**或**收件都算）、线程（`thread_id`）、
-        正文关键词（大小写不敏感子串，通配符已转义）。
-        """
+        正文关键词（大小写不敏感子串，通配符已转义）。"""
         where: List[str] = []
         params: List[Any] = []
         if agent:
@@ -327,7 +316,7 @@ class _MsgSqlBackend(_SqlBase):
             where.append(f"thread_id = {self.ph}")
             params.append(thread)
         if q:
-            # 🔴 `lower()` 两边都落：SQLite 的 LIKE 默认不区分大小写、PG 的区分 ——
+# `lower()` 两边都落：SQLite 的 LIKE 默认不区分大小写、PG 的区分 ——
             # 不统一的话，同一个搜索词在两个后端上结果不一样。
             where.append(f"lower(content) LIKE {self.ph} ESCAPE '!'")
             params.append(f"%{_like_escape(q.lower())}%")
@@ -366,7 +355,6 @@ class Messaging:
     def __init__(self, storage: Any) -> None:
         kind = _backend_of(storage)
         self.backend = kind
-        # 2026-11：Redis 兼容类随该后端移除，只剩 SQL 形态（PG/SQLite 共用）。
         self._be: Any = _MsgSqlBackend(storage, kind)
         self._ensured = False
         self._ensure_lock = threading.Lock()
@@ -377,11 +365,9 @@ class Messaging:
     def ensure_schema(self) -> bool:
         """确保 `ks_message` 在（幂等；**成功 True / 失败 False**）。
 
-        🔴 **失败后有冷却**（60s 内不重试 DDL）：2026-10 ks_dm_hint 之后
         信箱的未读计数被**寄生在检索热路径**上（每轮都走）—— 建表 DDL 失败
         时若每次都重试，等于每轮发一遍 DDL（PG 上建索引会拿锁、挡写）。
-        冷却期内的调用直接回 False（=「schema 未就绪」），不碰库。
-        """
+        冷却期内的调用直接回 False（=「schema 未就绪」），不碰库。"""
         with self._ensure_lock:
             if self._ensured:
                 return True
@@ -408,9 +394,8 @@ class Messaging:
     def send(self, from_id: str, to_id: str, content: str, thread_id: str = "") -> int:
         """投一条消息，返回 `seq`。
 
-        🔴 `from_id` 一律由**调用方从凭据反查后**传入 —— 本模块不认任何
-        「调用侧自带的 from」（那正是这套治理要拔掉的东西）。
-        """
+         `from_id` 一律由**调用方从凭据反查后**传入 —— 本模块不认任何
+        「调用侧自带的 from」（那正是这套治理要拔掉的东西）。"""
         sender = (from_id or "").strip()
         target = (to_id or "").strip()
         body = (content or "").strip()
@@ -422,8 +407,7 @@ class Messaging:
             raise ValueError(f"content 超长（{len(body)} > {CONTENT_MAX} 字符）")
         self._ready()
         seq = int(self._be.send(sender, target, body, (thread_id or "").strip()))
-        # ---- 投递钩子（2026-10 ks_dm_sse）：落库 COMMIT 成功后顺原流推一帧元数据 ----
-        # 🔴 **只推元数据**（seq / from / unread），正文永远走信箱本体；
+# **只推元数据**（seq / from / unread），正文永远走信箱本体；
         #   **没有挂着连接 = 静默丢弃**（不重试、不轰炸）—— 补偿在下一层
         #   （SSE 重连追帧 + unread_dm 水位），不在这一层做。
         #   推送失败**不许**把已经落库的消息说成没投出去（消息已经送到了）。
@@ -457,10 +441,9 @@ class Messaging:
     def unread_summary(self, agent_id: str, sender_limit: int = 0) -> Dict[str, Any]:
         """未读私信的**计数 + 发件人**（不取正文）—— 提醒行的**唯一口径**。
 
-        🔴 **服务端（检索顺路带未读数）与插件（注入 📩 提醒行）走的是同一份**：
+         **服务端（检索顺路带未读数）与插件（注入  提醒行）走的是同一份**：
         两处各写一条 SQL 必然漂（漂了就是「面板说 3 条、注入说 1 条」）。
-        `sender_limit=0` ⇒ 只计数（一条 count 查询）。
-        """
+        `sender_limit=0` ⇒ 只计数（一条 count 查询）。"""
         aid = (agent_id or "").strip()
         if not aid:
             return {"count": 0, "senders": []}
@@ -498,9 +481,8 @@ class Messaging:
         * `q` 非空 ⇒ 正文关键词（大小写不敏感子串）；
         * 按 **seq 倒序**（新的在前）分页，`page` 从 1 起，`size` 上限 `LIMIT_MAX`。
 
-        🔴 **只读**：不改任何字段（尤其不动 `read_at`）—— 看历史不该把对方
-        的消息吃掉（与 `recent_between` 同纪律）。三后端语义逐字段一致。
-        """
+         **只读**：不改任何字段（尤其不动 `read_at`）—— 看历史不该把对方
+        的消息吃掉（与 `recent_between` 同纪律）。三后端语义逐字段一致。"""
         self._ready()
         rows, total = self._be.list_messages(
             (agent or "").strip(), (thread or "").strip(), (q or "").strip(),

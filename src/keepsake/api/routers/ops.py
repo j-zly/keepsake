@@ -1,8 +1,6 @@
 """**写**操作端点：新增 / 改 / 删 / 归档 / 导入 + 打标 / 合并 / 遗忘
 （dry-run 一等公民）。
 
-🔴 四条硬约束（任务书 P2），全部在这一层兑现：
-
 1. **写必须走 keepsake 自己的 API** —— `storage.update_fragment_fields` /
    `update_fragment_content`（打标 / 改正文 / 归档）、`storage.store`
    （新增 / 导入）、`storage.delete_fragments_batch`（真删）与
@@ -12,7 +10,7 @@
    失效语义（索引不重算 = 检索静默召回旧内容，而不是召不回）。
    走 `update_fragment_fields` 而**不是** `write_fragments_batch`：后者在
    Sqlite 后端是**迁移专用**的 upsert，未传的列会被写成空串（等于抹字段）。
-   🟡 **改正文另走 `update_fragment_content`**：前者契约上不动检索索引，
+    **改正文另走 `update_fragment_content`**：前者契约上不动检索索引，
    PG 后端用它改正文会让 BM25 索引失真（见 `_apply` 的说明段）。
 2. **dry-run 是一等公民**：merge/forget/**import** 默认 `dry_run=true`；
    实跑（`dry_run=false`）必须带 `confirm`（merge/forget：`confirm=true` 即过 ——
@@ -23,8 +21,7 @@
    中止，数据一秒都没动。审计落盘位置在进路由时就自检过（`write_guard`）——
    记不上账 ⇒ 这次写根本不做。
    （批量导入例外：逐条备份没意义，改记一行**批次摘要** count+来源。）
-4. **每次写（含被拒绝的）审计一行 JSON**（`audit.record`）。
-"""
+4. **每次写（含被拒绝的）审计一行 JSON**（`audit.record`）。"""
 
 from __future__ import annotations
 
@@ -137,11 +134,9 @@ class CoreBudgetBody(BaseModel):
 class BulkOpsBody(BaseModel):
     """`{"dry_run": true}` / `{"dry_run": false, "confirm": true}`。
 
-    🔴 **实跑确认口径（2026-11-16 改版）**：``confirm: true`` 即过 ——
     「键入当前计数」这一步**废除**（页面上就是点一下确认框）。
     老客户端手输的计数串**仍然认**（``confirm: "<计数>"``：对得上就放行），
-    不为了改交互把老脚本一起打死。
-    """
+    不为了改交互把老脚本一起打死。"""
 
     dry_run: bool = True
     confirm: Optional[Union[bool, str]] = None
@@ -220,21 +215,19 @@ def _need_count_confirm(body: BulkOpsBody, count_fn: Callable[[], int],
                         action: str, target: str, what: str, hint: str) -> str:
     """批量操作（merge/forget）的确认闸门，**返回当前计数**（回包要用）。
 
-    🔴 **口径（2026-11-16 改版）**：实跑带 ``confirm: true`` 即过 ——
     「键入当前计数」这一步废除（页面上就是点一下确认框；防手滑交给那个
     明确写着后果的确认弹框，不再让用户抄一个数字）。
     老客户端手输的计数串仍然认：对得上放行，对不上仍是 400 confirm_mismatch。
 
-    🔴 **「有没有带 confirm」这一步不许碰存储层**（`count_fn` 是惰性的）：
+     **「有没有带 confirm」这一步不许碰存储层**（`count_fn` 是惰性的）：
     忘带确认是最常见的拒绝路径，先连一次库的话，存储不可达时该报的是
     400（请求没写意图）而不是 500（数据源故障）—— 那会把「手滑」误报成「故障」。
     （过了这道闸之后就不一样了：``confirm=true`` 分支照样取真实计数回包 ——
-    那一路本来就要连库执行，报 500 是对的。）
-    """
+    那一路本来就要连库执行，报 500 是对的。）"""
     if not body.dry_run:
         c = body.confirm
         if c is True:                       # 新口径：点确认即过
-            return str(count_fn())           # 🔴 回包要 truthful 的计数（不是空串）
+            return str(count_fn()) # 回包要 truthful 的计数（不是空串）
         if isinstance(c, str) and c.strip():   # 老口径：手输计数（对得上才算）
             expect = str(count_fn())
             if c.strip() != expect:
@@ -280,7 +273,7 @@ def _load(storage: Any, key: str, action: str) -> Dict[str, Any]:
 def _apply(storage: Any, key: str, fields: Dict[str, Any], action: str) -> None:
     """把改动落到存储层 —— 一律走存储层原语（局部字段更新）。
 
-    🔴 **改正文走 `update_fragment_content`，其余字段走 `update_fragment_fields`**：
+     **改正文走 `update_fragment_content`，其余字段走 `update_fragment_fields`**：
     后者的契约是「不动 content_tsv / embedding」（维护面更新用它），所以在
     PG 后端用它改正文会让 BM25 索引留着旧词 —— 检索**不报错、不空召回**，只是
     **召回旧内容**，控制台看着「改成功了」而记忆库在骗人。
@@ -292,12 +285,11 @@ def _apply(storage: Any, key: str, fields: Dict[str, Any], action: str) -> None:
     那样控制台会报「成功」而数据没动。回读一次对不上就 500（数据已被后端改动
     前的备份兜着，见 `audit.backup_fragment`）。
 
-    🟡 **只改 tags 时仍走 `update_fragment_fields`**：那是维护面原语，改标签不
+     **只改 tags 时仍走 `update_fragment_fields`**：那是维护面原语，改标签不
     改正文。PG 上它不重算 `content_tsv` ⇒ 标签的 B 权重部分会滞后到下次改正文
     才跟上（改标签本身仍会落库、列表/过滤照常，只是「按标签全文召回」这一点在
     PG 上略有滞后）。收口办法是给基类再开一条 `update_fragment_tags`，把同款
-    重算逻辑复用过去 —— 现在不开：一条没人调的原语就是没人测的语义。
-    """
+    重算逻辑复用过去 —— 现在不开：一条没人调的原语就是没人测的语义。"""
     if "content" in fields:
         ok = storage.update_fragment_content(
             key, str(fields["content"]), tags=fields.get("tags"))
@@ -377,10 +369,9 @@ def pin_core(key: str, body: CorePinBody,
     钉住 ⇒ 时效降级轨（`demote_stale`，exempt_tag 缺省 `core:permanent`）
     **永不提名、永不自动退层**——用户明说「这条钉死在常驻层」。
 
-    🔴 只动 `tags` 一个字段（`_apply` → `update_fragment_fields` 维护面原语，
+     只动 `tags` 一个字段（`_apply` → `update_fragment_fields` 维护面原语，
     不碰 content / rev / created）；幂等（已钉再钉 / 未钉再摘都 ok，tags 不重复追加）。
-    存在性错误与 promote 同款先存在性后判标（bba0564 口径：不给 ghost key 误报归属）。
-    """
+    存在性错误与 promote 同款先存在性后判标（bba0564 口径：不给 ghost key 误报归属）。"""
     action = "core.pin" if body.pin else "core.unpin"
     verb = "钉住" if body.pin else "取消钉住"
     _need_flag(body.confirm, action, key, f'{verb}必须显式传 {{"confirm": true}}')
@@ -399,9 +390,8 @@ def update_fragment(key: str, body: UpdateBody,
                     storage: Any = Depends(get_storage)) -> Dict[str, Any]:
     """改正文 / 标签。`content` 与 `tags` 同时为空 ⇒ 400。
 
-    🟡 空白串按「没填」处理：传空正文**不会**把记忆清空（那是不可逆的数据丢失，
-    且没法从语义上区分「想清空」与「忘了填」）。真要清空走归档。
-    """
+     空白串按「没填」处理：传空正文**不会**把记忆清空（那是不可逆的数据丢失，
+    且没法从语义上区分「想清空」与「忘了填」）。真要清空走归档。"""
     action = "fragment.update"
     _need_flag(body.confirm, action, key, '改记忆条目必须显式传 {"confirm": true}')
     row = _load(storage, key, action)
@@ -452,11 +442,9 @@ def _clean_tags(raw: Any, action: str, target: str) -> str:
     判据与自动提炼（`cron/memory_distill.py`）**共用** `sanitize_reserved_tags`
     —— 谁能声明 `core`/`core_candidate`/`shared`/`agent:*`/`tier:*`/`core:*` 就是
     谁能决定常驻层、候选审核队列、班车时间线与代理归属，两处各写一份黑名单 =
-    迟早漂一份，假申请就进来了（2026-12-07 `core:permanent` 穿透实锤）。
     差异只在 `core` 的处置：提炼无权声明（剥掉继续写），控制台是**人在点**，
     静默吃掉他打的标签 = 静默丢用户意图 ⇒ 报 400 让他自己选（走既有条目的
-    promote，或走候选审核）。
-    """
+    promote，或走候选审核）。"""
     clean, touched = sanitize_reserved_tags(raw, forbid=(CORE_TAG,))
     for tag, reason in touched:
         if reason == "forbidden":
@@ -473,13 +461,12 @@ def _store_one(storage: Any, content: str, tags: str,
     走 `storage.store()`（与提炼/合并同一条写路径 ⇒ 去重、版本化、分词建索引
     全部同一套），写后**回读校验**正文确实在库里 —— 后端静默丢弃不该被报成成功。
 
-    🔴 **为什么要多这一步找 key**：`store()` 的去重语义是「同内容不覆盖、另起
+     **为什么要多这一步找 key**：`store()` 的去重语义是「同内容不覆盖、另起
     `:<epoch>` 新键并把旧版标失效」（三后端一致）。所以同内容第二次提交时，
     新行落在 `base:epoch`，而**内容 hash 算出来的仍是 base** —— 直接把 base
     返回给前端，它指向的是那条刚被标失效的旧行：列表里看不见、导出里不出现、
     删它删的是历史版本。⇒ 先点查 base 是否已存在，存在才去同前缀里取最大 key
-    （keyset 升序 ⇒ 版本后缀排在基础 key 之后，末位即最新一版）。
-    """
+    （keyset 升序 ⇒ 版本后缀排在基础 key 之后，末位即最新一版）。"""
     base = fragment_key_for(content)
     # 三态：True=已存在（会版本化）；False/None 一律按「全新」算，store() 自己把关
     versioned = storage.fragment_exists(base) is True
@@ -613,13 +600,12 @@ def export_fragments(
     `?limit=` 默认 10000、封顶 50000；命中条数超了报 400 而不是截断
     （被截断的文件是「看起来完整」的假数据，比报错危险得多）。
 
-    🟡 **`?q=` 是 top-k 口径，不是全量导出**：它走 `storage.search`（检索侧同一条
+     **`?q=` 是 top-k 口径，不是全量导出**：它走 `storage.search`（检索侧同一条
     路径），而检索的 `final_limit` 默认 5 ⇒ 带 `?q=` 最多导出 5 条（`?limit=`
     管不着它，它限制的是输出条数上限、不是召回条数）。要导出**全部**命中项请用
     `?tag=`（走 `list_by_tag`，全量）或不带过滤（走 keyset 扫描）。
     这里不去私调后端的召回上限 —— 那等于在 API 层另开一套检索参数口径，
-    与控制台列表页看到的名次对不上。
-    """
+    与控制台列表页看到的名次对不上。"""
     rows = _export_rows(storage, q.strip(), tag.strip(), limit, "memory.export")
     ext = "csv" if format == "csv" else "jsonl"
     media = "text/csv; charset=utf-8" if ext == "csv" else "application/x-ndjson; charset=utf-8"
@@ -702,12 +688,11 @@ def import_fragments(body: ImportBody,
 def _promote_batch(storage: Any, keys: List[str], action: str) -> int:
     """给刚导入的这批 key 打 core 标签，返回**实际升上去**的条数。
 
-    🔴 **与 `promote_core` 端点同一条存储路径**（`_with_core` + `_apply`），
+     **与 `promote_core` 端点同一条存储路径**（`_with_core` + `_apply`），
     不是另写一份 `tags = tags + ",core"`：打标签必须走 `update_fragment_fields`
     并回读校验，否则「升常驻成功」可能只是标签没落库。
     差异只在备份：批量导入逐条备份没意义（与本模块既有的批次摘要同一纪律），
-    真要回退走 manifest 里的原始 JSONL 文本。
-    """
+    真要回退走 manifest 里的原始 JSONL 文本。"""
     n = 0
     for key in keys:
         row = storage.get_fragment(key) or {}
@@ -734,11 +719,9 @@ def _counts_reason(counts: Dict[str, int]) -> str:
 def _candidate_keys(engine: Any, method: str, storage: Any) -> List[str]:
     """合并 / 遗忘的「受影响 keys」= 引擎自己扫描出的候选集。
 
-    ponytail: 直接借 `Consolidator` / `Forgetter` 的私有扫描原语 ——
     **同一个库里不另写一套筛选判据**（两边判据漂移才是真危险：备份导出的
     集合和真跑的集合对不上，等于没备份）。取不到（私有原语改名/删除）就退回
-    全库扫描：备份更大，但绝不漏。升级路径：给引擎加一个公开的 `plan()`。
-    """
+    全库扫描：备份更大，但绝不漏。升级路径：给引擎加一个公开的 `plan()`。"""
     fn = getattr(engine, method, None)
     items: Any = []
     if callable(fn):
@@ -897,7 +880,7 @@ def _write_config_or_reject(new: Dict[str, Any], action: str, target: str) -> No
 def set_core_budget(body: CoreBudgetBody) -> Dict[str, Any]:
     """设置常驻层注入字符预算（写 config.json 的 `retrieval.core_char_budget`）。
 
-    🔴 **只动这一个键**：读原 JSON → 改 `retrieval` 节的这一个键 → 原样回写，
+     **只动这一个键**：读原 JSON → 改 `retrieval` 节的这一个键 → 原样回写，
     其余键与键序都不变（`json.loads` 进 dict 保序，赋值已存在的键不换位）。
     config.json 里还有存储后端、LLM 通道等配置，一个手滑重排/丢键就能让
     provider 读不到 DSN —— 「改预算」绝不能有这种副作用。
@@ -907,9 +890,8 @@ def set_core_budget(body: CoreBudgetBody) -> Dict[str, Any]:
     写前把原 config 整份备份进审计备份目录（`audit.backup_json`），备份写不成
     ⇒ 不写（与本模块其它写端点同一纪律）。
 
-    🔴 **必须打 write_guard**：它第一次改的是**进程外的文件**，审计落不下账的
-    机器上这次配置改动将无法追溯。
-    """
+     **必须打 write_guard**：它第一次改的是**进程外的文件**，审计落不下账的
+    机器上这次配置改动将无法追溯。"""
     action, target = "settings.core_budget", "retrieval.core_char_budget"
     if not (CORE_BUDGET_MIN <= body.budget <= CORE_BUDGET_MAX):
         _reject(400, "budget_out_of_range",
@@ -970,7 +952,7 @@ def _read_config_quiet() -> Dict[str, Any]:
 
 
 #: 候选进度一次最多问多少把：审核页每页最多 50，给 4 倍余量。
-#: 🔴 不复用 `BULK_MAX_KEYS`（那是批量读正文的上限，且定义在本文件更靠后）——
+#:  不复用 `BULK_MAX_KEYS`（那是批量读正文的上限，且定义在本文件更靠后）——
 #: 两个数字各自演进，绑在一起反而会在下次改批量接口时静默改掉这里的语义。
 PROGRESS_MAX_KEYS = 200
 
@@ -1053,14 +1035,13 @@ def set_tiering(body: TieringBody) -> Dict[str, Any]:
     审计备份目录，写不成功 ⇒ 一条都不写；必须打 `write_guard`（第一次改的是
     进程外的文件）。
 
-    🔴 **confirm = 当前生效 enabled 的字符串 `"true"` / `"false"`**：这个开关决定
+     **confirm = 当前生效 enabled 的字符串 `"true"` / `"false"`**：这个开关决定
     班车每天会不会动常驻层，回退它的影响面是整个常驻层，所以确认串是「现在是不是
     开着」而不是「条数」（条数在另一张卡上，不防这种手滑）。
 
     非法值 **400**（不回落）：手改 config.json 才是「回落缺省 + warning」那层
     容错；控制台提交是机器输入，半截阈值绝不许落盘（判据与缺省表在
-    `keepsake.core.tiering.validate_tiering`，与班车读配置用的是同一份 schema）。
-    """
+    `keepsake.core.tiering.validate_tiering`，与班车读配置用的是同一份 schema）。"""
     from keepsake.core import tiering as tiering_mod
 
     action, target = "settings.tiering", "tiering"
@@ -1088,7 +1069,6 @@ def set_tiering(body: TieringBody) -> Dict[str, Any]:
 # --------------------------------------------------------------------------
 # 检索结果 LLM 筛选（screening 节）：**共用取值层**
 #
-# 🔴 旧的两条 screening 端点（GET/PUT）已于 2026-11 退役（迭代了就不留旧的）：
 # screening 的读写现由 `/api/v1/settings/ai/screening` 承担（AI 配置页那一节）。
 # 下面这几个 helper **仍被 ai-settings 面调用**
 # （`_ai_screening_section` → `_screening_payload`），故保留函数本体。
@@ -1154,17 +1134,15 @@ def _screening_payload(raw: Dict[str, Any]) -> Dict[str, Any]:
 # --------------------------------------------------------------------------
 # AI 配置页（settings/ai）：五节快照 + 保存 + 连通检测
 #
-# 口径（2026-10-24 用户拍板）：**所有需要 AI 的地方都在这一页配**；
 # 唯一配置源仍是 config.json（本端点写它），改完靠既有 mtime 机制热生效 ——
 # **不许引入环境变量兜底 / 默认付费模型**（2026-09 退役的老坑，别复活）。
 #
-# 🔴 **凭据真值永不下发**：GET 只回「有没有 + 路径」；新凭据由 PUT 写进
+# **凭据真值永不下发**：GET 只回「有没有 + 路径」；新凭据由 PUT 写进
 # 0600 的密钥文件（config.json 里只留路径）。内联旧值**不自动删** ——
 # 迁移是人的决定：页面给一行提示，人填了新值再保存，那次保存才把旧明文摘掉。
 # --------------------------------------------------------------------------
 
 #: 四节（顺序 = 页面上的卡片顺序）。
-#: 2026-11：query_expansion 节随 Redis 后端移除（其 LLM 扩展只在 Redis 后端有实现，
 #: PG/SQLite 从未接线 —— 页面上留着只会是一个骗人的开关）。
 AI_SECTIONS: Tuple[str, ...] = ("llm", "embedder", "screening", "tiering_review")
 
@@ -1186,7 +1164,6 @@ AI_EMBEDDER_PROVIDER_DISPLAY = "OpenAI 兼容协议"
 #: embedder 的**协议行**固定文案（只读）：向量接口只有一种协议。
 AI_EMBEDDER_PROTOCOL_DISPLAY = "OpenAI 兼容（Embeddings）"
 
-#: LLM 协议取值域（2026-11 ai_protocol_key_input）：每张 LLM 类卡独立选。
 #: 下拉的选项与文案**由后端给**，前端零硬编码。
 AI_PROTOCOL_OPTIONS: Tuple[Dict[str, str], ...] = (
     {"value": "openai", "label": "OpenAI 兼容（chat/completions）"},
@@ -1352,7 +1329,6 @@ def _ai_reject_unknown(fields: Dict[str, Any], allowed: set,
 # --------------------------------------------------------------------------
 
 def _ai_llm_section(raw: Dict[str, Any]) -> Dict[str, Any]:
-    """llm 节（提炼 / 合并 / 班车复核共用这一条通道；2026-11 起查询扩展已随 Redis 移除）。"""
     cfg = raw.get("llm") if isinstance(raw.get("llm"), dict) else {}
     base_url = str(cfg.get("base_url") or "").strip()
     model = str(cfg.get("model") or "").strip()
@@ -1370,7 +1346,7 @@ def _ai_llm_section(raw: Dict[str, Any]) -> Dict[str, Any]:
         "enabled": bool(base_url and model and has_key),
         "enabled_editable": False,
         "editable": True,
-        # 🔴 凭据**真值永不下发**：只有「有没有」这一个位（路径由系统自动管理，
+# 凭据**真值永不下发**：只有「有没有」这一个位（路径由系统自动管理，
         # 页面看不见 —— 用户只填 key，不碰路径）。
         "has_key": has_key,
         "protocol": protocol.lower() if protocol.lower() in AI_PROTOCOL_VALUES
@@ -1428,10 +1404,9 @@ def _ai_embedder_section(raw: Dict[str, Any]) -> Dict[str, Any]:
                       secret=True),
             _ai_field("api_key", "secret_value", {"set": has_key},
                       "留空 = 保持现有凭据不变", secret=True),
-            # provider：**只读展示项**（2026-10 embedder_provider_hygiene）——
             # 页面不再给「可选值输入框」（llm / screening 两卡都没这个字段，
             # 口径统一）；显示文案由后端给，前端零硬编码。
-            # 🔴 PUT 侧**仍接受 provider 写入**（逃生门留着，不做删除式阉割）。
+# PUT 侧**仍接受 provider 写入**（逃生门留着，不做删除式阉割）。
             _ai_field("provider", "text", provider, "", readonly=True,
                       display=AI_EMBEDDER_PROVIDER_DISPLAY),
         ],
@@ -1514,13 +1489,12 @@ def _ai_reuse_section(section_id: str, raw: Dict[str, Any],
 def get_ai_settings() -> Dict[str, Any]:
     """AI 配置页的**四节快照**（只读端点：不挂 write_guard，绝不碰 config.json）。
 
-    🔴 **凭据真值永不下发**：secret 字段只回 `{"set": true/false}`（= 有没有凭据），
+     **凭据真值永不下发**：secret 字段只回 `{"set": true/false}`（= 有没有凭据），
     **不回显 key 内容、也不回显密钥文件路径**（路径由系统自动管理，页面看不见）；
     页面显示「已设置 / 未设置」徽标。
 
-    🔴 只读端点**绝不因为配置坏了就 500**：config 读不出来时按缺省回
-    （页面照常显示「没配」）。
-    """
+     只读端点**绝不因为配置坏了就 500**：config 读不出来时按缺省回
+    （页面照常显示「没配」）。"""
     raw = _read_config_quiet()
     llm = _ai_llm_section(raw)
     sections = [
@@ -1545,13 +1519,13 @@ def set_ai_settings(section_id: str,
                     body: Dict[str, Any] = Body(default_factory=dict)) -> Dict[str, Any]:
     """保存 AI 配置（写 config.json 的**一节**）。
 
-    🔴 **只动这一节**：读整份 → 只改这一节 → 原样回写（顶层键序不变，
+     **只动这一节**：读整份 → 只改这一节 → 原样回写（顶层键序不变，
     已存在的键不换位）—— config.json 里还有存储后端、班车站等配置，
     「改 AI」顺手重排/丢键就能让 provider 读不到 DSN。
     写前把原 config 整份备份进审计备份目录（`audit.backup_json`），
     写不成功 ⇒ 一条都不写；必须打 `write_guard`（改的是**进程外**的文件）。
 
-    🔴 **凭据不落 config.json**：新凭据写进 0600 的密钥文件
+     **凭据不落 config.json**：新凭据写进 0600 的密钥文件
     （`~/.config/keepsake/ai_keys/<节>.key`），config 里只留路径。
     内联的旧明文**只在这次明确给了新凭据时**才摘掉（迁移是人的决定，
     页面先给一行提示让人自己决定）。
@@ -1559,8 +1533,7 @@ def set_ai_settings(section_id: str,
     越界 / 空串 ⇒ 400 带人话（控制台提交是机器输入，半截值绝不许落盘）。
 
     `tiering_review` 一节**没有独立配置** ⇒ 400，
-    指引去改 llm 节。
-    """
+    指引去改 llm 节。"""
     action, target = f"settings.ai.{section_id}", section_id
     if section_id in AI_REUSE_SECTIONS:
         _reject(400, "ai_section_not_editable",
@@ -1703,7 +1676,7 @@ def set_ai_settings(section_id: str,
     screening_mod.invalidate_cfg_cache()      # 同尺寸改值时指纹可能不变 ⇒ 主动失效
     consolidator_mod.invalidate_channel_cache()
 
-    # 🔴 审计只记**字段名**，绝不记值（值里可能有凭据）。
+# 审计只记**字段名**，绝不记值（值里可能有凭据）。
     audit.record(action, target, ok=True,
                  reason=f"fields={sorted(fields)}; backup={backup}; "
                         f"path={config.keepsake_config_file()}")
@@ -1728,11 +1701,9 @@ def _probe_body_summary(resp: Any, limit: int = 200) -> str:
 def _probe_llm(raw: Dict[str, Any]) -> Dict[str, Any]:
     """llm 连通检测：真发一条最小 chat completion（prompt=ping）。
 
-    🔴 `max_tokens` 给足 512：思考型模型给小 token 会「想不完就腰斩」。
-    🆕 协议（2026-11 ai_protocol_key_input）：请求构造/响应解析统一走
+     `max_tokens` 给足 512：思考型模型给小 token 会「想不完就腰斩」。
     `core.llm_http`（openai / anthropic 分叉）；**非法协议值回落 openai
-    并在回包里带告警**（手改 config.json 写错协议名要看得见）。
-    """
+    并在回包里带告警**（手改 config.json 写错协议名要看得见）。"""
     from keepsake.core.ops.consolidator import LLM_TIMEOUT, resolve_llm_channel
 
     cfg = raw.get("llm") if isinstance(raw.get("llm"), dict) else {}
@@ -1873,10 +1844,9 @@ def _probe_screening(raw: Dict[str, Any]) -> Dict[str, Any]:
 def probe_ai_settings(section_id: str) -> Dict[str, Any]:
     """连通检测（**读性质**：不写库、不改 config；但计入审计）。
 
-    🔴 **永不抛穿**：任何失败都结构化回包（`ok=false` + 原因 + 耗时），
+     **永不抛穿**：任何失败都结构化回包（`ok=false` + 原因 + 耗时），
     页面上只显示一行状态，不弹栈。成功时带各自的细节：
-    llm → finish_reason；embedder → 向量维度；screening → 挑中的编号。
-    """
+    llm → finish_reason；embedder → 向量维度；screening → 挑中的编号。"""
     action, target = f"settings.ai.probe.{section_id}", section_id
     if section_id in AI_REUSE_SECTIONS:
         _reject(400, "ai_section_not_editable",
@@ -1896,7 +1866,7 @@ def probe_ai_settings(section_id: str) -> Dict[str, Any]:
     except Exception as e:      # noqa: BLE001 —— 探测不许抛穿
         result = {"ok": False, "section": section_id, "error": "probe_error",
                   "message": _scrub(f"{type(e).__name__}: {e}")[:200]}
-    # 🔴 审计只记结果与耗时，不记响应体（里面可能有上游回显的凭据）。
+# 审计只记结果与耗时，不记响应体（里面可能有上游回显的凭据）。
     audit.record(action, target, ok=bool(result.get("ok")),
                  reason=f"ok={bool(result.get('ok'))}; error={result.get('error', '')}; "
                         f"latency_ms={result.get('latency_ms', '')}")
@@ -1946,7 +1916,7 @@ def _err_code(e: HTTPException) -> str:
 def bulk_ops(body: BulkActionBody, storage: Any = Depends(get_storage)) -> Dict[str, Any]:
     """**勾选批量**写：promote / demote / archive / delete。
 
-    🔴 **逐条走单条端点的同一存储函数**（`_with_core` + `_apply` 打标签、
+     **逐条走单条端点的同一存储函数**（`_with_core` + `_apply` 打标签、
     `_apply` 归档、`audit.backup_fragment` + `delete_fragments_batch` 真删），
     不是另写一份 SQL：单条端点是这条路线的唯一语义来源，复制一份迟早漂移。
 
@@ -1959,8 +1929,7 @@ def bulk_ops(body: BulkActionBody, storage: Any = Depends(get_storage)) -> Dict[
     拖成整批 0 成功。审计另记一条批次汇总（成败数 + 备份目录）。
 
     真删仍是**先逐条备份**、后删：某条备份写不进（磁盘满）就跳过那一条并记
-    `backup_failed`（宁删不成，与单条端点同一纪律）。
-    """
+    `backup_failed`（宁删不成，与单条端点同一纪律）。"""
     if body.action not in BULK_ACTIONS:
         _reject(400, "bulk_bad_action",
                 f"action 只支持 {list(BULK_ACTIONS)}，本次 {body.action!r}",
@@ -2026,10 +1995,9 @@ def bulk_export(body: BulkExportBody,
     约 11KB，nginx/uvicorn 的请求行上限（默认 8K）会直接 431 —— 「勾选导出」在最
     大的勾选规模上必然失败。走 body 就没有这个上限。
 
-    🔴 **鉴权仍与 GET /api/v1/export 同级**（`require_session`）：它是纯读，但导出
+     **鉴权仍与 GET /api/v1/export 同级**（`require_session`）：它是纯读，但导出
     的是记忆全文，不是公开端点；只是不挂 `write_guard`（不改数据，不必为审计
-    落盘位置 fail-closed）。
-    """
+    落盘位置 fail-closed）。"""
     keys = _dedup_keys(body.keys, "memory.bulk_export", "batch")
     rows = storage.get_fragments_batch(keys)
     data = [dict(rows.get(k) or {}, key=k) for k in keys]
@@ -2115,19 +2083,18 @@ def review_counts(storage: Any = Depends(get_storage)) -> Dict[str, Any]:
         （list_by_tag 本就返回 []，无需特判）；
       * 知识库未配置 / 库缺 `documents` 表 / `status` 列 ⇒ `kb_pending=0`，**不**
         让整页 500 ——
-        🔴 单点失败不许把记忆侧的徽标也拖没（侧栏常驻指望的是 promote/demote
+         单点失败不许把记忆侧的徽标也拖没（侧栏常驻指望的是 promote/demote
         那两个数，知识库挂就挂知识库那颗）。
 
     复用 `storage.list_by_tag` 这一个原语：两后端（PG / SQLite）的标签
-    计数就是它，不在 ops 层另发明 SQL 方言分支。
-    """
+    计数就是它，不在 ops 层另发明 SQL 方言分支。"""
     from keepsake.core import tiering as tiering_mod
     from . import kb as kb_mod
 
     promote = len(list(storage.list_by_tag(tiering_mod.CANDIDATE_TAG) or []))
     demote = len(list(storage.list_by_tag(tiering_mod.DEMOTE_CANDIDATE_TAG) or []))
     kb_pending = 0
-    # 🔴 知识库未配置 / 缺列 / 不存在文档表：单点降级，不波及 promote/demote。
+# 知识库未配置 / 缺列 / 不存在文档表：单点降级，不波及 promote/demote。
     # 与 `kb_router.kb_pending` 行为不同是因为后者是页面入口（KB 真有问题就该
     # 给白话 500），这里只是侧栏计数（一行字挂了 ≠ 整页炸）。
     try:

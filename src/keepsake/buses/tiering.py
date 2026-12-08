@@ -1,6 +1,5 @@
 """记忆分级班车（in-process）：提名 / 自动升 / 压力降。
 
-收编自仓内手跑入口 ``scripts/tiering_cron.py`` 的核心逻辑 —— **脚本保留为手跑
 入口，它 import 本模块复用同一份实现**（不复制：两处各养一套阈值口径，迟早
 分叉；本模块是那份「一份」）。
 
@@ -12,8 +11,7 @@
 ``run_tiering`` 跑一轮；调度器（``keepsake.core.bus``）按
 ``keepsake.buses.tiering:run`` **同进程**调它。
 
-班车唯一入口是 ``run()``；禁止模块级副作用（import 只定义函数）。
-"""
+班车唯一入口是 ``run()``；禁止模块级副作用（import 只定义函数）。"""
 
 from __future__ import annotations
 

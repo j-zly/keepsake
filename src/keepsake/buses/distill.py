@@ -1,7 +1,7 @@
 """记忆提炼班车（in-process）：扫最近会话 → LLM 提炼 → 写 Keepsake。
 
-收编自宿主 cron 的 `memory_distill_cron.sh` → `memory_distill.py`（仓外
-`/root/.hermes/scripts/`）：**逻辑平移，路径参数化** —— 会话库 / watermark /
+从宿主 cron 的提炼脚本平移而来（仓外 `/root/.hermes/scripts/` 下）：
+**逻辑平移，路径参数化** —— 会话库 / watermark /
 开关文件都**不写死 `/root/.hermes`**（默认按 `~` 展开，root 账号下与原路径
 等价），且可由 `run()` 的参数逐项覆盖。
 
@@ -18,8 +18,7 @@
 跳过；**没提炼出东西 ⇒ 也不推 watermark**（下一轮接着看同一段对话）。
 
 班车唯一入口是 ``run()``；**禁止模块级副作用**（import 只定义函数，
-不连库、不发请求、不起子进程）。
-"""
+不连库、不发请求、不起子进程）。"""
 
 from __future__ import annotations
 
@@ -137,9 +136,8 @@ def recent_messages(db_path: str, hours: int, last_id: int) -> Tuple[str, int]:
 def distill(conversation: str, max_chars: int, channel: Dict[str, Any]) -> List[Dict[str, Any]]:
     """走 keepsake 的 LLM 通道提炼记忆 → 记忆条目列表。
 
-    🔴 失败**照抛**（不再像原脚本那样吞成空列表）：班车契约是「异常由调度层
-    捕获并落 ok=False」—— 提炼失败就该红，静默绿等于记忆悄悄不更新。
-    """
+     失败**照抛**（不再像原脚本那样吞成空列表）：班车契约是「异常由调度层
+    捕获并落 ok=False」—— 提炼失败就该红，静默绿等于记忆悄悄不更新。"""
     from keepsake.core.llm_http import chat_completion
 
     if len(conversation) > max_chars:
@@ -178,10 +176,9 @@ def store_items(items: List[Dict[str, Any]], *, dry_run: bool = False) -> int:
     """写入 Keepsake → 写成功条数。
 
     标签口径与原脚本一致：``auto-distill,<category>`` + LLM 自带的标签；
-    🔴 LLM 自造的**治理保留标签**（core / shared / agent:*）一律剥除
+     LLM 自造的**治理保留标签**（core / shared / agent:*）一律剥除
     （判据单点在 ``keepsake.core.shared.sanitize_reserved_tags``）——
-    自动提炼无权声明常驻 / 共享 / 代理归属。
-    """
+    自动提炼无权声明常驻 / 共享 / 代理归属。"""
     from keepsake.core.factory import load_config, storage_from_config
     from keepsake.core.shared import sanitize_reserved_tags
 

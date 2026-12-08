@@ -1,23 +1,20 @@
-"""
-存储后端抽象层 — PostgreSQL 与 SQLite 两个后端共用的接口定义。
+"""存储后端抽象层 — PostgreSQL 与 SQLite 两个后端共用的接口定义。
 
 **本模块只抽签名层，不放任何共用实现。**
 共用逻辑（_rrf_fuse / _apply_v2_filters / _rerank_with_decay / match_* 等）
 留到批 2 —— 那时两个后端都实现了检索，才真正有抽取的必要；
-本批搬运 = 无谓的行为回归风险。
+搬运它 = 无谓的行为回归风险。
 
 方法面以「实际被调用点」为准（src/ cron/ scripts/ hermes-plugin/ 实测统计）。
 抽象方法全部带默认参数的实现约定：子类必须提供同名同签名的方法，
 签名漂移由 tests/test_storage_interface.py 检出。
 
-**唯一的例外（2026-10 ks_hit_tracking）**：本模块尾部有一小段「检索命中打点」
 的**共用实现**（限频 / 后台线程 / fail-open）。它们与后端无关（三个后端的差别
 只在「往哪儿 append 一行」），抄三份必然漂移，而漂移的后果不是报错而是
 **统计口径悄悄不一致**（下一单 core_tiering 拿它当升常驻信号）。共用的检索
 后处理历史上在 `storage_shared`，那一层是**纯函数**、不碰实例状态，打点这层要
 读 `self`（限频表挂实例）且必须与三个后端类同处一个 import 图 ⇒ 落在这里，
-两个理由都写在该节 docstring 里。
-"""
+两个理由都写在该节 docstring 里。"""
 
 from __future__ import annotations
 
@@ -47,27 +44,24 @@ def entities_for_content(content: str) -> str:
     的落库形态转换。两边一旦漂移，「改正文」这条路就会把**旧正文**的实体词
     留在库里（而索引三路都读这一列 ⇒ 旧词永久可召回）。
 
-    🔴 为什么改正文必须重抽 entities：entities 是正文的**派生抽取物**，而检索
+     为什么改正文必须重抽 entities：entities 是正文的**派生抽取物**，而检索
     索引 = 正文 + entities + tags 三路拼接（SQLite 的 `_fts_tokens` /
     PG 的 `content_tsv = A(content) || B(entities+tags)`）⇒ 正文换了而
     entities 不换 ⇒ 旧正文的实体词永久留在索引里 —— 控制台显示「改成功了」，
-    检索却召回旧内容，而且**不会自愈**。
-    """
+    检索却召回旧内容，而且**不会自愈**。"""
     return ",".join(extract_entities(content or ""))
 
 
 class BackendUnsupportedError(RuntimeError):
     """后端**明确不支持**某个能力（不是「暂时失败」，是「这个后端做不了」）。
 
-    🔴 为什么单独一个类，而不是随便抛个 RuntimeError：调用方要能区分
+     为什么单独一个类，而不是随便抛个 RuntimeError：调用方要能区分
        「后端挂了，稍后重试」与「这个后端根本不支持这个语义」。后者**重试一万次
        也是同样结果**，必须立刻显式失败（降级成「不传 expected_rev 的老路径」
        之类）而不是静默当成功。
 
-    🔴 **消息里必须带 `backend_unsupported` 字样**：那是本仓库对「显式降级」的
-       统一标记（控制台 / MCP 层按它区分「不支持」与「失败」）。改文案前先看
-       `mcp_server/tools.py` 里的判据（2026-11：`core/redis.py` 随该后端移除）。
-    """
+     **消息里必须带 `backend_unsupported` 字样**：那是本仓库对「显式降级」的
+       统一标记（控制台 / MCP 层按它区分「不支持」与「失败」）。改文案前先看"""
 
     def __init__(self, message: str = "backend_unsupported: 该后端不支持此能力") -> None:
         super().__init__(message)
@@ -86,27 +80,24 @@ class StorageBase(ABC):
         绝不允许静默返回空列表（静默空 = 记忆搜不到且无告警，最危险的失败形态）
     """
 
-    #: 本后端**是否支持 rev CAS**（乐观并发，2026-10 ks_memory_rev_cas）。
     #:
-    #: 🔴 **默认 False（不支持）**：新写的后端**不会**因为「继承了基类」就
+#:  **默认 False（不支持）**：新写的后端**不会**因为「继承了基类」就
     #:    悄悄拿到一套假 CAS 语义 —— 假语义 = 并发照样分叉、但回执说成功。
     #:    真正实现了 `cas_update` / `cas_remove` 的后端必须显式改成 True。
     supports_rev_cas: bool = False
 
-    #: 本后端**是否支持幂等键**（2026-10 ks_idem）。
     #:
-    #: 🔴 **默认 False（不支持）**，与 `supports_rev_cas` 同一套纪律：
+#:  **默认 False（不支持）**，与 `supports_rev_cas` 同一套纪律：
     #:    没实现 `idem_lookup` / `idem_record` 的后端必须**显式报错**，
     #:    绝不静默降级成「照写不误」—— 调用方传了幂等键却拿到「写成功」的
-    #:    回执 ⇒ 它以为重试安全，其实重试会落第二条（正是本单要治的病）。
+    #:    回执 ⇒ 它以为重试安全，其实重试会落第二条（正是要治的病）。
     supports_idempotency: bool = False
 
-    #: 本后端**是否留删除墓碑**（2026-11 ks_tombstone）。
     #:
     #: 墓碑 = 「这条删过、何时删、当时什么版本」的**留痕**。没有它，
     #: `memory_get` 对已删条目回「不存在」⇒ 与**从未存在**无法区分。
     #:
-    #: 🔴 **默认 False（不留痕）**，与上面两个开关同一套纪律：（历史：Redis 后端删除
+#:  **默认 False（不留痕）**，与上面两个开关同一套纪律：（历史：Redis 后端删除
     #:    **不留痕** ⇒ 它**必须显式说明**（能力声明里 `tombstone=false` +
     #:    `tombstone_lookup` 抛 `backend_unsupported`），**不许让调用方以为
     #:    「删了可查证」**。真留痕的后端（PG / SQLite）必须显式改成 True。
@@ -165,11 +156,9 @@ class StorageBase(ABC):
         老调用方逐字不受影响）。**不传**时后端连列都不写；**传了**却缺列 ⇒
         写路径报人话错误（附迁移 SQL），绝不静默丢字段。
 
-        `owner_agent_id` 是**归属章的覆盖值**（2026-10 ks_owner_stamp）：
         非空 ⇒ 落库时把 `agent:<id>` 盖成它（调用方自报的 `agent:xxx` 一律剥掉
         —— 不许自报归属）；为空 ⇒ 落**进程默认身份**（`self._agent_id`），
-        本机直写/提炼管线路径逐字不变。
-        """
+        本机直写/提炼管线路径逐字不变。"""
 
     @abstractmethod
     def supersede_fragment(self, old_key: str, new_key: str, reason: str = "") -> bool:
@@ -181,9 +170,8 @@ class StorageBase(ABC):
         """
 
     # ------------------------------------------------------------------
-    # 乐观并发（CAS）—— 2026-10 ks_memory_rev_cas
     #
-    # 🔴 **rev 是数据字段，不是检索信号**：它不进任何排序 / 打分公式，
+# **rev 是数据字段，不是检索信号**：它不进任何排序 / 打分公式，
     #    只用于「写之前确认我读到的还是不是最新版」。
     #
     #    共享记忆被多个代理读写时，没有这层并发控制就会出现「内容分叉」：
@@ -194,8 +182,7 @@ class StorageBase(ABC):
     #      读：返回值里带 `rev`；
     #      写：声明 `expected_rev`，对不上 ⇒ **拒绝并回最新内容**（不覆盖）。
     #
-    #    🔴 **刻意不是 `@abstractmethod`**（与 `daily_counts` 同款纪律）：
-    #       PG / SQLite 都支持真 CAS（2026-11：Redis 的「明确不支持」档退场）
+# **刻意不是 `@abstractmethod`**（与 `daily_counts` 同款纪律）：
     #       `BackendUnsupportedError`，**禁止静默降级成「无条件覆盖」**。
     #       抽象方法会让漏实现的后端在**构造期**就炸（波及既有测试），
     #       默认抛错则每个后端必须自己表态「支持」还是「不支持」。
@@ -247,20 +234,19 @@ class StorageBase(ABC):
         )
 
     # ------------------------------------------------------------------
-    # 幂等键（2026-10 ks_idem）
     #
     # 治的是**先后重试**：MCP 调用超时（客户端没收到响应）⇒ 客户端拿同一个
     # 幂等键再发一次 ⇒ 服务端按 `(owner, idem_key)` 判重，命中就**不再写入**，
     # 回首次落库的结果（`duplicated=True`）。
     #
-    # 🔴 **作用域 = 归属代理**（owner）：A 代理的键**不许**命中 B 代理的条目
+# **作用域 = 归属代理**（owner）：A 代理的键**不许**命中 B 代理的条目
     #    （owner 取本次实际打标的 `agent:<id>`）。
     #
-    # 🔴 **默认实现 = 不支持**（抛 `BackendUnsupportedError`），与
+# **默认实现 = 不支持**（抛 `BackendUnsupportedError`），与
     #    `cas_update` / `cas_remove` 同一套纪律：（历史：Redis 侧不做这层，
     #    调用方传了幂等键必须**显式知道**，不许被静默降级成「照写不误」。
     #
-    # ⚠️ **局限（写进注释与 README，别让人误读成互斥锁）**：幂等表只在
+# **局限（写进注释与 README，别让人误读成互斥锁）**：幂等表只在
     #    **成功落库后**登记 ⇒ 它**不挡并发同键请求**（两个并发同键请求最坏
     #    = 都写、后到者登记撞唯一键被忽略）。它治的是「超时后客户端收不到
     #    响应再发同键」这一类**先后**重试。
@@ -303,7 +289,6 @@ class StorageBase(ABC):
         )
 
     # ------------------------------------------------------------------
-    # 删除墓碑（2026-11 ks_tombstone）
     #
     # 治的病：**删除是物理删，零痕迹** ⇒ 「这条删过没有」与「这条从没存在过」
     # 在读接口上**完全一样**（`memory_get` 都回「不存在」）；同正文重 add
@@ -315,11 +300,11 @@ class StorageBase(ABC):
     #     仍按「不存在」回** —— 不泄露别人删过什么）；
     #   * 同正文重 add（复活）时 **rev 从墓碑接续**，版本历史不断裂。
     #
-    # 🔴 **留碑与删必须在同一个事务里**：留碑失败 ⇒ 整个删事务回滚
+# **留碑与删必须在同一个事务里**：留碑失败 ⇒ 整个删事务回滚
     #    （**宁可删不掉，不可删无痕**）。这是 fail-closed 方向：留痕是
     #    **承诺**，承诺兑现不了就别删。
     #
-    # 🔴 **默认实现 = 不支持**（抛 `BackendUnsupportedError`），与
+# **默认实现 = 不支持**（抛 `BackendUnsupportedError`），与
     #    `cas_update` / `idem_lookup` 同一套纪律：（历史：Redis 后端不留痕）⇒
     #    **显式说「这个后端做不了」**，绝不静默假装「没删过」。
     # ------------------------------------------------------------------
@@ -361,7 +346,6 @@ class StorageBase(ABC):
         """批量读碎片，返回 {key: fragment}；缺失的 key 不出现。"""
 
     # ------------------------------------------------------------------
-    # 细粒度能力探针（2026-10 ks_pcli）
     #
     # 这三个方法是 `_get_client()` 依赖链后端无关化的落点：调用方（ingest_gate /
     # pipeline / provider）只认这三个语义，不再摸 Redis 专有连接对象。
@@ -410,16 +394,13 @@ class StorageBase(ABC):
     ) -> List[Dict[str, Any]]:
         """统一检索入口（BM25 + KNN 融合 + v2 后置过滤）。
 
-        `visible_agents`：**额外**可见的归属代理 id 集合（2026-10 ks_share_memory）。
         非 primary 时，可见标签 = `agent:<自己>` + `agent:<集合里每个>` +
         `shared` + `core`；集合为空 ⇒ 与开关上线前逐字相同。
 
-        `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，
         语义 `created >= since AND created < until`（闭开区间，两端均可单独给）。
         值格式 `YYYY-MM-DD` 或 `YYYY-MM-DD HH:MM:SS`（`created` 列同形态 ⇒
         字典序比较即时序）；非法格式显式抛 ValueError（fail-closed，不静默忽略）。
-        空串/None = 无约束 ⇒ 不传时生成的 SQL 与基线逐字一致。
-        """
+        空串/None = 无约束 ⇒ 不传时生成的 SQL 与基线逐字一致。"""
 
     @abstractmethod
     def search_bm25(
@@ -432,7 +413,7 @@ class StorageBase(ABC):
         since: str = "",
         until: str = "",
     ) -> List[Dict[str, Any]]:
-        """BM25 全文搜索（since/until 见 `search`，2026-12 ks_read_temporal）。"""
+        """BM25 全文搜索（since/until 见 `search`，2 ks_read_temporal）."""
 
     @abstractmethod
     def search_knn(
@@ -445,7 +426,7 @@ class StorageBase(ABC):
         since: str = "",
         until: str = "",
     ) -> List[Dict[str, Any]]:
-        """KNN 向量搜索（since/until 见 `search`，2026-12 ks_read_temporal）。"""
+        """KNN 向量搜索（since/until 见 `search`，2 ks_read_temporal）."""
 
     # ------------------------------------------------------------------
     # 加权信号（检索排序用）
@@ -508,7 +489,7 @@ class StorageBase(ABC):
     def daily_counts(self, days: int = 7) -> List[Dict[str, Any]]:
         """近 N 天的**每日新增条目数**（`[{date, count}]`，按日期升序）。
 
-        🔴 **默认实现走中性原语**（`scan_fragment_keys` + `get_fragments_batch`）——
+         **默认实现走中性原语**（`scan_fragment_keys` + `get_fragments_batch`）——
         与合并/遗忘同一条读路径，后端语义天然等价。PG 侧覆写成一条
         `GROUP BY 日期` 的 SQL（`core/pg.py::daily_counts`）：同样的口径，
         少一次往返。
@@ -516,11 +497,10 @@ class StorageBase(ABC):
         `date` 是 `created` 的前 10 位（ISO 文本 ⇒ 取日期）；`created` 为空的
         老行**不计入**（判不出日期就不编一个）。
 
-        🔴 **刻意不是 `@abstractmethod`**：加进抽象方法清单就要同步改
-        `tests/test_storage_interface.py` 里那份写死的清单（那是本单范围外的
+         **刻意不是 `@abstractmethod`**：加进抽象方法清单就要同步改
+        `tests/test_storage_interface.py` 里那份写死的清单（那是本模块范围外的
         文件），而漏实现的后端会**构造期就炸**、波及既有测试。默认值能跑，
-        后端想更快就覆写它。
-        """
+        后端想更快就覆写它。"""
         n = max(1, int(days))
         since = (datetime.now(timezone.utc).date() - timedelta(days=n - 1)).isoformat()
         cursor = ""
@@ -542,7 +522,7 @@ class StorageBase(ABC):
     def daily_counts_by_agent(self, days: int = 7) -> List[Dict[str, Any]]:
         """近 N 天的**每日新增按代理分列**（`[{d, agent, n}]`）。
 
-        🔴 与 `daily_counts` **同一口径**（同一批行、同一 `created` 前 10 位判日、
+         与 `daily_counts` **同一口径**（同一批行、同一 `created` 前 10 位判日、
         `created` 为空的老行同样不计入），只是多切一个**归属**维度：
 
         * 归属 = 条目 `tags` 里的 `agent:<id>` —— 判据用
@@ -553,8 +533,7 @@ class StorageBase(ABC):
 
         `d` 是 `YYYY-MM-DD`；行序 = 日期升序、同日按代理升序（回包好对账）。
         中性实现走 `scan_fragment_keys` + `get_fragments_batch`（SQLite
-        用这条）；PG 侧覆写成一条 `GROUP BY 日期, 归属` 的 SQL（`core/pg.py`）。
-        """
+        用这条）；PG 侧覆写成一条 `GROUP BY 日期, 归属` 的 SQL（`core/pg.py`）。"""
         n = max(1, int(days))
         since = (datetime.now(timezone.utc).date() - timedelta(days=n - 1)).isoformat()
         cursor = ""
@@ -614,14 +593,13 @@ class StorageBase(ABC):
           * `PgStorage`：**覆写**本方法（同事务内重算 `content_tsv`，A=正文
             / B=实体+标签，参数与拼接口径复用 `store()` 的同一份函数）。
 
-        🔴 **`entities` 传 `None` = 按新正文重抽取**（不是「这一列不动」）：
+         **`entities` 传 `None` = 按新正文重抽取**（不是「这一列不动」）：
         entities 是正文的派生抽取物，正文换了它就该跟着换。不换 ⇒ 旧正文的
         实体词留在 `entities` 列里，而索引三路（正文 + entities + tags）都读
         这一列 ⇒ 旧词**永久**可召回（控制台说改成功了，检索召回旧内容，且不会
         自愈）。调用方**显式**传 `entities` 时以显式值为准（**不重抽**）。
 
-        `tags` 传 `None` = 标签这一列不动（B 权重按库里现值算）。
-        """
+        `tags` 传 `None` = 标签这一列不动（B 权重按库里现值算）。"""
         fields: Dict[str, Any] = {"content": content}
         if tags is not None:
             fields["tags"] = tags
@@ -636,7 +614,6 @@ class StorageBase(ABC):
         ...
 
     # ------------------------------------------------------------------
-    # 常驻核心层（core tag）—— 2026-10 keepsake_core_tier_v1
     # ------------------------------------------------------------------
 
     def list_by_tag(self, tag: str) -> List[Dict[str, Any]]:
@@ -651,36 +628,34 @@ class StorageBase(ABC):
         `storage_shared.tag_match_sql` 同一判据）：`core` 不许命中 `core-x`。
         （历史）Redis 侧 `tags` 落库形态是逗号串，按逗号切分比对。
 
-        🔴 **只返回未归档条目**：已归档（`is_archived='1'` + `valid_until=now`，
+         **只返回未归档条目**：已归档（`is_archived='1'` + `valid_until=now`，
         见 `archive_fragment`）的一律不返回 —— 归档是版本化失效的同款语义，
         列表视图只给活的那一份。除归档外的行为（排序 / 分页 / 标签判据）
         都不许变；判据按 `'1'` 精确相等，历史上从未写过该列的行照常返回。
 
-        🔴 **未实现的后端必须抛 NotImplementedError，绝不静默返回空列表** ——
+         **未实现的后端必须抛 NotImplementedError，绝不静默返回空列表** ——
         静默空 = 核心层悄悄变空、agent 丢掉全部常驻记忆且无任何告警，
         与 `search_*` 的同一约定（见类 docstring）。
 
         刻意**不标 `@abstractmethod`**：标了就得同步改
         `tests/test_storage_interface.py` 里那份写死的 `REQUIRED_METHODS`
-        （否则接口测试按设计失败），而那是本单改动范围外的文件。
+        （否则接口测试按设计失败），而那是本模块改动范围外的文件。
         写成带 `raise` 的具体方法，语义等价且更强：漏实现的后端**仍能构造**
         （构造期失败会波及既有测试），只在真被调用时炸 —— 而调用方
-        `system_prompt_block` 已经 fail-open，接得住。
-        """
+        `system_prompt_block` 已经 fail-open，接得住。"""
         raise NotImplementedError(
             f"{type(self).__name__} 未实现 list_by_tag（tag={tag!r}）"
         )
 
     # ------------------------------------------------------------------
-    # 检索命中打点（2026-10 ks_hit_tracking）
     #
     # 用途：给下一单 core_tiering（常驻层自动升降级）提供「热不热」信号。
-    # 本单只做**数据地基**（记事件 + 按天窗统计 + 过期清理），提名/升降级逻辑
+    # 只做**数据地基**（记事件 + 按天窗统计 + 过期清理），提名/升降级逻辑
     # 不在这里实现 —— 谁也不许在本文件塞「够热就升常驻」的判断。
     #
-    # 🔴 三个方法都**刻意不标 `@abstractmethod`**：标了就得同步改
+# 三个方法都**刻意不标 `@abstractmethod`**：标了就得同步改
     # `tests/test_storage_interface.py` 那份写死的 `REQUIRED_METHODS`
-    # （本单范围外），而漏实现的后端在构造期就炸会波及既有测试。语义与
+    # （本模块范围外），而漏实现的后端在构造期就炸会波及既有测试。语义与
     # `list_by_tag` 同一套：构造照常，真被调用时抛明确错误 ——
     # 绝不返回空列表装成功（那会让「从没打过点」与「真没命中」不可区分，
     # 下一单会据此把整批常驻层判冷）。
@@ -699,13 +674,12 @@ class StorageBase(ABC):
     def record_hits_repeat(self, key: str, times: int) -> int:
         """给**同一个 key** 补 `times` 条命中事件，返回写入条数。
 
-        🔴 **为什么不能复用 `record_hits`**：它按 key 去重（同一批里同一个 key
+         **为什么不能复用 `record_hits`**：它按 key 去重（同一批里同一个 key
         只落一行），而「提名基数」要的正是**同一个 key 落 N 行** —— 自动审核
         （规则二）数的是**事件行数**，一行不够。
 
         与 `record_hits` 同款纪律：**纯追加**，不碰碎片主表；**批量写**
-        （一次多行 INSERT，不逐条 insert）。
-        """
+        （一次多行 INSERT，不逐条 insert）。"""
         raise NotImplementedError(f"{type(self).__name__} 未实现 record_hits_repeat")
 
     def hits_stats(
@@ -723,20 +697,17 @@ class StorageBase(ABC):
         空表返回空列表 —— 这是「真的没命中过」，不是错误。
         `hits` 口径 = 事件行数；受 300 秒去抖影响，允许 ±5 分钟误差。
 
-        🔴 `since`（UTC 绝对时刻）= **窗口锚点**：给了就从那一刻起算，
+         `since`（UTC 绝对时刻）= **窗口锚点**：给了就从那一刻起算，
         `window_days` 作废；不给才是「现在减 window_days」的滚动窗。
         为什么需要它：分级班车的复核口径是「**自提名日起**累计命中」，
         锚点是提名日（不是「现在减 7 天」）—— 用滚动窗表达这件事，
-        窗口长度就得跟着每条候选的挂龄走，还得靠挂钟对齐，边界必然漂。
-        """
+        窗口长度就得跟着每条候选的挂龄走，还得靠挂钟对齐，边界必然漂。"""
         raise NotImplementedError(f"{type(self).__name__} 未实现 hits_stats")
 
     def prune_hit_events(self, days: int = 90) -> int:
         """删掉 `days` 天前的命中事件，返回删除条数（防表膨胀）。
 
-        本单**只提供函数，不挂 cron**（运维接线由主脑做）：班车没接上时表会一直长，
-        但那只是占用问题，绝不构成数据错误。
-        """
+        但那只是占用问题，绝不构成数据错误。"""
         raise NotImplementedError(f"{type(self).__name__} 未实现 prune_hit_events")
 
     # ------------------------------------------------------------------
@@ -752,7 +723,6 @@ class StorageBase(ABC):
         """从碎片库 + 同义词表生成 jieba 自定义词典，返回统计信息。"""
 
 # ---------------------------------------------------------------------------
-# 检索命中打点（2026-10 ks_hit_tracking）—— 三后端共用的那一半
 # ---------------------------------------------------------------------------
 #
 # 为什么这一段落在 base.py（而不是 storage_shared）：
@@ -764,7 +734,6 @@ class StorageBase(ABC):
 # 见 StorageBase 里的声明。
 #
 # 三条纪律（下一单 core_tiering 直接依赖，别改）：
-#   1. **绝不阻塞检索热路径**：默认执行器是 daemon 后台线程（与
 #      daemon 线程、不 join（与已移除的 query_expansion 后台线程同一件做法）。
 #   2. **fail-open**：打点抛错只 debug 日志，检索结果一个字都不许变。
 #   3. **限频 300 秒**：同 key 五分钟内只记一次 —— 窗口统计因此有 ±5 分钟误差，
@@ -799,10 +768,7 @@ def hits_pending(storage: Any, keys: Any, now: Optional[float] = None) -> List[s
 
 
 def submit_hit_work(fn: Any) -> bool:
-    """默认执行器：后台 daemon 线程跑打点（测试可替换成同步执行以断言语义）。
-
-    起线程失败也只 debug —— 打点是纯侧写，起不来就当没打，绝不影响检索。
-    """
+    """起线程失败也只 debug —— 打点是纯侧写，起不来就当没打，绝不影响检索。"""
     try:
         threading.Thread(target=fn, name="keepsake-hits", daemon=True).start()
         return True
@@ -815,11 +781,8 @@ def submit_hit_work(fn: Any) -> bool:
 def fire_hits(storage: Any, keys: Any, submit: Any = None) -> int:
     """检索命中打点：限频 → 后台落库 → fail-open。返回本次放行的 key 数。
 
-    `submit` 是执行器（默认 `submit_hit_work` = 后台 daemon 线程）：PG 侧传自己
-    那条复用线程池的执行器（worker 连接数才有上界，见 `PgStorage._submit_hit_work`）。
     调用点（各后端 `search` / `search_bm25` 的**返回前**）一律 `try/except` 包住：
-    这层是纪律 2 的最后一道兜底 —— 连限频表本身出错也不许冒到检索。
-    """
+    这层是纪律 2 的最后一道兜底 —— 连限频表本身出错也不许冒到检索。"""
     try:
         pending = hits_pending(storage, keys)
     except Exception as e:      # noqa: BLE001
@@ -841,10 +804,9 @@ def fire_hits(storage: Any, keys: Any, submit: Any = None) -> int:
 
 
 # ---------------------------------------------------------------------------
-# 幂等键的时间戳格式（2026-10 ks_idem）—— PG / SQLite 共用同一份
 # ---------------------------------------------------------------------------
 #
-# 🔴 **为什么必须固定宽度**：`ks_idem_event.created` 是 text 列，TTL 判定靠
+# **为什么必须固定宽度**：`ks_idem_event.created` 是 text 列，TTL 判定靠
 #    **字典序 == 时序**（PG 的 text 比较、SQLite 的 TEXT 比较都是字节序）。
 #    `datetime.isoformat()` 默认在微秒为 0 时**省略微秒** ⇒ 同一个时刻有两种
 #    字符串形态 ⇒ 边界上会判错（"…T00:00:00+00:00" vs "…T00:00:00.5+00:00"）。
@@ -866,10 +828,9 @@ def idem_cutoff_iso(days: int = IDEM_TTL_DAYS) -> str:
 
 
 # ---------------------------------------------------------------------------
-# 删除墓碑的时间戳格式（2026-11 ks_tombstone）—— PG / SQLite 共用同一份
 # ---------------------------------------------------------------------------
 #
-# 🔴 **为什么是秒精度**：墓碑的 `deleted_at` 是**给人看的**（「这条何时删的」），
+# **为什么是秒精度**：墓碑的 `deleted_at` 是**给人看的**（「这条何时删的」），
 #    不参与 TTL 判定、不参与排序比较（也没有排序语义）⇒ 秒精度足够。
 #    但**必须固定宽度同形态**（`isoformat(timespec="seconds")`）：同一时刻
 #    只有一种字符串形态 ⇒ 字典序恒等于时序，将来若要按时间清理墓碑
@@ -885,10 +846,9 @@ def tombstone_now_iso() -> str:
 
 
 # ---------------------------------------------------------------------------
-# 时间窗过滤的边界值（2026-12 ks_read_temporal）—— PG / SQLite 共用同一份
 # ---------------------------------------------------------------------------
 #
-# 🔴 **为什么是字典序比较**：`ks_fragment.created` 在两个后端都是 TEXT 列存
+# **为什么是字典序比较**：`ks_fragment.created` 在两个后端都是 TEXT 列存
 #    固定宽度 ISO-8601 UTC（`store()` 落 `datetime.now(timezone.utc).isoformat()`，
 #    同一时刻只有一种字符串形态）⇒ 字典序恒等于时序，窗口比较（`created >= ?`）
 #    与 PG timestamptz 的语义等价，且不用引新列、不用动写路径。
@@ -908,11 +868,10 @@ def normalize_time_bound(value: Any) -> str:
     「窗口生效了」，实际全量返回——比抛错坏得多）。返回值与 `created`
     列同形态（固定宽度 ISO 字符串），供两后端直接进参数化 SQL 比较。
 
-    🔴 正则判形在 `strptime` 之前：`strptime('%Y-%m-%d')` 会放过非补零
+     正则判形在 `strptime` 之前：`strptime('%Y-%m-%d')` 会放过非补零
     形态（`2025-3-1`、`2025-03-1`）⇒ 归一产物宽度不齐、字典序不再等于
     时序（`2025-3-1 00:00:00` < `2025-01-01` 按字典序反而成立）。先按
-    固定宽度正则把形态钉死，再让 strptime 校历法（2 月 30 日照旧抛）。
-    """
+    固定宽度正则把形态钉死，再让 strptime 校历法（2 月 30 日照旧抛）。"""
     import re as _re
 
     text = str(value or "").strip()

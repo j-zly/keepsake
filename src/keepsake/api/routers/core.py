@@ -20,7 +20,6 @@ from ..schemas import CoreItem, CoreList, CoreStats, CoreStaleItem, CoreStaleLis
 router = APIRouter(tags=["core"])
 
 #: 常驻层标签（与 `provider._CORE_TAG` 同名；provider 侧是模块私有常量，
-#: 这里按任务书口径写死一个字面量，改标签时两边一起改）
 CORE_TAG = "core"
 
 
@@ -125,10 +124,9 @@ def core_stale(storage: Any = Depends(get_storage)) -> CoreStaleList:
     for r in rows:
         key = str(r.get("key") or "")
         tags = tiering_mod.tag_list(r.get("tags"))
-        # 🔴 提名时刻只认**退层**自己的日戳（`tier:demote-nominated:`）。早先这里
+# 提名时刻只认**退层**自己的日戳（`tier:demote-nominated:`）。早先这里
         # 走 `nominated_on()`（读晋升戳 `tier:auto-hot:`），常驻条目几乎都带一条
         # 几个月前的晋升戳 ⇒ 面板把 22 条正常常驻显示成「已到期可降」，
-        # 与实际班车行为（未退层提名）两套口径（2026-12-07 实锤）。
         nominated = tiering_mod.stale_nominated_on({"tags": ",".join(tags)})
         eligible = tiering_mod.stale_eligible(r, now=now, window=window,
                                               hits=int(hits.get(key) or 0),

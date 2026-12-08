@@ -52,11 +52,10 @@ def _preview(text: str) -> str:
 def _render(row: Dict[str, Any]) -> str:
     """列表项正文 = 预览正文 + （适用条件非空时）一行 `[适用条件] …`。
 
-    🔴 **只加在渲染层，绝不动排序/打分**：一条带适用条件的记忆不该因此排得更靠前
-    或更靠后 —— 那是融合算法的事，本单的红线之一就是不碰它。
+     **只加在渲染层，绝不动排序/打分**：一条带适用条件的记忆不该因此排得更靠前
+    或更靠后 —— 那是融合算法的事，本模块的红线之一就是不碰它。
     适用条件列是契约 v2 的可选列（老库未迁移时存储层读路径会省略这个键），
-    所以取不到就当没有，**出参不凭空造一个空标签**。
-    """
+    所以取不到就当没有，**出参不凭空造一个空标签**。"""
     text = _preview(str(row.get("content", "")))
     app = str(row.get("applicability", "") or "").strip()
     if not app:
@@ -75,7 +74,6 @@ def _to_item(row: Dict[str, Any]) -> FragmentItem:
         content=_render(row),
         updated_at=_updated_at(row),
         score=_score(row),
-        # rev（2026-10 ks_memory_rev_cas）：乐观并发版本号。缺列环境兜成 '1'
         #（=「和迁移前一样」），控制台据此显示版本徽标。
         rev=rev_of(row),
     )
@@ -92,13 +90,11 @@ def _collect(storage: Any, q: str, tag: str, agent_ids: List[str], page: int,
       扫到 `RETRIEVAL_SCAN_CAP` 触顶时 count=null + `count_reason=scan_capped`，
       **不谎报总数，也不默默给 null**。
 
-    🔴 `agents` 的过滤**一律发生在切页之前**（`filter_rows_by_agents`）：
+     `agents` 的过滤**一律发生在切页之前**（`filter_rows_by_agents`）：
     只筛当前页 = 「看着筛了、其实漏了」，count 与翻页都会骗人。
 
-    ponytail: 全库浏览分支用「从头扫 page*page_size 条」把页码映射到 keyset 游标，
     O(page*page_size)、深翻页线性变慢；存储层暂无 count/offset 原语，
-    真要深翻页时给存储层加 `(created,key)` 游标即可，前端契约不用动。
-    """
+    真要深翻页时给存储层加 `(created,key)` 游标即可，前端契约不用动。"""
     if q:
         rows = filter_rows_by_agents(list(storage.search(q, tag_filter=tag)), agent_ids)
         total: Optional[int] = len(rows)
@@ -175,7 +171,7 @@ _CHAIN_MAX_HOPS = 20
 def _chain_rows(storage: Any, row: Dict[str, Any]) -> List[Dict[str, Any]]:
     """这条记忆的**演化链**（最老 → 最新）。
 
-    🔴 **为什么要有链**：改写一条记忆 = **新建一个条目 + 旧条目转链身**
+     **为什么要有链**：改写一条记忆 = **新建一个条目 + 旧条目转链身**
     （key 是内容哈希，正文一变 key 就变）。于是「这条记忆被改过几版」不是一堆
     散条目，而是一条**有向链**：
       * `supersedes`（JSON 数组）= 本条顶掉了哪些旧 key ⇒ 往**回**走；
@@ -183,8 +179,7 @@ def _chain_rows(storage: Any, row: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     解析规则复用 `core.shared.parse_supersedes`（与写侧 `append_supersedes`
     **同一把尺子**，含契约 v2 之前的裸 key 形态）—— 两侧各写一份，链就会在
-    控制台上断一截。
-    """
+    控制台上断一截。"""
     back: List[Dict[str, Any]] = []
     seen: set = set()
     cur = row
@@ -234,14 +229,13 @@ def _chain_item(row: Dict[str, Any]) -> Dict[str, Any]:
 def get_fragment(key: str, storage: Any = Depends(get_storage)) -> FragmentDetail:
     """单条记忆条目全文（全字段）。不存在 ⇒ 404。
 
-    🔴 契约 v2 的 `applicability` / `is_latest` / `supersedes` / `supersede_reason`
+     契约 v2 的 `applicability` / `is_latest` / `supersedes` / `supersede_reason`
     **走 `raw` 透传，不另开字段** —— 它们是「存储层返回什么这里就带什么」的一类。
     这么做的连带好处正是缺列降级：老库未迁移那四列时，PG 存储层读路径会**省略**
     这几个键（`PgStorage._read_columns`），`raw` 里自然就没有它们 —— 出参不带键、
     不假装每条都有，与 `tags`/`content_type` 的降级纪律一字同款。同一批列在
     PG 写路径缺失时抛 `storage_pg._ContractColumnMissing`（带
-    `config.CONTRACT_V2_MIGRATION_HINT` 迁移 SQL），不静默把适用条件丢掉。
-    """
+    `config.CONTRACT_V2_MIGRATION_HINT` 迁移 SQL），不静默把适用条件丢掉。"""
     row = storage.get_fragment(key)
     if not row:
         raise HTTPException(status_code=404,

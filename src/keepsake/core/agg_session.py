@@ -23,12 +23,11 @@ bench 与生产的形状差异（不许在两个文件里互串口径）：
     （键用该行 key，与 bench pseudo-session 同理）—— 存量无标签数据自动
     退化为「放大池截断」，组序=池名次序，与平铺 top-k 同序，无害。
 
-🔴 口径漂移禁令：本文件是**实测冠军装法**的移植件，cap 公式
+口径漂移禁令：本文件是**实测冠军装法**的移植件，cap 公式
 （``max(2, ceil(kf / min(n_groups, 4)))``）、会话排序键、轮转填充语义都是
 六臂表上验证过的口径 —— 禁止在此文件里凭感觉调整（要改先回 bench 重跑
 全量对照，见 ``scripts/benchmarks/longmemeval/README-realscore.md``）。
-纯函数、零 IO、零 LLM、零线程/随机因素：同输入同输出。
-"""
+纯函数、零 IO、零 LLM、零线程/随机因素：同输入同输出。"""
 
 from __future__ import annotations
 

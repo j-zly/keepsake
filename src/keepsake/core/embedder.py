@@ -181,7 +181,6 @@ class OpenAIEmbedder(Embedder):
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
-        # 2026-10 ks_perf_stdlib：httpx.Client 复用连接池（省 TLS 握手）+
         # tenacity 重试（429 / 连接类异常 3 次，退避 1s/2s/4s）。
         # 语义与改造前逐字对齐：
         #   * 4xx/5xx ⇒ `raise_for_status()` 抛 HTTPStatusError（原 urlopen 也抛）
@@ -235,13 +234,12 @@ def resolve_embedder_api_key(cfg: Optional[dict]) -> str:
     `api_key` 直填 > `key_file` 读取），差别只在于**没有环境变量兜底** ——
     凭据来源只有 config.json 里写的那两处。
 
-    🔴 存在的理由：控制台「AI 配置」页把新凭据写进 600 权限的密钥文件、
+     存在的理由：控制台「AI 配置」页把新凭据写进 600 权限的密钥文件、
     config 里只留 `api_key_file` 路径（明文不落 config.json）。没有这个解析，
     迁完 key 的向量路会**静默退化成 BM25**（`api_key` 取空 → 无 key → 不写向量），
     配置看着对、行为已经变了。
 
-    读不到文件 ⇒ 空串（上层按「没凭据」降级，绝不抛）。
-    """
+    读不到文件 ⇒ 空串（上层按「没凭据」降级，绝不抛）。"""
     if not isinstance(cfg, dict):
         return ""
     key = str(cfg.get("api_key") or "").strip()
@@ -271,7 +269,6 @@ def create_embedder(
         model: 模型名
     """
     # provider：**只认显式来源**（调用方实参 / config.json 的 embedder.provider）。
-    # 2026-10 embedder_provider_hygiene：这里原来还兜底读环境变量
     # KEEPSAKE_EMBEDDER —— 那是**影子开关**（页面上看不见、却能改行为），
     # 与「唯一配置源 = config 文件」冲突，已退役。
     # 无配置 = 显式走 OpenAI 兼容实现（协议缺省，不是影子开关）；

@@ -78,8 +78,6 @@ class IngestDecision:
 # ---------------------------------------------------------------------------
 # R1 拒收前缀表（case-sensitive, lstrip 后 startswith）：
 #   - [CONTEXT COMPACTION   : 压缩摘要（9/8 事故源头）
-#   - [System note          : 网关重启/中断等系统注入提示（9/10 实锤漏网）
-#   - [IMPORTANT: Background process : 后台进程完成通知（2026-09-14 实锤漏网：存量噪音里
 #                                      8 件是它，已清；机器文本按前缀单独圈，别扩大成
 #                                      "[IMPORTANT" 全前缀）
 #   - [The user sent an image but I couldn't quite see it : 视觉失败模板句（零信息量）。
@@ -176,7 +174,7 @@ _IPV4_RE = re.compile(r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}")
 def _strip_text(text: str) -> str:
     """剥离空白/标点/符号/控制字符，仅保留字母（L*）、数字（N*）、汉字（Lo）。
 
-    R3 用：剥离后再做黑名单与状态问句匹配；emoji（多数归 So）一并剥掉。
+    R3 用：剥离后再做黑名单与状态问句匹配；表情符号（多数归 So）一并剥掉。
     """
     out = []
     for ch in text:
@@ -342,7 +340,7 @@ def decide(
         cfg.update(gate_cfg)
 
     if not cfg.get("enabled", True):
-        # ⚠️ 语义区分（借鉴 hermes-jev-skills/jevkit/rerank.py 的「假干净」教训）：
+# 语义区分（借鉴 hermes-jev-skills/jevkit/rerank.py 的「假干净」教训）：
         #   闸门禁用时必须给出**可辨识的 reason**。否则 "store" + 空 reason 与
         #   R7 全部检查通过完全同形，从决策记录上分不出「没检查」和「检查过且干净」。
         #   约定：reason == "" 只代表「已完整走完 R1-R7 且全部通过」。
@@ -350,7 +348,6 @@ def decide(
 
     # R1: compaction 摘要 / 网关系统注入（lstrip 后前缀匹配，case-sensitive）
     #   - [CONTEXT COMPACTION : 压缩摘要（9/8 事故源头）
-    #   - [System note        : 网关重启/中断等系统注入提示（9/10 实锤漏网）
     if text.lstrip().startswith(_REJECT_PREFIXES):
         return IngestDecision("reject", "compaction")
 
@@ -400,12 +397,9 @@ def update_state_only(storage: Any, existing_meta: Dict[str, Any]) -> bool:
     返回:
         True = 刷新成功；False = 参数缺失、storage 不可用、或后端不支持。
 
-    2026-10 ks_pcli：改走 StorageBase 接口 `touch_fragment()`，不再摸
     `_get_client()`（PgStorage 没有它 ⇒ AttributeError 会冒泡进 R6 决策）。
-    （历史：Redis 侧当时逐字不变；该后端已于 2026-11 移除）
     PG 侧 `touch_fragment` 返回 False 并自记原因日志（ks_fragment 无这两列）。
-    R6 的核心语义「绝不覆盖 content」由调用方 store() 短路保证，与后端无关。
-    """
+    R6 的核心语义「绝不覆盖 content」由调用方 store() 短路保证，与后端无关。"""
     if storage is None or not existing_meta:
         return False
     key = existing_meta.get("key")

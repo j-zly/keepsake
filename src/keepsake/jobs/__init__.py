@@ -1,6 +1,4 @@
-"""`python -m keepsake.jobs` —— 定时任务统一入口（2026-10 ks_perf_stdlib）。
-
-宿主 cron 原本散着三个各写各的入口（`memory_distill_cron.sh` /
+"""宿主 cron 原本散着三个各写各的入口（`memory_distill_cron.sh` /
 `tiering_cron.sh`），配置来源、路径、sys.path hack 各一份。本包把入口收进包内：
 
     python -m keepsake.jobs distill --dry-run
@@ -18,10 +16,9 @@
   * **不裸 traceback**：配置坏了 / 任务跑不动 ⇒ 一行人话错误 + 明确退出码
     （2 = 配置/用法错，1 = 任务跑失败）。
 
-🔴 错误信息打到 **stdout**（不是 stderr）：cron 的日志常常只收 stdout，
+错误信息打到 **stdout**（不是 stderr）：cron 的日志常常只收 stdout，
 错误走 stdout 才不会「静默消失」；click 8.2+ 的 `CliRunner.output` 也是
-stdout+stderr 混合，两边都看得到。
-"""
+stdout+stderr 混合，两边都看得到。"""
 
 from __future__ import annotations
 
@@ -93,12 +90,10 @@ def _config_env(path: Path, cfg: Dict[str, Any]) -> Iterator[None]:
 
     * `KEEPSAKE_CONFIG` —— `provider.config_path()` 与 consolidator 的通道解析
       都读它 ⇒ 全进程指向同一份文件（唯一配置源纪律）。
+    （曾喂给已移除的 Redis 后端的 `KEEPSAKE_REDIS_*` 环境变量不再设置：
+      其唯一读者脚本已删。）
 
-    （2026-11：`KEEPSAKE_REDIS_*` 喂给已随 Redis 后端一起移除 —— 它唯一的读者
-    `scripts/dedup_memory.py` 已删。）
-
-    退出时**原样恢复**环境变量（不许污染调用方的进程环境）。
-    """
+    退出时**原样恢复**环境变量（不许污染调用方的进程环境）。"""
     keys = ("KEEPSAKE_CONFIG",)
     saved = {k: os.environ.get(k) for k in keys}
     try:
@@ -195,7 +190,6 @@ def distill(
     typer.echo(f"distill: done (dry_run={dry_run})")
 
 
-# 2026-11：`dedup` 子命令随 scripts/dedup_memory.py（Redis 专用）整体移除。
 # SQL 侧的重复治理由维护引擎（consolidator/forgetter）与 `tiering` 班车负责。
 
 
@@ -236,10 +230,9 @@ def tiering(
         try:
             stats = run_tiering(storage, cfg, dry_run=dry_run)
         finally:
-            # 🔴 必须显式关：共享池实例的 close 不回收注册表（那是生产语义，
+# 必须显式关：共享池实例的 close 不回收注册表（那是生产语义，
             # 防网关泄漏用的），CLI 一次性进程里池活到解释器退出时
             # ConnectionPool.__del__ 会在 finalize 阶段 join 线程 ⇒
-            # PythonFinalizationError 脏 stderr（2026-10-23 主脑实跑发现）。
             # 正解=与 tests/conftest.py::_reset_shared_pg_pools 同一口径：
             # 关池 + 清注册表。生产进程不走这条路，语义不受影响。
             try:

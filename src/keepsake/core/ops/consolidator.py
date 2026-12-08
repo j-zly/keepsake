@@ -13,7 +13,6 @@
   - max_age_hours: 只合并超过此年龄的碎片（给新碎片时间积累，默认 72h）
   - llm_model: LLM 模型名（2026-09 起不再硬编码默认值——须由 config.json 的 llm 节提供）
 
-2026-10 变更（任务 ks_consolidate_threshold）：
   * 重叠阈值由裸字面量 2 提成参数 `min_overlap`，默认 **3**（默认值 2→3）——
     实测同批 2819 条碎片，真并占比 53.1%（阈值 2）→ 13.2%（阈值 3）→ 2.1%（阈值 4）
   * `consolidate_min_group` / `consolidate_min_overlap` 两个顶层键接进
@@ -24,8 +23,7 @@
   * 移除硬编码 base_url / 默认 model 兜底 —— 无 llm 节 = 无 LLM 通道
     = 「unconfigured」返回，调用方按既有 v1 兜底路径走，绝不悄悄用付费模型
   * 移除 _get_api_key() 的多 provider env 兜底链 —— 仅保留 OPENAI_API_KEY 通用项
-  * resolve_llm_channel 增加 mtime 感知缓存 → 改 config.json 后下一处理窗口生效
-"""
+  * resolve_llm_channel 增加 mtime 感知缓存 → 改 config.json 后下一处理窗口生效"""
 
 from __future__ import annotations
 
@@ -69,8 +67,7 @@ def _resolve_request_extra(llm_cfg: Dict[str, Any]) -> Dict[str, Any]:
 
 
 # 默认参数
-DEFAULT_MIN_GROUP_SIZE = 3  # 组内至少这么多条才真合并（2026-10 ks_cth：2→3，与生产对齐）
-# 关键词重叠门槛（2026-10 ks_cth）：两条碎片共用关键词 < 本值 ⇒ 不判同主题。
+DEFAULT_MIN_GROUP_SIZE = 3
 # 2 → 3 是本次唯一的行为变化（见模块 docstring 的实测表）。
 DEFAULT_MIN_OVERLAP = 3
 DEFAULT_MAX_AGE_HOURS = 72
@@ -107,7 +104,6 @@ def _get_api_key() -> str:
 
 
 # ---------------------------------------------------------------------------
-# 合并阈值配置（2026-10 ks_consolidate_threshold）
 # ---------------------------------------------------------------------------
 # 两个键 consolidate_min_group / consolidate_min_overlap 都是**顶层平铺键**
 # （与 forget_max_age_days / skip_min_length 同族），不新造 consolidator 节。
@@ -134,9 +130,7 @@ def _coerce_threshold(cfg: Dict[str, Any], key: str, default: int) -> Tuple[int,
 
 
 def resolve_consolidate_config(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """解析合并阈值配置（2026-10 ks_consolidate_threshold）。
-
-    读法与 forget_* 顶层键同族：`cfg.get(键, 默认)` + 显式校验。
+    """读法与 forget_* 顶层键同族：`cfg.get(键, 默认)` + 显式校验。
 
     返回:
       {"min_group_size": int, "min_overlap": int, "reasons": [str, ...]}
@@ -145,8 +139,7 @@ def resolve_consolidate_config(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     生效方式：cfg 由调用方在**每轮构造 Consolidator 时**传入 —— Consolidator 不常驻
     （2026-09-09 已退役运行期接线），运维脚本/cron 每次现构造 ⇒ 改 config.json 后
     下一轮即生效，无需重启。若将来接线回 initialize()，则退化为重启生效
-    （_load_json_config 只在 initialize 读一次）。
-    """
+    （_load_json_config 只在 initialize 读一次）。"""
     out: Dict[str, Any] = {}
     for key, default, field in (
         ("consolidate_min_group", DEFAULT_MIN_GROUP_SIZE, "min_group_size"),
@@ -412,10 +405,8 @@ def _call_llm(messages: List[Dict[str, str]], model: str = "",
     channel['request_extra']（r3 起消费）: 非空 dict → 合并进请求 body，厂商特异字段
         （如 {"thinking": {"type": "disabled"}}）走配置注入；缺/非 dict → 不合并，
         body 保持 OpenAI 兼容基线。
-    max_retries: 重试次数（不含首次尝试）。**2026-10 ks_perf_stdlib**：默认 2 → 3，
         退避表从 2s/4s 改成 1s/2s/4s（与 embedder 同款策略，见 `core.http`）。
-        调用方显式传 0 仍然表示「不重试」（查询扩展的热路径就靠这个）。
-    """
+        调用方显式传 0 仍然表示「不重试」（查询扩展的热路径就靠这个）。"""
     if channel is None:
         # 旧调用方兜底：仅查 OPENAI_API_KEY
         # base_url/model 仍要求调用方提供——保留 compat 仅给 env-only 测试场景
@@ -451,7 +442,6 @@ def _call_llm(messages: List[Dict[str, str]], model: str = "",
             channel.get("source", "?"),
         )
         return None
-    # 🆕 协议适配层（2026-11 ai_protocol_key_input）：请求怎么拼、响应怎么读
     # 都在 core/llm_http.py 一处（openai / anthropic 分叉）；这里只给「要发什么」。
     # request_extra（厂商特异字段）由适配层合并在最后 —— 可覆盖默认参数，
     # 与 cron/memory_distill.build_chat_request 语义一致。
@@ -465,8 +455,6 @@ def _call_llm(messages: List[Dict[str, str]], model: str = "",
         "request_extra": channel.get("request_extra"),
     }
 
-    # 2026-10 ks_perf_stdlib：httpx.Client（连接池复用）+ tenacity 重试。
-    # 手写的 sleep-retry 循环全部退役；退避表从 2s/4s 改成任务书要求的
     # **1s/2s/4s**（`core.http.retrying` 是唯一真值源，embedder 同款）。
     # 语义对齐：
     #   * 429 / 连接类异常 ⇒ 重试（原来 urllib 把所有 HTTP 错误都当 URLError
@@ -540,7 +528,6 @@ class Consolidator:
         self._max_age_hours = max_age_hours
         self._llm_model = llm_model
         self._batch_size = batch_size
-        # channel：显式传入优先；缺省 ⇒ 构造时自解析（2.0.0 回归修复 2026-11-19：
         # 旧「_call_llm 内部兜底」随 Redis 移除已不存在，裸构造 Consolidator(storage)
         # 的两个生产调用方（maintenance 班车 / ops 手动触发）全体 channel=None ⇒ 合并全灭。
         self._channel = channel if channel is not None else resolve_llm_channel_cached()
@@ -551,10 +538,8 @@ class Consolidator:
         `dry_run=True`：**只扫描 + 聚类 + 报组数，一个字都不写**（不建 consolidated
         碎片、不标 consumed）。用于「先看看能合多少组」的安全预演。
 
-        2026-10 ks_pmn：改为**只通过 StorageBase 的维护原语**访问存储
         （`scan_fragment_keys` / `get_fragments_batch` / `write_fragments_batch` /
-        `update_fragment_fields`），PG / SQLite 两个后端语义等价，不再有 unsupported。
-        """
+        `update_fragment_fields`），PG / SQLite 两个后端语义等价，不再有 unsupported。"""
         stats = {
             "scanned": 0, "groups_found": 0, "merged": 0, "skipped": 0,
             "errors": 0, "dry_run": bool(dry_run),
@@ -656,9 +641,7 @@ class Consolidator:
 
         策略:
           - 对每个碎片提取关键词（用 jieba）
-          - 关键词重叠 >= `self._min_overlap` 的归为一组（2026-10 由硬编码 2 提为参数，默认 3）
-          - 贪心算法，不追求最优聚类
-        """
+          - 贪心算法，不追求最优聚类"""
         from ...domain.splitter import extract_keywords
 
         # 提取每个碎片的关键词
@@ -686,7 +669,6 @@ class Consolidator:
             for j, other in enumerate(frag_data):
                 if j in assigned:
                     continue
-                # 重叠 >= min_overlap 个关键词（默认 3；2026-10 由裸字面量 2 提出）
                 overlap = len(data["keywords"] & other["keywords"])
                 if overlap >= self._min_overlap:
                     group.append(other["frag"])

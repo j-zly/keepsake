@@ -1,6 +1,4 @@
-"""待办（`ks_todo`）—— 待办一等公民的存储层（2026-10 ks_todo）。
-
-待办此前一直用 `kind:pending` 记忆条目凑合：盘点 12 条里 9 条烂账
+"""待办此前一直用 `kind:pending` 记忆条目凑合：盘点 12 条里 9 条烂账
 （做完没销、过期没人知）。本模块给它一个正经的去处 —— **状态机 + 归属 + 到期日**。
 
 ## 三后端一份语义
@@ -8,12 +6,11 @@
 * PG / SQLite：`ks_todo` 行表，DDL 由 **本模块唯一定义**
   （`KS_TODO_DDL_PG` / `KS_TODO_DDL_SQLITE`），两个后端各 import 自己的那一份
   —— 建表语句复制两份必然漂，而漂的后果是「待办在换后端时静默消失」。
-* （2026-11）Redis 的 hash + LIST + 计数器兼容形态随该后端整体移除；只剩 SQL 行表。
 
 对外形状逐字段相同：`{id, title, detail, owner, creator, status, due,
 created, updated, done_at, due_state}`，时刻一律 **ISO 字符串**。
 
-## 🔴 四条语义纪律
+##  四条语义纪律
 
 1. **状态三态**：`open` / `done` / `obsolete`（DDL 里有 CHECK 兜底）——
    「已废弃」与「已完成」是**两件事**：一个是干完了，一个是这条作废了。
@@ -22,10 +19,7 @@ created, updated, done_at, due_state}`，时刻一律 **ISO 字符串**。
    primary 全量。
 3. **到期口径单点**：`due_state()` 是**唯一**判「临期 / 过期」的地方
    （none / soon / overdue，基准日 = UTC 今天）—— 前端只翻译它，不自己算日期。
-4. **老数据兼容**：`due` / `detail` / `done_at` 都可空，老行缺字段一律回落缺省值。
-
-`ponytail:` 待办量级是「几十条」，SQL 全表扫够用；真要大了按 owner+status 加索引。
-"""
+4. **老数据兼容**：`due` / `detail` / `done_at` 都可空，老行缺字段一律回落缺省值。"""
 
 from __future__ import annotations
 
@@ -88,7 +82,7 @@ REDIS_KEY_GLOBAL = "keepsake:todo:ids"
 REDIS_KEY_ITEM = "keepsake:todo:"
 REDIS_KEY_SEQ = "keepsake:todo:seq"
 
-#: 🔴 `ks_todo` 的 DDL **唯一定义处**（本模块）。PG 与 SQLite 各一份 ——
+#:  `ks_todo` 的 DDL **唯一定义处**（本模块）。PG 与 SQLite 各一份 ——
 #: 两边**方言不同**（`BIGSERIAL` / `timestamptz` vs `INTEGER AUTOINCREMENT` /
 #: ISO 文本时刻），但**列名、语义、索引完全同构**。
 KS_TODO_DDL_PG = """
@@ -132,9 +126,8 @@ KS_TODO_INDEX_SQL = (
 class TodoError(Exception):
     """待办层的可读错误（`code` 供前端映射，`message` 给人看）。
 
-    🔴 继承 Exception 而不是 ValueError：调用方（MCP / API）要**分开**处理
-    「输入不合法」与「后端不可达」两种失败。
-    """
+     继承 Exception 而不是 ValueError：调用方（MCP / API）要**分开**处理
+    「输入不合法」与「后端不可达」两种失败。"""
 
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
@@ -178,8 +171,7 @@ def check_detail(detail: Any) -> str:
 def parse_due(raw: Any) -> str:
     """到期日归一：`''` / `None` ⇒ 空串；`'YYYY-MM-DD'` 或 ISO 时刻 ⇒ 日期部分。
 
-    🔴 非法日期**报错**（不猜）：猜错一个到期日 = 有人漏了事却没人知道。
-    """
+     非法日期**报错**（不猜）：猜错一个到期日 = 有人漏了事却没人知道。"""
     value = str(raw or "").strip()
     if not value:
         return ""
@@ -200,13 +192,12 @@ def _today() -> date:
 def due_state(due: Any, today: Optional[date] = None) -> str:
     """到期态：`none` / `soon` / `overdue`。
 
-    🔴 **唯一**的到期口径（全站只有这一处算日期）：
+     **唯一**的到期口径（全站只有这一处算日期）：
 
     * `overdue` —— 到期日**早于**今天（昨天到期就是过期了）；
     * `soon` —— 到期日在今天起 `DUE_SOON_DAYS` 天内（**含今天**：今天到期
       今天还来得及，不算过期）；
-    * `none` —— 没到期日，或到期日还远。
-    """
+    * `none` —— 没到期日，或到期日还远。"""
     head = str(due or "").strip()[:10]
     if not head:
         return "none"
@@ -238,9 +229,8 @@ def overdue_days(due: Any, today: Optional[date] = None) -> int:
 def can_access(row: Optional[Dict[str, Any]], caller: str, is_primary: bool) -> bool:
     """可见性 / 可改性：**同一把尺子**（owner ∪ creator，primary 全量）。
 
-    🔴 「看得见」与「能改」在这里是同一组 —— 待办不是共享记忆：
-    一条待办要么跟你有关（你该干 / 你记的），要么跟你没关系。
-    """
+     「看得见」与「能改」在这里是同一组 —— 待办不是共享记忆：
+    一条待办要么跟你有关（你该干 / 你记的），要么跟你没关系。"""
     if is_primary:
         return True
     if not row:
@@ -287,7 +277,7 @@ def _norm_row(raw: Dict[str, Any]) -> Dict[str, Any]:
         row["status"] = STATUS_OPEN
     for f in ("created", "updated", "done_at"):
         row[f] = _iso(row.get(f))
-    # 🔴 到期态在**存储层**算好往外给（前端只翻译，不自己算日期）。
+# 到期态在**存储层**算好往外给（前端只翻译，不自己算日期）。
     row["due_state"] = due_state(row["due"])
     return row
 
@@ -330,9 +320,8 @@ def _scope_status(status: str, scope: str) -> str:
 class _TodoSqlBackend(_SqlBase):
     """PG / SQLite：一张行表。
 
-    🔴 读/写原语**直接继承** `govern.registry._SqlBase`（占位符、事务入口）——
-    与注册表、信箱同源，不复制第二份。
-    """
+     读/写原语**直接继承** `govern.registry._SqlBase`（占位符、事务入口）——
+    与注册表、信箱同源，不复制第二份。"""
 
     def ensure_schema(self) -> bool:
         """建表 + 建索引（**幂等**，`CREATE ... IF NOT EXISTS`）。"""
@@ -464,9 +453,8 @@ class _TodoSqlBackend(_SqlBase):
     def group_by_owner(self, owner: str = "") -> List[Dict[str, Any]]:
         """按 owner + status 分组计数（**一条 SQL**：`GROUP BY owner, status`）。
 
-        🔴 **只读聚合**：不写、不改状态、不碰 `done_at` —— 分列只是「谁欠多少」
-        的一次统计（看板「待办完成率按代理看」用）。
-        """
+         **只读聚合**：不写、不改状态、不碰 `done_at` —— 分列只是「谁欠多少」
+        的一次统计（看板「待办完成率按代理看」用）。"""
         where = f" WHERE owner = {self.ph}" if owner else ""
         params = (owner,) if owner else ()
         rows = self.read(
@@ -488,7 +476,6 @@ class TodoStore:
     def __init__(self, storage: Any) -> None:
         kind = _backend_of(storage)
         self.backend = kind
-        # 2026-11：Redis 兼容类随该后端移除，只剩 SQL 形态（PG/SQLite 共用）。
         self._be: Any = _TodoSqlBackend(storage, kind)
         self._ensured = False
         self._ensure_lock = threading.Lock()
@@ -499,9 +486,8 @@ class TodoStore:
     def ensure_schema(self) -> bool:
         """确保 `ks_todo` 在（幂等；**成功 True / 失败 False**）。
 
-        🔴 **失败后有冷却**（60s 内不重试 DDL）：建表 DDL 失败时每次都重试，
-        等于每轮发一遍 DDL（PG 上建索引会拿锁、挡写）。
-        """
+         **失败后有冷却**（60s 内不重试 DDL）：建表 DDL 失败时每次都重试，
+        等于每轮发一遍 DDL（PG 上建索引会拿锁、挡写）。"""
         with self._ensure_lock:
             if self._ensured:
                 return True
@@ -529,9 +515,8 @@ class TodoStore:
             creator: str = "", due: str = "") -> int:
         """新增一条待办，返回 `id`。
 
-        🔴 入参**先校验后落库**（标题/正文/到期日/状态四道闸）——
-        库里不该出现「状态是第四态」或「到期日是乱的」的行。
-        """
+         入参**先校验后落库**（标题/正文/到期日/状态四道闸）——
+        库里不该出现「状态是第四态」或「到期日是乱的」的行。"""
         t = check_title(title)
         d = check_detail(detail)
         dd = parse_due(due)
@@ -579,9 +564,8 @@ class TodoStore:
     def summary(self, owner: str = "") -> Dict[str, Any]:
         """计数口径：`{open, done, obsolete, total, overdue}`。
 
-        🔴 `overdue` = **开放且已过期**的条数（销掉的不算 —— 过期是活儿没干完，
-        干完了就没什么好急的）。
-        """
+         `overdue` = **开放且已过期**的条数（销掉的不算 —— 过期是活儿没干完，
+        干完了就没什么好急的）。"""
         rows = self.all_rows(owner)
         counts = {s: 0 for s in STATUSES}
         overdue = 0
@@ -602,13 +586,12 @@ class TodoStore:
     def summary_by_owner(self, owner: str = "") -> List[Dict[str, Any]]:
         """**按归属代理**分列的计数：`[{owner, open, done, obsolete, total}]`。
 
-        🔴 **只读聚合**（SQL 侧一条 `GROUP BY owner, status`）——
+         **只读聚合**（SQL 侧一条 `GROUP BY owner, status`）——
         与 `summary()` 的口径一致，只是**按 owner 拆开**（看板「待办完成率按代理看」
         用；`owner` 参数与 `summary()` 同义：空 = 全部）。
 
         这里**不给名字** —— 名字由注册表（`ks_agent`）说了算，放在 API 层拼
-        （那一层本来就拿得到注册表）。
-        """
+        （那一层本来就拿得到注册表）。"""
         self._ready()
         buckets: Dict[str, Dict[str, int]] = {}
         for row in self._be.group_by_owner(str(owner or "").strip()):

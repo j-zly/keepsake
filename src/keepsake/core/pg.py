@@ -1,7 +1,6 @@
-"""
-PostgreSQL 存储后端 — keepsake 第二个存储实现（批 2：读写 + 检索全量）。
+"""PostgreSQL 存储后端 — keepsake 第二个存储实现（批 2：读写 + 检索全量）。
 
-🔴 **本批能力边界（务必先读）**
+**能力边界（务必先读）**
   已实现：ensure_index / store / get_fragment / get_fragments_batch /
     correct_fragments / supersede_fragment / record_feedback / get_hot_topics /
     match_hot_topics / match_attention / entity_timeline / close / health_check /
@@ -12,10 +11,9 @@ PostgreSQL 存储后端 — keepsake 第二个存储实现（批 2：读写 + �
 
 ## 检索怎么做的（零 PG 中文扩展）
 
-🔴 **硬要求：不装 pg_jieba / zhparser 等任何中文分词扩展。** 中文分词全部在
+**硬要求：不装 pg_jieba / zhparser 等任何中文分词扩展。** 中文分词全部在
 Python 侧用仓库既有的 jieba 做（`splitter.segment_query` → 同义词扩展 →
-`_sanitize_terms`，后者含上游 58bf19c/d00b7eb 修过的「路径/连字符词要拆子词」
-处理，不绕过），然后：
+`_sanitize_terms`（含「路径/连字符词要拆子词」处理），然后收口成检索词）。
 
   写入：`setweight(to_tsvector('simple', <jieba 分词结果>),'A')
          || setweight(to_tsvector('simple', <entities+tags>),'B')`
@@ -59,17 +57,14 @@ Python 侧用仓库既有的 jieba 做（`splitter.segment_query` → 同义词�
   2) **不装 psycopg 也能 import 本模块**（连接时才 import），否则不用 PG 的
      人会因为一个 optional 依赖把整个 keepsake 拖挂。
 
-ponytail: 检索后处理（RRF / v2 过滤 / 综合重排 / 批量载入）与注意力、热词的
-加权公式**不在本文件**，全在 `storage_shared.py`，Redis 与 PG 绑定的是同一批
+加权公式（检索后处理 / 注意力 / 热词那些）**不在本文件**，全在 `storage_shared.py`，
+Redis 与 PG 绑定的是同一批
 函数对象；本文件只写「怎么把候选取出来」的 SQL。
 
-
-> **2026-11 校准**：Redis 后端已整体移除（2.0.0）。本文件里大量「与 Redis 侧对齐 /
-> 同源 / 逐字一致」的行文是**设计出处记录**（列名、blob 布局、判据口径的历史来源），
-> 指向 1.1.x 的实现，不是现行后端清单 —— 现行后端只有 PG / SQLite，共用实现看
-> `core/shared.py` 与 `core/factory.py`。
-
-"""
+> 现行后端只有 PG / SQLite（Redis 后端已整体移除）。本文件里大量「与 Redis 侧
+> 对齐 / 同源 / 逐字一致」的行文是**设计出处记录**（列名、blob 布局、判据口径的
+> 历史来源），指向旧版实现，不是现行后端清单 —— 共用实现看 `core/shared.py`
+> 与 `core/factory.py`。"""
 
 from __future__ import annotations
 
@@ -151,17 +146,15 @@ from .shared import (          # 与 Redis 共用的检索后处理（同一批�
     merge_synonym_maps,
     synonym_rows,
     synonym_words,
-    # 分词口径单源 + 确定性 tiebreaker（2026-10 ks_recall_v1，见 storage_shared 的说明）
     query_lexemes,
     tiebreak_by_key,
     tsv_lexemes,
-    # 检索面长度地板（2026-10 ks_lenfloor，见 storage_shared 的说明）
     DEFAULT_MAX_CONTENT_LEN,
     content_len_clause,
     resolve_max_content_len,
 )
 # 查询式构造复用 Redis 侧的同一套（同义词扩展 + 路径/连字符拆子词的 sanitize）。
-# 复用而不是重抄：上游 58bf19c/d00b7eb 修过这套的坑，两边各写一份必漂移。
+# 复用而不是重抄：上游实现已修过这套的坑，两边各写一份必漂移。
 # storage.py 只在函数体内延迟 import storage_pg，模块级不反向依赖 ⇒ 无循环。
 from .shared import _expand_terms, _sanitize_terms
 
@@ -171,14 +164,12 @@ logger = logging.getLogger("keepsake.storage_pg")
 
 # 检索参数默认值 —— 与 storage.py 的 DEFAULT_* 逐字对齐
 DEFAULT_CANDIDATE_COUNT = 10   # KNN 候选数
-# 🔴 2026-10 ks_recall_v1：20 → 200。**候选池过小是本单第一号失手原因**
 # （生产实测 3,740 条碎片、`search_bm25("StrategyCompare")` 返 0 条，而同一条碎片
 #   `content_tsv @@ plainto_tsquery('simple','回测')` = true ⇒ 在索引里，
 #   只是排在候选窗口第 20 名之外）。
 # 旧配置键 `bm25_limit` 原样保留且优先，改配置即可回到小池做对照。
 DEFAULT_BM25_LIMIT = 200
 DEFAULT_FINAL_LIMIT = 5        # 最终返回条数
-# 🔴 2026-10 ks_lenfloor：模块级 `MAX_CONTENT_LEN = 600` **退役** ⇒ 改「类级默认」
 #    （`PgStorage.MAX_CONTENT_LEN`，缺省 5000，见 storage_shared 的长度地板一节）。
 #    600 旧值曾把 103 条生产正经条目（600–2408 字符）整条隐身 —— 条目 get 可取、
 #    search 零召回。地板**可配置**（retrieval.max_content_len，缺省 5000）；
@@ -186,16 +177,15 @@ DEFAULT_FINAL_LIMIT = 5        # 最终返回条数
 TS_RANK_NORM = 32              # ts_rank_cd 归一化位：rank/(1+rank)（只用于召回窗口粗排）
 
 # ---- BM25 参数（与 RediSearch 默认逐字一致）----
-# 🔴 为什么不用 ts_rank_cd 当最终相关性分：ts_rank_cd 是**覆盖密度**，
+#  为什么不用 ts_rank_cd 当最终相关性分：ts_rank_cd 是**覆盖密度**，
 #    输出离散且**大量并列** —— 归一化后 `_sim` 这一维失去分辨率，
 #    几百条候选挤在同一分上，名次就被时间衰减/情绪/热词/注意力这些
 #    非相关性维度决定了。实测同一查询下 top-50 候选里最大同分簇 50/50（全并列）。
 BM25_K1 = 1.2                  # 词频饱和参数（RediSearch 默认 1.2）
 BM25_B = 0.75                  # 文档长度归一化（RediSearch 默认 0.75）
 
-# ---- 检索热路径的进程级 TTL 快照（PG 侧，2026-10 ks_pg_perf）----
 #
-# 🔴 为什么需要（实测取证见 /tmp/ks_pgperf_rootcause.txt）：
+#  为什么需要（实测取证见 /tmp/ks_pgperf_rootcause.txt）：
 #   PG 后端一次 search() 里，**每条候选**的重排都会各发 1 次
 #   `match_hot_topics` + 1 次 `match_attention`（storage_shared.rerank_with_decay
 #   是共用代码，两个后端同一份函数对象，不在这里动）；加上 BM25 的语料统计聚合
@@ -216,11 +206,10 @@ _SNAPSHOTS: Dict[str, Dict[tuple, tuple]] = {}
 #: 改写前是「先过滤后排序取 top-N」，过滤掉多少条就少返回多少条；
 #: 改写后（HNSW 只能先给有序候选、过滤在索引扫描之后）必须多取一些，
 #: 否则「最近的 N 条里有一半是已失效碎片」会把结果集打空。
-#: ponytail: 固定倍数、不做自适应回填。失效/超长碎片占比 >25% 时召回会掉，
 #: 升级路径：按外层存活数不足再补一轮索引查询（代价是一次额外往返）。
 KNN_OVERFETCH = 4
 
-# 🔴 本文件**不**复制一份 HOT_TOPIC_* Redis key 名（那是 Redis 侧的物理布局）。
+#  本文件**不**复制一份 HOT_TOPIC_* Redis key 名（那是 Redis 侧的物理布局）。
 # PG 的话题榜在 ks_hot_topic 表里，scope 列区分三榜，语义在 _TOPIC_SCOPES 里。
 _ENTITY_COOC_TTL = 2592000  # 30 天，对齐 Redis 侧 ENTITY_COOC_TTL
 
@@ -251,26 +240,23 @@ _ATTENTION_TTL = {
 #: 同一把尺子：逗号/竖线边界上的**完整** `agent:` 标签，只取第一个命中）。
 _AGENT_TAG_RE = r"(?:^|,|\|)\s*agent:([^,|]*)"
 
-# 碎片表列（与 Redis hash 字段一一对应；embed_bin 本批只留位不写）
+# 碎片表列（与 Redis hash 字段一一对应；embed_bin 只留位不写）
 FRAGMENT_COLUMNS = (
     "key", "content", "tags", "category", "source", "created",
     "sentiment_score", "sentiment_label", "feedback_score",
     "entities", "fragment_type", "valid_until", "is_archived",
     "superseded_by", "superseded_at", "corrected_at", "invalid_at",
-    # 契约 v2 的四根（2026-10 keepsake_contract_v2，见 storage_shared 的说明）。
     # 与 maintenance 三列一样：ensure_index 会「先查后补」自动补上，但读/写路径
     # 仍按 `_contract_v2_missing` 做缺列降级（老库未迁移时不至于整条路报 500）。
     "is_latest", "supersedes", "supersede_reason", "applicability",
-    # rev（2026-10 ks_memory_rev_cas）：乐观并发版本号。**只是数据字段**，
     # 不进任何检索排序/打分公式 —— 它只回答「我读到的还是不是最新版」。
     # 缺列时读路径会剔掉这根（`_read_columns`）并兜成 '1'，见 storage_shared。
     REV_COLUMN,
 )
 
 # --------------------------------------------------------------------------
-# 连接池参数（2026-10 ks_pg_pool）
 #
-# 🔴 为什么是这些数：
+#  为什么是这些数：
 #   * `min_size=1` —— 平时只养一条（省 PG 的连接槽），不够时池子自己长；
 #   * `max_size=8` —— 现有并发度上界：检索那两路并行（主线程 + 2 worker）
 #     再加控制台/API 的并发请求，8 条够用；真要更高就调这里（**池会排队**，
@@ -286,9 +272,7 @@ POOL_MAX_LIFETIME_S = 3600.0
 POOL_CHECKOUT_TIMEOUT_S = 30.0
 
 # --------------------------------------------------------------------------
-# 进程级**共享**连接池注册表（2026-10 pg_pool_singleton）
 #
-# 🔴 为什么必须有（主脑 2026-10-23 实测取证）：
 #   Hermes 网关**每起一个会话就实例化一次 KeepsakeProvider** → 各自
 #   `storage_from_config` 建一个 PgStorage → 各带一个自己的 ConnectionPool
 #   （min1/max8）。会话销毁时 `provider.shutdown()` 未必被宿主调用 ⇒ 池与连接
@@ -297,12 +281,12 @@ POOL_CHECKOUT_TIMEOUT_S = 30.0
 #   服务端闲时回收只是止血，根治只有一个办法：**同一 DSN 全进程只有一个池**，
 #   谁用都借它（借/还由池管，连接数恒定 ≤ max_size）。
 #
-# 🔴 键 = conninfo 字符串（**不另做归一解析**：DSN 形式与 host/port 形式本来就
+#  键 = conninfo 字符串（**不另做归一解析**：DSN 形式与 host/port 形式本来就
 #   是两种写法，硬要归一反而会引入「归一错了 ⇒ 连错库」的新风险）。
 #   值 = 池对象。
 #
-# 🔴 **注册表里永不移除**：移了 ⇒ 下一个实例又会建一个新池 ⇒ 又是一批连接
-#   （正是本单要根治的那个泄漏）。连接的回收交给**池自身**的
+#  **注册表里永不移除**：移了 ⇒ 下一个实例又会建一个新池 ⇒ 又是一批连接
+#   （正是要根治的那个泄漏）。连接的回收交给**池自身**的
 #   `max_idle=60s` / `max_lifetime=3600s` 机制。
 #   也**不加引用计数**：谁在用池由「借/还」决定，池空了自然被回收；
 #   引用计数只会把「谁最后走」这种说不清的事变成 bug 的温床。
@@ -331,7 +315,7 @@ def _pool_closed(pool: Any) -> bool:
     """池是不是已经关了（判据用 `closed` 属性；没有这个属性的假池一律当没关）。"""
     return bool(getattr(pool, "closed", False))
 
-# 🔴 **DDL 一律拆成 (对象名, 语句) 两元组**：`ensure_index()` 拿对象名去
+#  **DDL 一律拆成 (对象名, 语句) 两元组**：`ensure_index()` 拿对象名去
 # information_schema / pg_indexes 核对，**只补真缺的那些**。
 # 为什么不能把整段 DDL 无脑重发（这正是线上死锁的根因，见 ensure_index 的 docstring）：
 # `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` **列已存在也要拿 ACCESS EXCLUSIVE**，
@@ -430,7 +414,6 @@ _DDL_TABLES = (
         synonyms jsonb NOT NULL DEFAULT '[]'::jsonb
     )
     """),
-    # 2026-10 ks_hit_tracking：检索命中事件（**纯追加**，与 ks_fragment 无外键 ——
     # 碎片被删/归档后事件行仍要留着，否则「曾经热过」这个信号会随归档消失）。
     # ts 用 timestamptz（不是本库惯用的 text ISO）：窗口统计要按时间范围聚合/比较，
     # timestamptz 由 PG 自己算时区，不会因为某天机器时区变了就把窗口切歪。
@@ -440,7 +423,6 @@ _DDL_TABLES = (
         ts  timestamptz NOT NULL DEFAULT now()
     )
     """),
-    # 2026-10 ks_idem：写请求幂等键登记（治「超时后重试落第二条同题条目」）。
     # owner = 归属代理（本次实际打标的 agent:<id>）⇒ A 代理的键命中不了 B 的条目。
     # created 用 text（固定宽度 ISO-8601 UTC，见 core/base.idem_now_iso）——
     # TTL 判定按字典序 == 时序，比 timestamptz 少一层时区转换的坑。
@@ -453,7 +435,6 @@ _DDL_TABLES = (
         PRIMARY KEY (owner, idem_key)
     )
     """),
-    # 2026-11 ks_tombstone：删除墓碑（删过可查证 + 复活 rev 接续）。
     # key 就是碎片的 key（内容哈希）⇒ 复活同正文时命中它，rev 从它接续。
     # agent_id = 被删那条的归属（写墓碑时用 govern.visibility.fragment_owner 解析）。
     ("ks_tombstone", """
@@ -464,12 +445,10 @@ _DDL_TABLES = (
         deleted_at text NOT NULL DEFAULT ''
     )
     """),
-    # 2026-10 ks_agent_registry：代理注册表（身份 / 角色 / 凭据 / 上下文开关）。
     # DDL **不在这里另抄一份** —— 唯一定义处是 `govern/registry.py::KS_AGENT_DDL`
     # （它只依赖标准库，反向 import 不会成环）；两个后端建表语句复制一份必然漂，
     # 而漂的后果是「注册表在一侧永远不存在、治理在换后端时静默失效」。
     (TABLE_KS_AGENT, KS_AGENT_DDL),
-    # 2026-11 ks_multi_credential：一个代理可持多把凭据（逐把作废 / 逐把看用量）。
     # DDL 同样**不在这里另抄** —— 唯一定义处 `govern/registry.py::KS_CREDENTIAL_DDL`。
     (TABLE_CREDENTIAL, KS_CREDENTIAL_DDL),
 )
@@ -482,7 +461,6 @@ _DDL_INDEXES = (
      "CREATE INDEX IF NOT EXISTS idx_ks_entity_timeline_ts "
      "ON ks_entity_timeline (entity, ts DESC)"),
     # 窗口统计的主查询形态就是「按 key 取窗口内事件数」，(key, ts) 一条索引覆盖。
-    # ponytail: prune_hit_events 按 ts 删是顺序扫 —— 90 天窗口 + 每 key 300 秒
     # 去抖，行量本来就不大；真嫌慢再加一条 (ts) 索引（代价是每次打点多写一条索引）。
     ("idx_ks_hit_event_key_ts",
      "CREATE INDEX IF NOT EXISTS idx_ks_hit_event_key_ts "
@@ -493,7 +471,7 @@ _DDL_INDEXES = (
      "ON ks_idem_event (created)"),
 )
 
-# 🔴 content_tsv / embedding 两列**不能**写进上面这段 DDL：
+#  content_tsv / embedding 两列**不能**写进上面这段 DDL：
 #   embedding 的维度是运行期才知道的（`vector(dim)`），写死就是「换个 embedder
 #   模型维度就建错表」。所以走 ensure_index() 里的「检查→ALTER→建索引」。
 SEARCH_COLUMNS = ("content_tsv", "embedding")
@@ -509,7 +487,7 @@ MAINTENANCE_COLUMNS = ("level", "consumed_by", "consumed_at")
 # content_tsv 的**唯一拼法与分词口径**（写路径三处共用，见 tsv_expr_params）
 # ---------------------------------------------------------------------------
 #
-# 🔴 为什么必须单点：`upsert_fragment` / `store` / `update_fragment_content`
+#  为什么必须单点：`upsert_fragment` / `store` / `update_fragment_content`
 #   都往 `content_tsv` 写。若新原语另写一份 `to_tsvector` 拼法（哪怕只差
 #   `'simple'` 配置或 A/B 权重位），后果是**正文改了、索引没跟着改** ——
 #   检索不报错、不空召回，只是**召回错内容**，这是最难被发现的一类失败。
@@ -524,11 +502,9 @@ def tsv_expr_params(content: str, entities: str = "", tags: str = "") -> List[st
     三处写路径都调它 —— 拼接口径（`TSV_SETWEIGHT_SQL`）与分词口径
     （`tsv_lexemes`）**同源**。要改权重位或换分词器，只改这一处。
 
-    🔴 2026-10 ks_en_stem：**标签流不进词干化**（`stem=False`）。
     标签是「精确逗号边界」判据（`storage_shared.tag_match_sql` / 写闸 / 可见性
     都按它判），而词干化会把 "shared" 砍成 "share" ⇒ 索引里的标签词与标签列
-    对不上 ⇒ 写闸与可见性失效。实体是内容词（"Redis"），与正文同路词干化。
-    """
+    对不上 ⇒ 写闸与可见性失效。实体是内容词（"Redis"），与正文同路词干化。"""
     return [" ".join(tsv_lexemes(content)),
             " ".join(tsv_lexemes(entities or "") + tsv_lexemes(tags or "", stem=False))]
 
@@ -539,7 +515,7 @@ def _maintenance_column_ddl() -> tuple:
     与 `_search_column_ddl` 同理走「先查后补」：列已在就不发 ALTER
     （无条件发 ADD COLUMN 会拿 ACCESS EXCLUSIVE 挡写，见 ensure_index docstring）。
 
-    🔴 **为什么这三条必须带 `IF NOT EXISTS`，而 content_tsv/embedding 那两条不带**：
+     **为什么这三条必须带 `IF NOT EXISTS`，而 content_tsv/embedding 那两条不带**：
     这 3 列**同时**写进了 `_DDL_TABLES` 的 `CREATE TABLE ks_fragment`（新库一次建全），
     所以**全新库**上 `_plan_schema_ddl` 会排出「CREATE TABLE（含 level…）」+
     「ADD COLUMN level」（先查后补查不到）两条同事务语句 ⇒ 后者
@@ -547,8 +523,7 @@ def _maintenance_column_ddl() -> tuple:
     ensure_index 重试 3 次后**返回 False**、provider 初始化中止。
     实测（隔离 schema、embed_dim=4）复现：`FRESH ensure_index -> False`。
     `IF NOT EXISTS` 让第二条退化成 no-op，两条路径（CREATE / ALTER）都幂等。
-    content_tsv/embedding 不在 CREATE TABLE 里（维度运行期才知道），无此撞车，不加。
-    """
+    content_tsv/embedding 不在 CREATE TABLE 里（维度运行期才知道），无此撞车，不加。"""
     return tuple(
         (c, f"ALTER TABLE ks_fragment ADD COLUMN IF NOT EXISTS {c} text NOT NULL DEFAULT ''")
         for c in MAINTENANCE_COLUMNS
@@ -563,11 +538,10 @@ def _contract_v2_column_ddl() -> tuple:
     `CREATE TABLE ks_fragment`，全新库上会排出「CREATE（含四列）」+「ADD COLUMN」
     两条同事务语句，不带 `IF NOT EXISTS` 第二条就撞 DuplicateColumn ⇒ 迁移段回滚。
 
-    🔴 **这里只补列，不建索引**：`is_latest` 的判据写在 `_search_filter_sql` 里，
+     **这里只补列，不建索引**：`is_latest` 的判据写在 `_search_filter_sql` 里，
     与 `invalid_at`/`valid_until` 一样是「过滤而不是点查」，没有索引可用；
     给它建 GIN 索引是本项目最典型的那种「造没人用的数据」—— 所以迁移脚本里
-    也刻意不加索引（见 docs/sql/20261018_contract_v2.sql 的说明）。
-    """
+    也刻意不加索引（见 docs/sql/20261018_contract_v2.sql 的说明）。"""
     return tuple(
         (c, f"ALTER TABLE ks_fragment ADD COLUMN IF NOT EXISTS {c} "
             f"{_CONTRACT_V2_COLUMN_DDL[c]}")
@@ -575,7 +549,6 @@ def _contract_v2_column_ddl() -> tuple:
     )
 
 
-#: rev 列的列声明（2026-10 ks_memory_rev_cas）。默认 '1' ⇒ 存量行 ALTER 补列后
 #: 版本号与迁移前一致（=「没改过」），迁移对调用方是**零感知**的。
 REV_COLUMN_DDL = "text NOT NULL DEFAULT '1'"
 
@@ -593,9 +566,8 @@ def _rev_column_ddl() -> tuple:
     全新库上 `_DDL_TABLES` 的 CREATE TABLE 已含 rev，再补一条不带 IF NOT EXISTS
     的 ALTER 会撞 DuplicateColumn ⇒ 整个迁移段回滚。
 
-    🔴 **这里只补列，不建索引**：rev 的判据是「按主键点查后比对」，
-    主键索引已经覆盖 ⇒ 专门给 rev 建索引是本项目最典型的「造没人用的数据」。
-    """
+     **这里只补列，不建索引**：rev 的判据是「按主键点查后比对」，
+    主键索引已经覆盖 ⇒ 专门给 rev 建索引是本项目最典型的「造没人用的数据」。"""
     return (
         (REV_COLUMN,
          f"ALTER TABLE ks_fragment ADD COLUMN IF NOT EXISTS {REV_COLUMN} {REV_COLUMN_DDL}"),
@@ -649,16 +621,15 @@ def _search_index_ddl() -> tuple:
 
 
 # ---------------------------------------------------------------------------
-# 零命中救援档：pg_trgm 子串匹配（2026-10 ks_en_stem）
 # ---------------------------------------------------------------------------
 #
-# 🔴 为什么要有这一档：字面路（tsquery）对**连体标识符**无能为力 ——
+#  为什么要有这一档：字面路（tsquery）对**连体标识符**无能为力 ——
 #   `StrategyCompare01(2026` 这种串切不成词元 ⇒ 整块进不了 tsquery ⇒ 恒 0 命中
 #   （生产实测的已知病灶）。子串匹配绕开分词，直接在正文上找。
 #
-# 🔴 **只在 BM25 零命中时走**（调用点在 `_bm25_thin`）：有命中就**不多查**。
+#  **只在 BM25 零命中时走**（调用点在 `_bm25_thin`）：有命中就**不多查**。
 #
-# 🔴 **可见性不许破口**：兜底档带的是**与主路同一套**的过滤条件
+#  **可见性不许破口**：兜底档带的是**与主路同一套**的过滤条件
 #   （`storage_shared.visibility_filter_sql` / `tag_match_sql`）⇒ 非 primary
 #   依然搜不到未共享代理的正文。
 
@@ -742,7 +713,7 @@ def bm25_score(
 # 迁移段（ensure_index）的并发安全参数
 # =============================================================================
 
-# 🔴 固定 advisory lock key —— 全库迁移段共用一把，**永不要改**。
+#  固定 advisory lock key —— 全库迁移段共用一把，**永不要改**。
 #   改了等于并发迁移不再互斥，直接退回「两边同时发 DDL」的死锁现场。
 #   字面量取 'KSPGSCHM' 的 8 字节 big-endian 编码（0x4B5350475343484D）。
 SCHEMA_ADVISORY_LOCK_KEY = 0x4B5350475343484D
@@ -779,7 +750,7 @@ _LIST_FRAGMENT_COLUMNS_SQL = (
 # 第二道防线：有界死锁重试（**单点实现**，全部写路径挂同一个装饰器）
 # =============================================================================
 
-# 🔴 为什么写路径需要重试，而第一道防线（排序）还不够：
+#  为什么写路径需要重试，而第一道防线（排序）还不够：
 #   排序把「本模块自己发起的多行写」的死锁根除（见 `_insert_many` 的 docstring），
 #   但 PG 的死锁还可能来自**别的事务**（别的进程、别的库、乃至人工在 psql 里手写
 #   同样的 upsert）。所以守不住时必须有第二道防线，而不是「应该不会发生」。
@@ -793,7 +764,7 @@ _LIST_FRAGMENT_COLUMNS_SQL = (
 #   上限与退避取值：3 次（首次 + 2 次重跑）、退避 0.2 → 0.4s（带抖动）。
 #   死锁是概率现象，3 次全撞上的概率已经极低；再往上加只会把「库真的有问题」
 #   拖成「调用方一直转圈」。抖动是为了两个事务不在同一毫秒重新冲进同一个锁环。
-#   🔴 绝不无限重试；超限**原样抛出**（不吞、不静默成功）—— 吞掉一次死锁等于
+#    绝不无限重试；超限**原样抛出**（不吞、不静默成功）—— 吞掉一次死锁等于
 #   让调用方以为这批记忆写进去了。
 DEADLOCK_RETRY_ATTEMPTS = 3
 DEADLOCK_RETRY_BACKOFF_S = 0.2
@@ -802,7 +773,7 @@ DEADLOCK_RETRY_BACKOFF_S = 0.2
 #: （后者是同一族「事务被并发冲突打断」，同样只能整体重跑）
 _CONFLICT_SQLSTATES = frozenset({"40P01", "40001"})
 
-#: 🔴 单条语句**允许携带的绑定参数数上限**（`_insert_many` 的分块依据）。
+#:  单条语句**允许携带的绑定参数数上限**（`_insert_many` 的分块依据）。
 #:
 #: PG 扩展查询协议里参数个数是 Int16，协议上限 65535；psycopg3 在**发出之前**
 #: 校验，超了就抛 `number of parameters must be between 0 and 65535` ——
@@ -829,10 +800,9 @@ def _is_retryable_conflict(exc: BaseException) -> bool:
 def with_deadlock_retry(fn: Callable) -> Callable:
     """给「整个写事务」挂上界重试（第二道防线，全模块单点）。
 
-    🔴 **只能挂在以 `_tx()` 为边界的方法上**：重跑的是整个方法体，因此重跑的是
+     **只能挂在以 `_tx()` 为边界的方法上**：重跑的是整个方法体，因此重跑的是
     整个事务。若挂在只包半截的方法上（比如一个只发一条 SQL 的 helper），
-    「重跑整个事务」就名不副实了 —— 那才是我们要防的续跑半截。
-    """
+    「重跑整个事务」就名不副实了 —— 那才是我们要防的续跑半截。"""
 
     @functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
@@ -898,14 +868,13 @@ def _as_text(v: Any) -> str:
 class _BytesFieldError(TypeError):
     """文本字段还是 bytes 就被当正文用 —— 早失败，且说清怎么改。
 
-    🔴 为什么值得单独一个类型：这类错误的真实触发路径是「调用方用
+     为什么值得单独一个类型：这类错误的真实触发路径是「调用方用
     `decode_responses=False` 连 Redis，把 hash 值原样喂进来」。症状原本是
     `json.dumps` 抛 `Object of type bytes is not JSON serializable` —— 那条栈
     指向 embedder，离病因（没解码）十万八千里，排查成本极高。这里在**入口**
     就拦住，并直接告诉调用方字段名与解码办法。
     继承 TypeError：与它取代的那个 json 报错同类，调用方原有的
-    `except TypeError` 仍能兜住。
-    """
+    `except TypeError` 仍能兜住。"""
 
 
 def _text_field(v: Any, field: str) -> str:
@@ -929,14 +898,13 @@ def _text_field(v: Any, field: str) -> str:
 def _blob_to_vector(blob: bytes, field: str = "embed_bin") -> List[float]:
     """Redis 的 float32 向量 blob（`struct.pack(f'{n}f', *vec)`）→ float 列表。
 
-    🔴 为什么是「搬运」而不是重算：对照评测要求 Redis 侧与 PG 侧**同源向量**。
+     为什么是「搬运」而不是重算：对照评测要求 Redis 侧与 PG 侧**同源向量**。
     重算会引入与后端无关的差异（模型版本漂移、批量归一化差异），让评测结论
     失真。所以 Redis 里已有的向量一律原样搬，只有确实没有向量时才调 embedder。
 
     小端 float32：与 `storage.RedisStorage._text_to_blob` 写入时的
     `struct.pack(f'{n}f', ...)` 在 x86/ARM 上同为小端，且与 RediSearch
-    `TYPE FLOAT32` 的线格式一致。
-    """
+    `TYPE FLOAT32` 的线格式一致。"""
     if not isinstance(blob, (bytes, bytearray)):
         raise TypeError(
             f"storage_pg: {field!r} 应为 float32 二进制 blob，实际是 "
@@ -951,7 +919,6 @@ def _blob_to_vector(blob: bytes, field: str = "embed_bin") -> List[float]:
     return list(struct.unpack(f"<{n}f", bytes(blob)))
 
 
-# 🔴 **PG 侧已无 NotImplementedError 方法**（2026-10 ks_pg_syn 交付
 #    discover_synonyms / generate_jieba_dict）。本模块不再保留兜底文案常量：
 #    留着 = 「以后新增的方法忘了实现」时看起来像还能用，实际已无引用方。
 #    真要新增未实现的方法，请直接写清「缺什么、为什么、怎么绕过」，不要复用旧文案。
@@ -1000,11 +967,9 @@ class PgStorage(StorageBase):
     #: 本后端**支持**幂等键（真实现：`ks_idem_event` 登记表，见 `idem_lookup`）。
     supports_idempotency = True
 
-    #: 本后端**留删除墓碑**（2026-11 ks_tombstone）：删一条 ⇒ 同事务写一行
     #: `ks_tombstone`（key / 归属 / 删除时的 rev / 删除时刻）。
     supports_tombstone = True
 
-    #: 检索面长度地板的**类级默认**（2026-10 ks_lenfloor）—— 缺省 5000。
     #: 实例值见 `self._max_content_len`（构造参数 `max_content_len` 覆盖它）。
     #: 判据单点在 `storage_shared.is_noise_length` / `storage_shared.content_len_clause`。
     MAX_CONTENT_LEN = DEFAULT_MAX_CONTENT_LEN
@@ -1028,11 +993,10 @@ class PgStorage(StorageBase):
         公式本身仍在 storage_shared 那一份里跑，PG 侧只换「命中数从哪来」。
         没有 `pre_weights`（完整候选）时行为与改造前逐字相同。
 
-        🔴 收尾多一步 `_tiebreak`：共用的 `rerank_with_decay` 末尾只按
+         收尾多一步 `_tiebreak`：共用的 `rerank_with_decay` 末尾只按
         `_combined_score` 降序排，Python 的 `list.sort` 稳定 ⇒ **同分行之间
         保留输入次序**，而输入次序来自候选 SQL 的 `ORDER BY … , key`/HNSW 返回序，
-        跨次运行不保证一致 → 同分行的相对名次会飘。这里按 key 兜死（见 `_tiebreak`）。
-        """
+        跨次运行不保证一致 → 同分行的相对名次会飘。这里按 key 兜死（见 `_tiebreak`）。"""
         if not fragments or not pre_weights:
             out = rerank_with_decay(self, fragments, score_key=score_key, is_knn=is_knn)
         else:
@@ -1045,7 +1009,7 @@ class PgStorage(StorageBase):
                   score_key: str = "_combined_score") -> List[Dict[str, Any]]:
         """**并列 tiebreaker**：同分时按 `key` 字典序（升序）定序。
 
-        🔴 为什么需要：共用实现里的排序都只用一个分字段，而 PG 的分是
+         为什么需要：共用实现里的排序都只用一个分字段，而 PG 的分是
         `float` 连乘（sim × decay × emotion × feedback × hot × attention），
         **同分极其常见**（尤其 BM25 归一化后大量候选挤在同一个值上）。
         `list.sort` 稳定 ⇒ 同分行沿用输入次序，而输入次序由候选 SQL 的
@@ -1060,9 +1024,7 @@ class PgStorage(StorageBase):
         无 `_key` 的行按 `or ""` 兜底（同分时排在有 key 的行之前，检索结果恒带 `_key`；
         这行说明的是**代码的实际行为**，与共用实现 `tiebreak_by_key` 同款）。
 
-        2026-10 ks_recall_v1：函数体改为直接复用 `storage_shared.tiebreak_by_key`
-        （三个后端同一份实现），语义与改前逐字相同。
-        """
+        （三个后端同一份实现），语义与改前逐字相同。"""
         return tiebreak_by_key(fragments, score_key=score_key)
 
     def __init__(
@@ -1082,7 +1044,6 @@ class PgStorage(StorageBase):
         candidate_count: int = DEFAULT_CANDIDATE_COUNT,
         final_limit: int = DEFAULT_FINAL_LIMIT,
         bm25_limit: int = DEFAULT_BM25_LIMIT,
-        # 2026-10 ks_lenfloor：检索面长度地板（超长条目视为噪音、不进检索面）。
         # 缺省走**类级默认** `MAX_CONTENT_LEN`（5000）；配置来源见
         # `storage_shared.max_content_len_from_config`（retrieval.max_content_len）。
         max_content_len: Optional[int] = None,
@@ -1134,7 +1095,6 @@ class PgStorage(StorageBase):
         self._candidate_count = int(candidate_count)
         self._final_limit = int(final_limit)
         self._bm25_limit = int(bm25_limit)
-        # 检索面长度地板（2026-10 ks_lenfloor）—— 谓词吃**实例值**，不写死 600。
         self._max_content_len = resolve_max_content_len(
             max_content_len, default=self.MAX_CONTENT_LEN)
         self._decay_half_days = int(decay_half_days)
@@ -1156,7 +1116,6 @@ class PgStorage(StorageBase):
         self._attention_base_increment = float(attention_base_increment)
         self._attention_emotion_factor = float(attention_emotion_factor)
         self._hot_topic_decay_half_days = int(hot_topic_decay_half_days)
-        # ---- 连接池（2026-10 ks_pg_pool）：**进程级共享**，惰性建 ----
         # 同一个 conninfo 全进程只有一个池（见 `_SHARED_POOLS`）：
         # 网关每会话一个 provider ⇒ 每会话一个 PgStorage ⇒ 不共享就会
         # 每会话泄漏一批连接（实测把 PG 的 max_connections 打满）。
@@ -1183,7 +1142,6 @@ class PgStorage(StorageBase):
     # ------------------------------------------------------------------
     # 连接管理（连接池）
     #
-    # 🔴 2026-10-20 换官方件的根因（实锤）：**单条持久连接**在家网抖动半断后
     #    **不自愈** —— 闸门查询抛异常，被 fail-closed 吞成「main-brain 未批准」，
     #    现场时间窗翻转、与客户端无关（用户据此误判两小时）。
     #    现在用 psycopg3 自带的 `psycopg_pool`：
@@ -1213,18 +1171,17 @@ class PgStorage(StorageBase):
     def _build_pool(self) -> Any:
         """建连接池（`psycopg_pool` 官方件）。
 
-        🔴 `psycopg_pool` 是 **optional 依赖**（`psycopg[binary,pool]`），
+         `psycopg_pool` 是 **optional 依赖**（`psycopg[binary,pool]`），
         延迟到真要用 PG 时才 import —— 没装 PG 依赖的人不该被这个模块拖挂。
 
-        🔴 **建池前先探一次**（保住「坏 DSN 立刻报错」的老口径）：池子会**在后台
+         **建池前先探一次**（保住「坏 DSN 立刻报错」的老口径）：池子会**在后台
         重试**连库，客户端要等到 checkout 超时才拿到 `PoolTimeout` —— 那会让
         「DSN 写错了」变成「每次调用白等 30 秒」。先探一次：连不上就直接抛
         psycopg 的**连接类**异常（与改池之前 `psycopg.connect` 的口径逐字一致）。
 
-        🔴 **登记进共享注册表的是 `_get_pool`，不是这里** —— 谁「决定用哪个池」
+         **登记进共享注册表的是 `_get_pool`，不是这里** —— 谁「决定用哪个池」
         的人负责登记；这里只管「造一个池出来」。`_rebuild_pool` 也因此能在
-        注册表锁内做「取旧换新」。
-        """
+        注册表锁内做「取旧换新」。"""
         import psycopg  # noqa: PLC0415 — optional 依赖
         from psycopg_pool import ConnectionPool  # noqa: PLC0415 — optional 依赖
 
@@ -1266,14 +1223,13 @@ class PgStorage(StorageBase):
     def _get_pool(self) -> Any:
         """取（必要时建）**进程级共享**连接池。
 
-        🔴 **同一 conninfo 全进程只有一个池**（见 `_SHARED_POOLS` 的说明）：
+         **同一 conninfo 全进程只有一个池**（见 `_SHARED_POOLS` 的说明）：
         网关每会话一个 provider ⇒ 每会话一个 PgStorage ⇒ 不共享就是每会话一个池，
         会话不销毁就泄漏（实测把 180 的 max_connections 打满）。
 
-        🔴 **conninfo 变了就重建**（评测器给 DSN 追加
+         **conninfo 变了就重建**（评测器给 DSN 追加
         `default_transaction_read_only=on` 那一套就靠这个生效）——
-        池子是按旧 conninfo 建的，不重建就等于「改了配置没生效」。
-        """
+        池子是按旧 conninfo 建的，不重建就等于「改了配置没生效」。"""
         key = self._conninfo()
         local = self._conn_pool
         # 本实例手上已有的池：conninfo 没变且池还活着 ⇒ 直接用（省一次注册表查找）
@@ -1291,7 +1247,7 @@ class PgStorage(StorageBase):
                 _SHARED_POOL_SRC.pop(key, None)
         extra: Any = None
         if pool is None:
-            # 🔴 **建池不占注册表锁**：建池要先探一次库（可能几秒），占着锁会把
+#  **建池不占注册表锁**：建池要先探一次库（可能几秒），占着锁会把
             #   别的 DSN 的取池一起拖住（网关里就是「一个慢 DSN 拖垮全部」）。
             built = self._build_pool()
             with _SHARED_POOLS_LOCK:
@@ -1326,12 +1282,11 @@ class PgStorage(StorageBase):
         ⇒ 池里的连接整体坏了，重建比在坏池里空等更快。
         `PoolTimeout`（池被借空）**不重建** —— 那是并发太高，重建只会多开连接。
 
-        🔴 共享语义：**注册表同 key 换成新池，旧池照旧关闭**
+         共享语义：**注册表同 key 换成新池，旧池照旧关闭**
         （取旧换新在注册表锁内完成 ⇒ 并发重建不会各建各的）。
         别的实例**已经**换过池（注册表里的池已经不是本实例手上这个坏的）⇒
         **直接用那个现成的**，不再建第二个 —— 否则实例之间会互相把对方的池换掉，
-        来回重建 ⇒ 连接数翻倍（比不共享还糟）。
-        """
+        来回重建 ⇒ 连接数翻倍（比不共享还糟）。"""
         key = self._conninfo()
         src = self._pool_source()
         with _SHARED_POOLS_LOCK:
@@ -1341,7 +1296,7 @@ class PgStorage(StorageBase):
         if registered is not None and registered is not broken:
             new = registered                          # 别的实例已经换过了 ⇒ 用现成的
         else:
-            built = self._build_pool()               # 🔴 锁外建池（探库慢，别占锁）
+            built = self._build_pool() #  锁外建池（探库慢，别占锁）
             with _SHARED_POOLS_LOCK:
                 current = _SHARED_POOLS.get(key)
                 if current is not None and current is not broken:
@@ -1361,8 +1316,7 @@ class PgStorage(StorageBase):
     def _checkout(self) -> Tuple[Any, Any]:
         """借一条连接 ⇒ `(pool, conn)`。
 
-        🔴 **借不到（连接类异常）⇒ 重建池再借一次**（池重建语义）。
-        """
+         **借不到（连接类异常）⇒ 重建池再借一次**（池重建语义）。"""
         for attempt in (1, 2):
             pool = self._get_pool()
             try:
@@ -1392,9 +1346,8 @@ class PgStorage(StorageBase):
     def _borrow(self) -> Iterator[Any]:
         """借一条连接（用完还回池子）。
 
-        🔴 **worker 线程不再另开连接** —— 池子天然保证：同一条连接不会同时被
-        两个线程拿着（旧代码要另写一套「每线程一条连接」，现在池子替我们做了）。
-        """
+         **worker 线程不再另开连接** —— 池子天然保证：同一条连接不会同时被
+        两个线程拿着（旧代码要另写一套「每线程一条连接」，现在池子替我们做了）。"""
         pool, conn = self._checkout()
         try:
             yield conn
@@ -1404,11 +1357,9 @@ class PgStorage(StorageBase):
     def _search_pool(self) -> ThreadPoolExecutor:
         """后台活（BM25/KNN 并行两路 + 检索命中打点）共用的线程池，惰性建、复用。
 
-        🔴 **打点为什么不自己起线程**（2026-10 ks_hit_tracking）：起线程会让每次
         检索多占一条池连接（借了要还、还了要等池回收）—— 聊几轮就攒出一堆
         借还往返。自建线程池的 worker 数固定，连接数上界恒定，
-        且 `close()` 里已经 shutdown 了这条路径。
-        """
+        且 `close()` 里已经 shutdown 了这条路径。"""
         pool = self._pool
         if pool is None:
             with self._conn_lock:
@@ -1425,9 +1376,8 @@ class PgStorage(StorageBase):
         为什么要关：psycopg 默认非 autocommit，任何 SELECT 都会开一个隐式事务并
         一直挂着（既留脏状态，也让后续 `_tx()` 只拿到 SAVEPOINT 而不提交）。
 
-        🔴 借还走**池子**：worker 线程与主线程各借各的（池天然保证同一条连接
-        不会被两个线程同时拿着），旧代码那套「每线程一条连接」不再需要。
-        """
+         借还走**池子**：worker 线程与主线程各借各的（池天然保证同一条连接
+        不会被两个线程同时拿着），旧代码那套「每线程一条连接」不再需要。"""
         with self._borrow() as conn:
             with conn.cursor() as cur:
                 yield cur
@@ -1437,19 +1387,18 @@ class PgStorage(StorageBase):
     def _tx(self) -> Iterator[Any]:
         """事务 + 游标（连接从池里借）。异常时原样上抛（不吞、不降级）。
 
-        🔴 退出时**必须显式 commit**（2026-10 ks_pg_b2 实测修掉的静默丢写）：
-        `_ro()` 会在连接上开一个隐式事务。此后 psycopg 的 `conn.transaction()`
+        退出时**必须显式 commit**：`_ro()` 会在连接上开一个隐式事务。此后
+        psycopg 的 `conn.transaction()`
         只会建 SAVEPOINT，退出时释放保存点、外层隐式事务**仍未提交**，
         而连接还回池子时会被回滚 ⇒ 「先查后写」时写入全部丢失。
         本函数是本模块唯一的写入口，所以在这里兜死。
 
-        🔴 **后台线程里的写也走这里，但换成本线程借的那条连接**
-        （2026-10 ks_hit_tracking 撞出来的真故障）：psycopg 的 Connection 非线程
-        安全，主连接正被调用线程的事务占着时，打点线程再拿它开事务 ⇒
+        **后台线程里的写也走这里，但换成本线程借的那条连接**：
+        psycopg 的 Connection 非线程安全，主连接正被调用线程的事务占着时，
+        打点线程再拿它开事务 ⇒
         `ProgrammingError: Explicit commit() forbidden within a Transaction
         context`，**并把调用线程那条连接搞成 [BAD]**（主线程下一次读直接炸）。
-        池化之后这条纪律由池子兜住：每个线程借到的都是**自己那条**连接。
-        """
+        池化之后这条纪律由池子兜住：每个线程借到的都是**自己那条**连接。"""
         with self._borrow() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
@@ -1469,8 +1418,6 @@ class PgStorage(StorageBase):
 
     def ensure_index(self) -> bool:
         """幂等建表 + 建检索列/索引。**成功 True / 失败 False**（接口约定）。
-
-        ## 🔴 为什么**不能**每次都发 DDL（线上死锁的根因，PG 服务端日志实锤）
 
         旧写法是「把整段 DDL 无脑重发一遍，靠 `IF NOT EXISTS` 兜底」。错在：
 
@@ -1518,8 +1465,7 @@ class PgStorage(StorageBase):
 
         线上 `embedding` 列的维度必须等于 `self._embed_dim`，不等就**显式抛错**
         （`_SchemaDimMismatch`）而不是继续 —— 否则会像 2026-09 ks_embed_dim 记录的
-        那样，把错维度向量灌进库里、KNN 静默搜不到（Redis 侧那次是 WARN+禁写）。
-        """
+        那样，把错维度向量灌进库里、KNN 静默搜不到（Redis 侧那次是 WARN+禁写）。"""
         memo_key = (self._target_key(), self._embed_dim)
         if _SCHEMA_READY.get(memo_key):
             # 进程内第二次：一律不发 SQL（这是「同机多个入口」最常见的那条路）
@@ -1551,7 +1497,6 @@ class PgStorage(StorageBase):
                 backoff *= 2
                 continue
             _SCHEMA_READY[memo_key] = True
-            # 🔴 2026-10 ks_en_stem：pg_trgm 兜底档的扩展 + 索引 —— **best-effort**，
             #    失败只降级「没有 trgm 索引」（兜底档退化成顺序扫），**绝不影响启动**
             #    （主迁移段失败 ⇒ ensure_index 返回 False ⇒ provider 起不来）。
             self._ensure_trgm_support()
@@ -1574,19 +1519,18 @@ class PgStorage(StorageBase):
     def _ensure_trgm_support(self) -> bool:
         """**best-effort**：pg_trgm 扩展 + `content` 列的 GIN trigram 索引。
 
-        🔴 **为什么单独拎出来、不进主迁移段**：主迁移段失败 ⇒ `ensure_index`
+         **为什么单独拎出来、不进主迁移段**：主迁移段失败 ⇒ `ensure_index`
         重试 3 次后返回 False ⇒ **provider 起不来**（线上事故级）。而
         `CREATE EXTENSION pg_trgm` 需要建扩展的权限（PG 13+ 是 trusted 扩展，
         仍要库级 CREATE 权限）—— 没权限就让它在这里失败，**只降级速度**
         （兜底档退化成顺序扫），不降级功能、不挡启动。
 
-        🔴 **幂等且「齐备时一条 DDL 都不发」**（主迁移段的同一纪律，见
+         **幂等且「齐备时一条 DDL 都不发」**（主迁移段的同一纪律，见
         `tests/test_storage_lock.py::test_ensure_index_issues_no_ddl_when_schema_present`）：
         先查扩展与索引，**缺什么才发什么** ⇒ 老库自动补建，稳态零 DDL。
 
-        🔴 **挡写窗口用 lock_timeout 兜住**（同主迁移段的口径）：建索引最多
-        等 5s，超时即失败 ⇒ 绝不无限期挡住并发 DML。
-        """
+         **挡写窗口用 lock_timeout 兜住**（同主迁移段的口径）：建索引最多
+        等 5s，超时即失败 ⇒ 绝不无限期挡住并发 DML。"""
         try:
             with self._tx() as cur:
                 cur.execute(f"SET LOCAL lock_timeout = {int(SCHEMA_LOCK_TIMEOUT_MS)}")
@@ -1694,13 +1638,11 @@ class PgStorage(StorageBase):
     def close(self) -> None:
         """关**本实例私有的**东西（检索线程池 + 私有连接池），可重复调用。
 
-        🔴 **共享池不随实例 close 而关闭**（2026-10 pg_pool_singleton）：
         同一个池被同进程的其它 PgStorage 实例共用着，关掉它 = 把别人的连接
         也断了（网关每会话一个实例 ⇒ 关一次就误伤一次）。
         连接的回收交给**池自身**（`max_idle=60s` / `max_lifetime=3600s`），
         注册表里那个条目**永不移除**（移了下一个实例又会建一个新池 ⇒ 又是一批
-        连接 —— 正是本单要根治的那个泄漏）。
-        """
+        连接 —— 正是要根治的那个泄漏）。"""
         pool, self._pool = self._pool, None
         if pool is not None:
             pool.shutdown(wait=True)
@@ -1771,8 +1713,7 @@ class PgStorage(StorageBase):
         批 2 的 BM25 查询式构造复用 Redis 侧的 `_expand_terms`，词表必须同源，
         否则「同义词扩展」这条召回面两边不一致，对照评测直接失真。
 
-        🔴 走快照：这张表几乎不变，但每次检索都要查 = 每次检索多一次往返。
-        """
+         走快照：这张表几乎不变，但每次检索都要查 = 每次检索多一次往返。"""
         out: Dict[str, set] = {}
         cached = self._snap_get("syn", ())
         if cached is not None:
@@ -1794,7 +1735,6 @@ class PgStorage(StorageBase):
                 if sl and sl != key:
                     bucket.add(sl)
                     out.setdefault(sl, set()).add(key)
-        # 🔴 2026-10 ks_en_stem：读出来的同义词表统一按**词干**归一（老库里是
         # 原形、新写进去的是词干 —— 归一后只有一条轨道，查询侧扩展出来的词
         # 才与索引里的词干对得上；词干化幂等，词干再归一仍是同一个词干）。
         out = stem_synonym_map(out)
@@ -1805,7 +1745,7 @@ class PgStorage(StorageBase):
     # 契约 v2 四列的缺列降级（纪律抄 `api/routers/kb.py` 的 content_type 先例）
     # ------------------------------------------------------------------
     #
-    # 🔴 为什么 PG 侧要有这层：`ensure_index` 会自动补列，但它有两个真实窗口 ——
+#  为什么 PG 侧要有这层：`ensure_index` 会自动补列，但它有两个真实窗口 ——
     #    ① 本进程还没跑过 ensure_index（provider 构造路径不调它）；
     #    ② ensure_index 连着三次重试都失败（返回 False，不抛错）。
     #    这两种窗口下 SELECT 一个不存在的列 = `UndefinedColumn` 直接把**整条读路径**
@@ -1911,41 +1851,37 @@ class PgStorage(StorageBase):
                命中 `agent:ab`；用 strpos 而不是 LIKE 是为了让 tag 里的 `%` `_`
                不被当通配符）。
 
-        🔴 修的是**竖线包裹**这个既有缺陷：库里 `tags` 是逗号串（`a,b`），
+        修的是**竖线包裹**这个既有缺陷：库里 `tags` 是逗号串（`a,b`），
         `strpos('|'||tags||'|', '|tag|')` 对多标签行永远匹配不上 ⇒
-        `tag_filter` 非空时召回恒 0、非主脑的 agent 隔离恒 0（实测见
+        `tag_filter` 非空时召回恒 0、agent 隔离也恒 0（实测记录见
         /tmp/ks_tag_pre.txt）。多标签此前还被拼成**一个** `strpos(…, p1 || p2)`
         的相邻子串（要求库里出现 `|a,b|` 这种连续形态），一并改成 OR 并集。
 
-        `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，
-        `created >= since AND created < until`（闭开区间）。🔴 边界值经
+        `since` / `until` 是可选时间窗：`created >= since AND created < until`
+        （闭开区间）。 边界值经
         `normalize_time_bound` 校验归一（非法格式抛 ValueError，fail-closed）；
         **空串一段一个条件都不拼**（参数列表同步不加）⇒ 缺省生成的 WHERE
         与基线逐字节一致。参数化占位符（`%s`），绝不字符串拼接用户输入。
-        与可见性过滤是 AND 交集。🔴 调用方（`_bm25_thin` / `_knn_thin` 及语料
+        与可见性过滤是 AND 交集。调用方（`_bm25_thin` / `_knn_thin` 及语料
         统计、trgm 兜底档）都以 `*params` 配 `where_sql` ⇒ 本片段追加参数后
         全部调用点自动自洽；PG 侧语料快照键含 `(where_sql, params)` ⇒
         不同窗口的统计互不串缓存。
 
-        🔴 2026-10 ks_search_core_filter：非 primary 的**可见性**片段不再由本文件
-        自己拼 —— 口径单点挪到 `storage_shared.visibility_filter_sql`（core 与
-        普通条目同一把尺子：按归属判；无归属的老 core 条目仍可见）。
-        """
+        非 primary 的**可见性**片段不由本文件自己拼 —— 口径单点挪到
+        `storage_shared.visibility_filter_sql`（core 与
+        普通条目同一把尺子：按归属判；无归属的老 core 条目仍可见）。"""
         clauses: List[str] = []
         params: List[Any] = []
 
         effective_agent_id = agent_id if agent_id else self._agent_id
         effective_is_primary = is_primary if is_primary is not None else self._is_primary
 
-        # 非主脑：只能搜**自己可见**的那些碎片（口径见 `storage_shared.visibility_filter_sql`）
-        # 🔴 2026-10 ks_search_core_filter：core（常驻层）**不再无条件放行** ——
         #    旧口径「凡带 core 标签的条目人人可搜」绕过了归属过滤（非 primary 能搜到
         #    别人的常驻记忆）。现在 core 与普通条目同一把尺子：按归属判；
         #    **没有归属的老条目**仍可见（与 core_list 侧同口径，守住「现状不变」）。
         if not effective_is_primary:
             agent_tags = ([self._clean_tag(f"agent:{effective_agent_id}")]
                           if effective_agent_id else [])
-            # 共享集（2026-10 ks_share_memory）：这些代理的记忆对本次调用方可见
             agent_tags += [self._clean_tag(f"agent:{a}") for a in (visible_agents or []) if a]
             sql, args = visibility_filter_sql("tags", agent_tags, "%s", pos_fn="strpos")
             clauses.append(sql)
@@ -1964,7 +1900,6 @@ class PgStorage(StorageBase):
 
         # 两版检索共同的「不是活记忆」过滤（对齐 Redis search_* 里的 continue）
         clauses.append("invalid_at = ''")
-        # 2026-10 ks_retrieval_v3：valid_until 的「过去时间戳」仍是归档/版本化语义
         # （store / archive_fragment 把当前时刻写进去），照旧滤掉；**未来时间戳**
         # 是「意图过期」标记，要让候选里出现才能在 apply_v2_filters 里惰性降级。
         # 兼容思路：把条件放宽成「空串 OR 未来」 ⇒ 老行 / 版本化归档行为不变，
@@ -1973,17 +1908,14 @@ class PgStorage(StorageBase):
         clauses.append("(valid_until = '' OR valid_until > %s)")
         # 契约 v2：只要**链头**（已被顶掉的链身不进检索面）。
         # 与上面两条同款口径 —— 都是「这条还算不算当前有效记忆」的判据。
-        # 🔴 老库未迁移这列时**不加**（缺列探测同款纪律）：加了就是 UndefinedColumn
+#  老库未迁移这列时**不加**（缺列探测同款纪律）：加了就是 UndefinedColumn
         #    把整条检索打成 500，而实际只是「没有链概念的老数据照常可检索」。
         if not (self._contract_v2_missing() & {"is_latest"}):
             clauses.append(CHAIN_HEAD_SQL)
-        # 2026-10 ks_lenfloor：长度地板**可配置**（retrieval.max_content_len，缺省 5000）；
-        # 超长条目视为噪音跳过。600 旧值曾把 103 条生产正经条目整条隐身（2026-10 ks_lenfloor 案）。
         # 谓词片段与 Redis 侧判据同源（storage_shared.content_len_clause）。
         clauses.append(content_len_clause(self._max_content_len))
-        # 2026-12 ks_read_temporal：时间窗（可选）。`created` 是 text 列存固定宽度
         # ISO-8601 UTC ⇒ 字典序比较即时序（与上面 valid_until 的字符串比较同款）。
-        # 🔴 空串不拼条件、不加参数 ⇒ 缺省 WHERE 与基线逐字节一致。
+#  空串不拼条件、不加参数 ⇒ 缺省 WHERE 与基线逐字节一致。
         since_n, until_n = (normalize_time_bound(since), normalize_time_bound(until))
         if since_n:
             clauses.append("created >= %s")
@@ -1993,7 +1925,6 @@ class PgStorage(StorageBase):
             params.append(until_n)
         return " AND ".join(clauses), params
 
-    # 🔴 **候选阶段只回「极轻列 + md5(content)」**（2026-10 ks_pgr 收尾）。
     #    原来候选 SQL 直接 SELECT 全部 SEARCH_FIELDS（content/tags/entities…），
     #    于是**候选集大小 × 正文体积**的字节全压在客户端：生产实测一次检索
     #    取回 1.2MB，而 SQL 只跑了 0.46s —— 端到端 1.2~3.4s 的差距全在这。
@@ -2087,9 +2018,7 @@ class PgStorage(StorageBase):
     ) -> List[Dict[str, Any]]:
         """BM25 全文搜索（对外入口：内部薄候选 + 一次取回正文，形状逐字不变）。
 
-        `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，
-        语义与格式见 `base.StorageBase.search`；空串 = 无约束（基线行为）。
-        """
+        语义与格式见 `base.StorageBase.search`；空串 = 无约束（基线行为）。"""
         results = self._hydrate_thin(self._bm25_thin(query, tag_filter, agent_id, is_primary,
                                                      visible_agents, since, until))
         self._fire_hits(results)        # 侧写打点：命中 keys，后台 + fail-open
@@ -2113,16 +2042,15 @@ class PgStorage(StorageBase):
           3. 共用的 rerank_with_decay 重排 → 取 final_limit
         空查询 → 空列表并记 WARNING（明确、不静默）。
 
-        🔴 **只换打分，不换召回**：召回条件与候选窗口（`content_tsv @@ tsquery`
+         **只换打分，不换召回**：召回条件与候选窗口（`content_tsv @@ tsquery`
         + `ORDER BY ts_rank_cd LIMIT bm25_limit`）与改造前逐字相同 ——
         ts_rank_cd 退化成「召回窗口的粗排」，不再当相关性分输出。
         原来拿它当最终分的问题是**离散 + 大量并列**（覆盖密度不区分词频与长度），
         归一化后 `_sim` 失去分辨率 ⇒ 名次被非相关性维度决定。
 
-        🔴 **不装任何新扩展**：BM25 要的语料统计全部用现有 tsvector 自带的
+         **不装任何新扩展**：BM25 要的语料统计全部用现有 tsvector 自带的
         `unnest` + `cardinality(positions)` 在一条聚合 SQL 里取齐
-        （tf / doclen / df / N / avgdl），零新依赖、零新 DDL。
-        """
+        （tf / doclen / df / N / avgdl），零新依赖、零新 DDL。"""
         if not (query or "").strip():
             logger.warning("storage_pg: search_bm25 called with an empty query — "
                            "returning no results (explicit, not a backend outage)")
@@ -2131,7 +2059,6 @@ class PgStorage(StorageBase):
         # 1. 查询式构造 —— 复用 Redis 侧的同义词扩展 + sanitize（含拆子词那套）
         terms = _expand_terms(segment_query(query), self._load_synonym_map())
         terms = _sanitize_terms(terms)
-        # 🔴 2026-10 ks_recall_v1：**查询侧与文档侧分词口径对齐**（共用一份实现）。
         # 改前这里原样把 sanitize 的结果送进 tsquery，而 sanitize 只按 `/-_.` 拆、
         # 不过 `segment_query`（纯英文查询压根不过 jieba）⇒ `2026-09-22`、`回测（`
         # 这类带符号整块在 content_tsv 里没有对应 lexeme，恒 0 命中
@@ -2158,11 +2085,9 @@ class PgStorage(StorageBase):
         #    tfs    = 仅查询词的 tf（FILTER，词元少时不必把整篇倒回来）
         #    score  = ts_rank_cd，只用来给候选窗口粗排（取 bm25_limit 条）
         #
-        # 🔴 **LATERAL 必须挂在 LIMIT 之上**（2026-10 ks_pgq 实测修掉的 147ms 主热点）：
         #   旧写法把 LATERAL 直接挂在 `ks_fragment f` 上，于是它在 **Sort 之下**，
         #   对**每一条 GIN 召回命中的行**都要 unnest 一遍 content_tsv
         #   （实测 rows=1013、loops=1013、每篇 15 个词元），
-        #   而真正只要 top-bm25_limit 条。EXPLAIN 实锤：
         #       Limit  (actual time=147.464..147.469 rows=20)
         #         Sort  (Sort Key: ts_rank_cd(...))          <- 0ms
         #           Nested Loop Left Join (rows=1013.00)   <- 146ms  ← 全在这里
@@ -2202,20 +2127,20 @@ class PgStorage(StorageBase):
             "ORDER BY cand.score DESC, cand.key"
         )
         # 语料统计：**一条** SQL 拿齐 N / 总长 / avgdl / 每个查询词的 df。
-        # 🔴 绝不为每篇文档单独查一次 df（那是 N+1 往返）；df 用一条
+#  绝不为每篇文档单独查一次 df（那是 N+1 往返）；df 用一条
         # `GROUP BY lexeme` 的聚合一次算完，词数再多也只有一趟。
-        # 🔴 这条 SQL 里 `corpus` 那半边是**全表 unnest 扫描**（O(语料)），
+#  这条 SQL 里 `corpus` 那半边是**全表 unnest 扫描**（O(语料)），
         #    而 N / avgdl / df 只随「语料变化 + 过滤条件」变，与查询文本无关
         #    （df 另加词元集合）⇒ 走进程级 TTL 快照，命中就不发这条 SQL。
         #    写路径（store/upsert/supersede/correct/import）一律 `_snap_drop`，
         #    新写入立刻可见，不存在「陈旧到影响断言」的窗口。
         # 语料统计：**一条** SQL 拿齐 N / 总长 / avgdl / 每个查询词的 df。
-        # 🔴 绝不为每篇文档单独查一次 df（那是 N+1 往返）；df 用一条
+#  绝不为每篇文档单独查一次 df（那是 N+1 往返）；df 用一条
         # `GROUP BY lexeme` 的聚合一次算完，词数再多也只有一趟。
-        # 🔴 `corpus` 那半边是**全表 unnest 扫描**（O(语料)），而 N / avgdl 只随
+#  `corpus` 那半边是**全表 unnest 扫描**（O(语料)），而 N / avgdl 只随
         #    「语料变化 + 过滤条件」变、与查询文本无关 ⇒ 走进程级 TTL 快照。
         #
-        # 🔴 快照是**两个独立分组**（n_avgdl / dfs），因为生产流量里
+#  快照是**两个独立分组**（n_avgdl / dfs），因为生产流量里
         #    「不带 tag/agent 过滤的普通查询」每题词集都不同 ⇒ `dfs` 每次必然 miss，
         #    而 `n_avgdl`（键里没有查询词）几乎次次命中。于是这里按「缺哪半发哪半」
         #    拼 SQL：命中 n_avgdl 时**不再计算 corpus CTE**，否则等于每题白扫一遍
@@ -2267,7 +2192,6 @@ class PgStorage(StorageBase):
             cur.execute(sql, [tsquery, tsquery, *params, self._bm25_limit, lexemes,
                               topic_t, topic_w, topic_k])
             rows = cur.fetchall()
-            # 🔴 2026-10 ks_en_stem：**零命中救援档**（pg_trgm 子串匹配）。
             #    BM25 一条都没命中时才走 —— 有命中就**不多查**（多查 = 白扫一遍表）。
             #    可见性/标签过滤条件**原样带上**（`where_sql` 就是 BM25 那套），
             #    兜底档不因「是兜底」而破口。
@@ -2302,7 +2226,7 @@ class PgStorage(StorageBase):
         for row in rows:
             if is_fallback:
                 # 子串命中没有词频口径（tf/doclen/df 都不成立）⇒ 给一个**常数分**。
-                # 🔴 它只在「BM25 一条都没命中」时才出现 ⇒ 不与任何 BM25 分同场比较，
+#  它只在「BM25 一条都没命中」时才出现 ⇒ 不与任何 BM25 分同场比较，
                 #    作用仅是让这些行能过 v2 的相似度地板（0.05）。
                 score = TRGM_FALLBACK_SCORE
             else:
@@ -2316,7 +2240,7 @@ class PgStorage(StorageBase):
                                        pre_weights, attn_total)
         fragments = self._rerank_with_pre(fragments, score_key="_bm25_score",
                                           pre_weights=pre_weights)
-        # 🔴 tiebreak 在截断之前（理由同 `_knn_thin`）。
+#  tiebreak 在截断之前（理由同 `_knn_thin`）。
         return self._tiebreak(fragments)[: self._final_limit]
 
     def _trgm_fallback_rows(
@@ -2331,26 +2255,25 @@ class PgStorage(StorageBase):
     ) -> List[tuple]:
         """**零命中救援档**：`content ILIKE '%query%'` 的子串匹配（pg_trgm）。
 
-        🔴 **为什么需要这一档**：字面路（tsquery）对「连体标识符」无能为力
+         **为什么需要这一档**：字面路（tsquery）对「连体标识符」无能为力
         —— `StrategyCompare01(2026` 这类串整体进不了 tsquery（词元切不开），
         于是**恒 0 命中**（生产实测的已知病灶）。子串匹配绕开分词，直接在正文
         上找。
 
-        🔴 **只在 BM25 零命中时走**（调用点判据）：有命中就**不多查** ——
+         **只在 BM25 零命中时走**（调用点判据）：有命中就**不多查** ——
         多查一遍 = 白扫一次全表。
 
-        🔴 **可见性不许破口**：`where_sql` 就是 BM25 那套（标签过滤 + agent
+         **可见性不许破口**：`where_sql` 就是 BM25 那套（标签过滤 + agent
         归属 + 活记忆 + 链头），**原样带上** ⇒ 兜底档与主路召回面同权，
         非 primary 依然搜不到别人的正文。
 
-        🔴 **打分是常数**：子串命中没有 tf / doclen / df 口径（BM25 公式用不了），
+         **打分是常数**：子串命中没有 tf / doclen / df 口径（BM25 公式用不了），
         而「检索融合评分不动」是硬约束 ⇒ 给一个常数分（`TRGM_FALLBACK_SCORE`），
         只保证能过 v2 的相似度地板，不与 BM25 分同场比较。
 
         索引：见 `ensure_index` 里的 `_ensure_trgm_support`（`content` 列上的
         `gin_trgm_ops` GIN 索引，老库自动补建）。**没有索引也能跑**（顺序扫，
-        慢一点而已）⇒ 扩展装不上时只降级速度，不降级功能。
-        """
+        慢一点而已）⇒ 扩展装不上时只降级速度，不降级功能。"""
         text = (query or "").strip()
         if not text:
             return []
@@ -2388,7 +2311,7 @@ class PgStorage(StorageBase):
 
     def _text_to_vector(self, text: str) -> Optional[List[float]]:
         """文本 → float 向量（无 embedder 或取不到返回 None）。"""
-        # 🔴 bytes 早失败：`get_embedding()` 会把它塞进 `json.dumps` 的 payload，
+#  bytes 早失败：`get_embedding()` 会把它塞进 `json.dumps` 的 payload，
         # 报出来的错指向 embedder 而非真正的病因（上游漏了解码），排查成本极高。
         if isinstance(text, (bytes, bytearray)):
             raise _BytesFieldError(
@@ -2405,10 +2328,9 @@ class PgStorage(StorageBase):
     def _vector_literal(vec: List[float]) -> str:
         """向量 → pgvector 文本字面量（`[1.0,2.0]`）。
 
-        🔴 为什么不直接传 list：pgvector 的 Python 适配器（`pgvector` 包）本机
+         为什么不直接传 list：pgvector 的 Python 适配器（`pgvector` 包）本机
         没装，也不该为「写个字符串」引入新依赖。psycopg 原生能把 text 参数
-        按 `::vector` 转型，语义完全等价且零新依赖。
-        """
+        按 `::vector` 转型，语义完全等价且零新依赖。"""
         return "[" + ",".join(repr(float(x)) for x in vec) + "]"
 
     def search_knn(
@@ -2423,9 +2345,7 @@ class PgStorage(StorageBase):
     ) -> List[Dict[str, Any]]:
         """KNN 向量搜索（对外入口：内部薄候选 + 一次取回正文）。
 
-        `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，
-        语义与格式见 `base.StorageBase.search`；空串 = 无约束（基线行为）。
-        """
+        语义与格式见 `base.StorageBase.search`；空串 = 无约束（基线行为）。"""
         return self._hydrate_thin(self._knn_thin(query, tag_filter, agent_id, is_primary,
                                                   visible_agents, since, until))
 
@@ -2466,7 +2386,7 @@ class PgStorage(StorageBase):
         where_sql, params = self._search_filter_sql(tag_filter, agent_id, is_primary,
                                                      visible_agents, since, until)
         lit = self._vector_literal(vec)
-        # 🔴 **内层子查询不带任何过滤**，「活记忆」过滤放在外层 WHERE：
+#  **内层子查询不带任何过滤**，「活记忆」过滤放在外层 WHERE：
         #   带过滤时规划器把过滤后的行数估成 rows=1218/3655，HNSW 索引路径的
         #   总代价被抬到 ≥ Seq Scan，于是**整条 KNN 退化成全表顺序扫**
         #   （EXPLAIN 证据：见 /tmp/ks_pgperf_rootcause.txt，
@@ -2515,7 +2435,7 @@ class PgStorage(StorageBase):
                                        pre_weights, attn_total)
         fragments = self._rerank_with_pre(fragments, score_key="_knn_score", is_knn=True,
                                           pre_weights=pre_weights)
-        # 🔴 tiebreak 必须发生在**截断之前**：截断点正好落在同分档上时，
+#  tiebreak 必须发生在**截断之前**：截断点正好落在同分档上时，
         #    「哪几条被切掉」本身就要确定，否则同题多查的返回条数都会不一样。
         return self._tiebreak(fragments)[: self._final_limit]
 
@@ -2537,13 +2457,11 @@ class PgStorage(StorageBase):
 
         两步的重排/融合/过滤都走 `storage_shared` 的共用实现，不是副本。
 
-        `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，
         语义与格式见 `base.StorageBase.search`（`created >= since AND created < until`，
         闭开区间；`YYYY-MM-DD` / `YYYY-MM-DD HH:MM:SS`；非法格式抛 ValueError；
         空串 = 无约束 ⇒ 缺省行为与基线逐字节一致）。窗口拼在 `_search_filter_sql`
         的 WHERE 里（v2 后置过滤之前生效，少算分为先），BM25 / KNN 两路同窗。
 
-        🔴 **两路并行**（2026-10 ks_ppar）：改前是 `bm25_thin()` 跑完再
         `knn_thin()` 的**串行**，端到端 = 两路耗时相加（180 实测 1.355s ≈
         0.919 + 0.412）。而 KNN 那 0.9s 里裸 SQL 只有 9ms，绝大部分是
         **查询向量那次 embedder HTTP 调用** —— 它与 BM25 完全无依赖，
@@ -2556,8 +2474,7 @@ class PgStorage(StorageBase):
         合并顺序、融合/过滤/重排全部在主线程按**原顺序**执行，排序语义未动。
 
         查询向量**每次 search 只算一次**：`_knn_thin` 是唯一调
-        `_text_to_vector(query)` 的地方，且这里只投一次 KNN（见 /tmp/ks_ppar_embed.txt）。
-        """
+        `_text_to_vector(query)` 的地方，且这里只投一次 KNN（见 /tmp/ks_ppar_embed.txt）。"""
         effective_agent_id = agent_id if agent_id else self._agent_id
         effective_is_primary = is_primary if is_primary is not None else self._is_primary
 
@@ -2592,14 +2509,13 @@ class PgStorage(StorageBase):
     ) -> tuple:
         """BM25 与 KNN 两路并行跑，返回 `(knn_results, bm25_results)`。
 
-        🔴 异常语义**与串行版逐条一致**：任一路抛错就把那路的异常原样上抛，
+         异常语义**与串行版逐条一致**：任一路抛错就把那路的异常原样上抛，
         不吞、不降级（`future.result()` 会重抛 worker 里的原始异常）。
         两路都只读，所以「BM25 成功 / KNN 失败」不会留下写副作用。
 
         线程池**按实例复用**（`_pool` 惰性建、2 个 worker、`close()` 里
         shutdown）—— 每次 search 新建线程池会让 worker 反复借还连接，
-        而建连到远端库要 2~4s，比省下的那点时间贵得多。
-        """
+        而建连到远端库要 2~4s，比省下的那点时间贵得多。"""
         pool = self._search_pool()
 
         # KNN 先投：它要先做查询向量的 embedder HTTP 调用（最慢的一段），
@@ -2707,7 +2623,7 @@ class PgStorage(StorageBase):
     # ------------------------------------------------------------------
     # 语料维护（批 3）：同义词自动发现 + jieba 用户词典
     #
-    # 🔴 **本节与 `SqliteStorage` 逐条等价**，判定链（降噪筛 / 词频门槛 /
+#  **本节与 `SqliteStorage` 逐条等价**，判定链（降噪筛 / 词频门槛 /
     #    Jaccard+共现成对 / 每词条截断 / 与手工项合并 / 词典选条）全在
     #    `storage_shared`，两侧调的是**同一批函数对象**，不是各写一份。
     #    这里只留后端相关的两件事：怎么把正文分页取出来、怎么把结果写回
@@ -2723,14 +2639,12 @@ class PgStorage(StorageBase):
           * 候选集：词频 >= `synonym_min_word_freq`
           * 成对：Jaccard >= `synonym_jaccard_threshold` **且**
             共现次数 >= `synonym_min_co_occurrence`（中文对至少一方 >=2 字；
-            2026-11 synonym_giant_group_guard：共现下限对两条判据都生效，
             判定链本体在 storage_shared，本文件不再复述口径）
           * 每词条同义表截断到 8（按 Jaccard 降序 + 字典序 tiebreak，防 hub 泛连）
           * `rebuild=True` → 先清空 `ks_synonym` 再重建（洗历史碎渣）；
             默认**增量**（手动已有项优先，不覆盖）
         返回值多带 `degraded`（降级/跳过原因，非空即有 WARNING 日志）——
-        铁律「不许静默跳过」：扫描覆盖不全、分词失败的条数都进这里。
-        """
+        铁律「不许静默跳过」：扫描覆盖不全、分词失败的条数都进这里。"""
         degraded: List[str] = []
 
         if rebuild:
@@ -2857,11 +2771,10 @@ class PgStorage(StorageBase):
     def _iter_fragment_contents(self, batch: int) -> Iterator[str]:
         """分页遍历全库正文（`memory:frag:` 前缀）。
 
-        🔴 走**维护原语**（`scan_fragment_keys` + `get_fragments_batch`）而不是
+         走**维护原语**（`scan_fragment_keys` + `get_fragments_batch`）而不是
         本文件另开一条 SELECT —— 同义词/词典与合并/遗忘共用同一条读路径，后端
         语义天然等价；逐条 `get_fragment` 则是 N+1 往返。
-        空正文跳过（返回的条数 = 有正文的碎片数，与 `_scan_coverage_note` 的口径对齐）。
-        """
+        空正文跳过（返回的条数 = 有正文的碎片数，与 `_scan_coverage_note` 的口径对齐）。"""
         cursor = ""
         while True:
             cursor, keys = self.scan_fragment_keys(
@@ -2882,9 +2795,7 @@ class PgStorage(StorageBase):
         为什么需要：分页原语在异常时是 **fail-open**（`scan_fragment_keys` /
         `get_fragments_batch` 都只打 WARNING 返回空/残缺）—— 对维护类入口来说，
         「扫到 200/300 条却报告成功」就是**静默少做一半活**。一条 COUNT 聚合即可
-        把这种形态变成可辨识的返回值。与 SQLite 侧同名方法同口径、只换 SQL。
-        ponytail: 一条 COUNT，无缓存；只在低频的维护入口跑，代价可忽略。
-        """
+        把这种形态变成可辨识的返回值。与 SQLite 侧同名方法同口径、只换 SQL。"""
         try:
             with self._ro() as cur:
                 cur.execute(
@@ -2934,17 +2845,15 @@ class PgStorage(StorageBase):
     def _tsv_tokens(text: str) -> List[str]:
         """文本 → tsvector 的词元串（**分词口径单源**，纯 Python，不依赖任何 PG 扩展）。
 
-        🔴 这是「不装 pg_jieba/zhparser」的落点：中文分词全在 Python 侧做，
+         这是「不装 pg_jieba/zhparser」的落点：中文分词全在 Python 侧做，
         写进库时就算成 tsvector 存列，检索时只做 tsquery 匹配，PG 全程不碰分词。
         'simple' 配置只小写化、不做词干还原 ⇒ 一词一 token，不会二次合并。
 
-        2026-10 ks_recall_v1：函数体改为直接复用 `storage_shared.tsv_lexemes`
         （jieba 切 + `\\w+` 词元口径），与查询侧 `query_lexemes` **同一份实现**。
         原实现不在 Python 侧切 `\\w+`，靠 PG 的 `to_tsvector` 代切 ⇒ 文档侧看到的
         词元与查询侧送进去的词元口径对不齐（`2026-09-22` / `回测（` 这类带符号整块
         在索引里根本不存在对应 lexeme ⇒ 恒 0 命中）。提前切只是把 PG 本来就要做的
-        那一步提前，索引内容与召回面不变。
-        """
+        那一步提前，索引内容与召回面不变。"""
         return tsv_lexemes(text)
 
     # ------------------------------------------------------------------
@@ -2969,15 +2878,14 @@ class PgStorage(StorageBase):
         tsvector 照常现场算（迁移脚本不该也不需要自己分词）。
         未提供的列保持原值不被清空（`DO UPDATE` 只覆盖传入的列）。
 
-        🔴 **文本字段必须是 str**：`fields` 若是 `decode_responses=False` 的
+         **文本字段必须是 str**：`fields` 若是 `decode_responses=False` 的
         Redis HGETALL 原样产物，值全是 bytes —— 那是上游漏了解码，不是本方法
         该兜底的（兜底会把向量 blob 之类真二进制字段静默毁成乱码）。故在此
         **入口显式抛 `_BytesFieldError`**，并点名是哪个字段。
 
-        🔴 **向量优先搬运**：`fields["embed_bin"]`（float32 blob）若存在就
+         **向量优先搬运**：`fields["embed_bin"]`（float32 blob）若存在就
         原样搬到 `embedding` 列，**不重算** —— 对照评测要两边同源向量。
-        只有确实没有向量时才调 embedder 现算。
-        """
+        只有确实没有向量时才调 embedder 现算。"""
         key = fields.get("key")
         if not key:
             logger.warning("storage_pg: upsert_fragment 缺 key，跳过")
@@ -3078,7 +2986,7 @@ class PgStorage(StorageBase):
         keywords = extract_keywords(text, max_keywords=5)
 
         # agent tag 注入（与 Redis 侧同一套规则）
-        # 🔴 `owner_agent_id` 非空 ⇒ 归属是**这次调用方**（MCP 凭据反查），
+#  `owner_agent_id` 非空 ⇒ 归属是**这次调用方**（MCP 凭据反查），
         #    自报的 agent: 标签一律被剥掉（不许自报归属）。
         final_tags = stamp_owner_tag(tags, str(owner_agent_id or "").strip() or self._agent_id)
 
@@ -3089,7 +2997,6 @@ class PgStorage(StorageBase):
 
         with self._tx() as cur:
             # 去重：同内容已存在 → 保留 feedback_score + 旧版标失效 + 新版独立 key
-            # 2026-10 ks_retrieval_v3：链头判重（Hy-Memory `_retrieval/dedup.py` 移植）。
             # 同 key 命中行时，**只在它是链头**（is_latest≠'0'）才走版本化；
             # 链身是被 supersede 顶掉的旧条，由当前链头代表 ⇒ 不动它，
             # 直接新建独立 key。复本保留确定性 = 最早 created 者为链头代表
@@ -3119,7 +3026,6 @@ class PgStorage(StorageBase):
                 key = f"{key}:{int(time.time())}"
             # row is None ⇒ 直接 INSERT（key 不变）
 
-            # 🔴 **复活语义**（2026-11 ks_tombstone）：行不在但**墓碑在**
             #    ⇒ 「同正文重 add 复活已删条目」⇒ 新行 rev **从墓碑接续**
             #    （不再归 1 —— 版本历史不断裂），并**消费掉**这条墓碑。
             #    无墓碑 ⇒ 下面逐字不变（rev 走列默认值 '1'）。
@@ -3196,7 +3102,7 @@ class PgStorage(StorageBase):
     ) -> None:
         """单条多行 INSERT（ON CONFLICT 由调用方给）—— **发 SQL 前统一排序**。
 
-        ## 🔴 为什么行序 = 加锁顺序（这就是线上死锁的根因）
+        ##  为什么行序 = 加锁顺序（这就是线上死锁的根因）
 
         `INSERT ... ON CONFLICT DO UPDATE` 碰到已存在的唯一键时，会先对该行
         拿一把**行级排他锁**再更新。也就是说：**PG 是按 VALUES 里的行顺序逐行加锁的**。
@@ -3206,13 +3112,12 @@ class PgStorage(StorageBase):
             B: 锁住 ('all','上线')，等 ('all','部署')  ← 这把锁在 A 手里
             ⇒ 环形等待 ⇒ deadlock detected
 
-        主脑抓到的现场原文：
             DeadlockDetected: deadlock detected
             DETAIL: Process A waits for ShareLock on transaction 7581; blocked by B
                     Process B waits for ShareLock on transaction 7580; blocked by A
             CONTEXT: while inserting index tuple (0,86) in relation "ks_hot_topic"
 
-        ## 🔴 为什么来自 set/dict 的输入**必须先排序**（不能靠调用方自觉）
+        ##  为什么来自 set/dict 的输入**必须先排序**（不能靠调用方自觉）
 
         行序来自 `keywords` / `entities` 这类集合：Python 的 `set`/`dict` 迭代顺序
         由字符串哈希决定，而 **CPython 默认开启哈希随机化** ⇒ **不同进程里同一个
@@ -3230,7 +3135,7 @@ class PgStorage(StorageBase):
         决定顺序的只有前几列，后面的 score/ts 永远轮不到比较。
         不给每张表单开一份键列表 = 少一处会漂移的配置。
 
-        ## 🔴 为什么还要**按绑定参数数切块**（真数据上炸出来的）
+        ##  为什么还要**按绑定参数数切块**（真数据上炸出来的）
 
         psycopg3 走的是 PG 的扩展查询协议：一条语句的参数个数是 Int16，上限 65535。
         实体时间线在真数据上是「4964 个 zset、成员合计 49909 行」，单条 INSERT
@@ -3240,7 +3145,7 @@ class PgStorage(StorageBase):
             number of parameters must be between 0 and 65535
 
         崩在客户端、库一个字都没写 ⇒ 迁移静默停在 0 行。上一单的夹具只有 2~3 行，
-        量级根本够不到这条线（这正是本单要补的那道门）。
+        量级根本够不到这条线（这正是要补的那道门）。
         所以切块放在**这里**（多行写的唯一出口），而不是在每个调用点各切一遍 ——
         调用点五六个 + 迁移路径一个，漏一处就退回原样，且漏的那个不报错、只是
         「这批表永远是 0 行」。
@@ -3248,8 +3153,7 @@ class PgStorage(StorageBase):
         **先排序、后切块**（不是反过来）：排序是按整行做的，切块只是把已排好序的
         列表切成连续段 ⇒ 跨块仍然单调。反过来（先切块再各块排序）会让「全局行序」
         随块边界错位，块与块之间又可能相反 ⇒ 死锁防线被悄悄破坏，而这类退化
-        只在并发下偶发，测不出来。
-        """
+        只在并发下偶发，测不出来。"""
         if not rows:
             return
         ncol = len(columns)
@@ -3293,7 +3197,7 @@ class PgStorage(StorageBase):
         rows: List[tuple],
         on_conflict: str,
     ) -> int:
-        """🔴 **迁移专用**：按主键**覆盖**导入辅助结构的多行（热词/注意力/时间线/共现/同义词）。
+        """**迁移专用**：按主键**覆盖**导入辅助结构的多行（热词/注意力/时间线/共现/同义词）。
 
         ## 为什么不能走 `_record_topics()` / `_record_attention()` / `_record_entity_cooc()`
 
@@ -3307,8 +3211,7 @@ class PgStorage(StorageBase):
         docstring），迁移与在线写入走同一个出口 ⇒ 不会因为「这是迁移路径」就绕过它。
 
         `table`/`columns`/`on_conflict` 由调用方给（同 `_insert_many` 的约定）：
-        表名只来自本模块的辅助表清单，**不接受外部输入**。
-        """
+        表名只来自本模块的辅助表清单，**不接受外部输入**。"""
         if not rows:
             return 0
         # 迁移会**整表覆盖**辅助结构 ⇒ 对应分组的快照全部作废。
@@ -3410,14 +3313,13 @@ class PgStorage(StorageBase):
           * DELETE 路径（`new_key` 为空/`__void__`）没有新条 ⇒ 只动旧条，
             `supersede_reason` 记在**旧条**上（谁把它作废了，是唯一能记的地方）
 
-        🔴 **对既有调用方逐字向后兼容**：`reason` 是可选参数，默认空串 ⇒
+         **对既有调用方逐字向后兼容**：`reason` 是可选参数，默认空串 ⇒
         superseded_by/superseded_at 的落库值与改造前**完全一致**，只是多了链维护。
         `supersedes` 用「追加」而不是「覆盖」：pipeline 的 `_do_update` 会先调
         `set_supersedes` 再调本方法，两步都写同一根列，覆盖会把前一步的信息抹掉。
 
-        🔴 死锁纪律：两条 UPDATE 走 `sorted()` 固定加锁顺序（与 `correct_fragments`
-        同款理由），而不是按调用顺序盲加锁。
-        """
+         死锁纪律：两条 UPDATE 走 `sorted()` 固定加锁顺序（与 `correct_fragments`
+        同款理由），而不是按调用顺序盲加锁。"""
         if not old_key:
             return False
         self._require_contract_v2("is_latest", "supersede_reason")
@@ -3455,11 +3357,10 @@ class PgStorage(StorageBase):
     def correct_fragments(self, keys: List[str]) -> int:
         """打 corrected 标签 + feedback_score=-1，返回实际处理条数。
 
-        🔴 `SELECT ... WHERE key = ANY(%s)` 的返回顺序**没有任何保证**（PG 按
+         `SELECT ... WHERE key = ANY(%s)` 的返回顺序**没有任何保证**（PG 按
         物理位置返回），而下面逐行 UPDATE 是逐行拿行锁 ⇒ 两个进程并发纠正同一批
         碎片时会按不同顺序加锁 ⇒ 与 `_insert_many` 同款死锁。这里按 key 排序，
-        把加锁顺序固定成全局一致的顺序（第一道防线，见 `_insert_many` docstring）。
-        """
+        把加锁顺序固定成全局一致的顺序（第一道防线，见 `_insert_many` docstring）。"""
         if not keys:
             return 0
         self._snap_drop("n_avgdl", "dfs")   # corrected 会把 valid_until 置空 → 口径变
@@ -3564,7 +3465,6 @@ class PgStorage(StorageBase):
         return out
 
     # ------------------------------------------------------------------
-    # 常驻核心层（StorageBase 接口，2026-10 keepsake_core_tier_v1）
     # ------------------------------------------------------------------
 
     def list_by_tag(self, tag: str) -> List[Dict[str, Any]]:
@@ -3575,11 +3475,10 @@ class PgStorage(StorageBase):
         （见 `touch_fragment` 的说明），排序键回落到 `created`，
         对齐 Redis 侧「`updated_at` 缺失时回落 created」的同一语义。
 
-        🔴 排除已归档条目（`is_archived='1'`，见 `archive_fragment`）：
+         排除已归档条目（`is_archived='1'`，见 `archive_fragment`）：
         归档 = 版本化失效的同款语义，列表视图只给**活的那一份**。
         判据 `COALESCE(is_archived,'') <> '1'` 兼容历史行：列值 `'1'` 才算归档，
-        空串 / NULL / 从未写过这根列的行都算未归档。
-        """
+        空串 / NULL / 从未写过这根列的行都算未归档。"""
         clean = self._clean_tag(tag)
         if not clean:
             return []
@@ -3610,7 +3509,7 @@ class PgStorage(StorageBase):
     # ------------------------------------------------------------------
     # 维护原语（合并 / 遗忘）—— StorageBase 接口，PG 侧实现
     #
-    # 🔴 扫描用 **keyset 分页**（`key > cursor ORDER BY key LIMIT n`），
+#  扫描用 **keyset 分页**（`key > cursor ORDER BY key LIMIT n`），
     # 不用 OFFSET：ks_fragment 是全量表，`OFFSET n` 要先扫掉 n 行才吐数据，
     # 页数越多越慢。keyset 走主键索引，每页都是 O(limit)。
     # ------------------------------------------------------------------
@@ -3643,10 +3542,9 @@ class PgStorage(StorageBase):
     def daily_counts(self, days: int = 7) -> List[Dict[str, Any]]:
         """近 N 天的每日新增（PG 侧**一条 SQL**：`GROUP BY` 日期）。
 
-        🔴 `created` 是 ISO 文本 ⇒ `substr(created, 1, 10)` 就是日期；
+         `created` 是 ISO 文本 ⇒ `substr(created, 1, 10)` 就是日期；
         与 `StorageBase.daily_counts`（中性扫描）**同一口径**，只是少一次往返。
-        `created` 为空的老行不计入（判不出日期就不编一个）。
-        """
+        `created` 为空的老行不计入（判不出日期就不编一个）。"""
         n = max(1, int(days))
         since = (datetime.now(timezone.utc).date() - timedelta(days=n - 1)).isoformat()
         with self._ro() as cur:
@@ -3663,7 +3561,7 @@ class PgStorage(StorageBase):
     def daily_counts_by_agent(self, days: int = 7) -> List[Dict[str, Any]]:
         """近 N 天的每日新增**按代理分列**（PG 侧**一条 SQL**：`GROUP BY` 日期, 归属）。
 
-        🔴 归属**不在独立列上**：`ks_fragment` 没有 `agent_id` 列 —— 归属记在
+         归属**不在独立列上**：`ks_fragment` 没有 `agent_id` 列 —— 归属记在
         `tags` 的 `agent:<id>` 标签里（与 `govern/visibility.py::fragment_owner`
         同一把尺子：逗号边界的**完整**标签）。这里用正则从 `tags` 里取**第一个**
         `agent:` 标签（与 `fragment_owner` 的「第一个命中」口径一致）：
@@ -3673,9 +3571,8 @@ class PgStorage(StorageBase):
         取不到（老库没打归属标签）⇒ 归 `"-"` 桶（`UNATTRIBUTED_AGENT`），
         不假装它属于某个代理。
 
-        ⚠️ 口径必须与中性实现（`StorageBase.daily_counts_by_agent`）**逐行一致** ——
-        `tests/test_stats_daily_by_agent.py` 里有一条断言专门比对两边。
-        """
+         口径必须与中性实现（`StorageBase.daily_counts_by_agent`）**逐行一致** ——
+        `tests/test_stats_daily_by_agent.py` 里有一条断言专门比对两边。"""
         n = max(1, int(days))
         since = (datetime.now(timezone.utc).date() - timedelta(days=n - 1)).isoformat()
         with self._ro() as cur:
@@ -3749,11 +3646,11 @@ class PgStorage(StorageBase):
         正文变了、BM25 索引还留着旧词 —— 检索**不报错、不空召回**，只是
         **召回旧内容**，控制台看着「改成功了」而记忆库在骗人。
 
-        🔴 拼法与分词与 `store()` **同一个函数**（`TSV_SETWEIGHT_SQL` +
+         拼法与分词与 `store()` **同一个函数**（`TSV_SETWEIGHT_SQL` +
         `tsv_expr_params`，见模块里那一节的注释）：A = 新正文的 jieba 词元，
         B = 实体 + 标签的词元。另写一份 `to_tsvector` 就是上面那个 bug 复发。
 
-        🔴 `entities` 传 `None` = **按新正文重抽取**（不是「这一列不动」）：
+         `entities` 传 `None` = **按新正文重抽取**（不是「这一列不动」）：
         entities 是正文的派生抽取物，正文换了它就该跟着换 —— 不换 ⇒ 旧正文的
         实体词留在 `entities` 列里，而 `content_tsv` 的 B 权重正是读这一列
         ⇒ 旧词**永久**留在 BM25 索引里（改成功了却召回旧内容，且不会自愈）。
@@ -3765,8 +3662,7 @@ class PgStorage(StorageBase):
         （先 `SELECT ... FOR UPDATE` 取回，避免用空串把标签的召回面抹掉）。
 
         返回前**回读校验**正文确实变了：控制台要的是「报成功 == 真改到了」，
-        后端静默丢弃不该被报成成功。key 不存在 / 正文为空 ⇒ False。
-        """
+        后端静默丢弃不该被报成成功。key 不存在 / 正文为空 ⇒ False。"""
         if not key or not (content or "").strip():
             return False
         # entities 只有一种「不动」写法：调用方显式传值（见上面的口径分工）。
@@ -3804,9 +3700,8 @@ class PgStorage(StorageBase):
         return str(now.get("content", "")) == content
 
     # ------------------------------------------------------------------
-    # 乐观并发（CAS）—— 2026-10 ks_memory_rev_cas
     #
-    # 🔴 **为什么共享记忆需要它**：两个代理基于同一版各自改写 ⇒ key=内容哈希
+#  **为什么共享记忆需要它**：两个代理基于同一版各自改写 ⇒ key=内容哈希
     #   ⇒ 各存一条 ⇒ 互相看不见对方（内容分叉）。这不是「谁覆盖谁」的问题，
     #   是**两版都活着**的问题 —— 检索时两条都命中，代理却以为自己改成功了。
     #   乐观并发（HTTP ETag / If-Match、CouchDB _rev）让「我读到的还是不是
@@ -3821,13 +3716,13 @@ class PgStorage(StorageBase):
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
         """CAS 改写一条碎片（单事务：锁行 → 比版本 → 建新行 → 封旧边）。
 
-        🔴 **锁级别 = 行级排他锁**（`SELECT ... FOR UPDATE`）：不是表锁、不是
+         **锁级别 = 行级排他锁**（`SELECT ... FOR UPDATE`）：不是表锁、不是
         advisory lock ⇒ 只挡「同一个 key」的并发写，不同 key 互不干扰。
         两个代理同时改同一条时，第二个的 SELECT 会**阻塞**到第一个提交 ⇒
         它读到的是**新版本** ⇒ 版本对不上 ⇒ 判成 conflict。
         **没有窗口能让两人都通过** —— 那正是内容分叉的根因所在。
 
-        🔴 **为什么是「新建一行」而不是原地 UPDATE**：记忆条目的 key 是
+         **为什么是「新建一行」而不是原地 UPDATE**：记忆条目的 key 是
         **内容哈希**（`memory:frag:<sha12>`）—— 改正文就意味着换 key。原地
         UPDATE 会让同一个 key 在不同时间指向不同内容，而下游（去重 / 链回溯 /
         导出 / 代理手里的 key）都把 key 当**内容身份** ⇒ 改完所有人手里的 key
@@ -3835,8 +3730,7 @@ class PgStorage(StorageBase):
         （`is_latest='0'` + `superseded_by`），演化链因此完整可回溯
         （语义与 `pipeline._do_update` 的 UPDATE 动作逐条同款）。
 
-        返回 `(状态, 载荷)`，形状见 `StorageBase.cas_update`。
-        """
+        返回 `(状态, 载荷)`，形状见 `StorageBase.cas_update`。"""
         if not key:
             return ("not_found", None)
         content = str(fields.get("content") or "")
@@ -3848,7 +3742,7 @@ class PgStorage(StorageBase):
         self._snap_drop(*self._SNAPSHOT_GROUPS)
 
         with self._tx() as cur:
-            # 🔴 FOR UPDATE：同事务里取现值再改 —— 不加锁的话两个并发写会同时
+#  FOR UPDATE：同事务里取现值再改 —— 不加锁的话两个并发写会同时
             #    读到同一版 rev，然后双双通过比对 ⇒ 内容分叉（正是要防的事）。
             cur.execute(
                 "SELECT key, COALESCE(rev, '1'), content, COALESCE(tags, ''), "
@@ -3867,14 +3761,13 @@ class PgStorage(StorageBase):
                 return ("not_found", None)
             head = self._resolve_chain_head(cur, row)
             if head is None:
-                # 🔴 **orphan**（2026-11 ks_err_tiers）：行**还在**，但它是**演化链的
                 #    历史链身**且**链头已被删除** ⇒ 链断裂 ⇒ 不可改写。
                 #    这**不是**「不存在」（报 not_found 会让客户端以为这条从没存在过）。
                 return ("orphan", None)
             if head["key"] != key:
                 # 目标已经不是链头 ⇒ **有人先改了它** ⇒ 冲突（载荷指向当前链头）
                 return ("conflict", self._conflict_payload(head))
-            # 🔴 `expected_rev` 空 = **不做版本校验**（老调用方的兼容路径）。
+#  `expected_rev` 空 = **不做版本校验**（老调用方的兼容路径）。
             #    并发场景下**必须**传，否则照样分叉。
             want_rev = str(expected_rev or "").strip()
             if want_rev and head["rev"] != want_rev:
@@ -3951,9 +3844,8 @@ class PgStorage(StorageBase):
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
         """CAS 删除一条碎片（版本对不上 ⇒ **不删**，回报冲突载荷）。
 
-        🔴 删的是**链头**：目标已经被人改过（成了链身）⇒ 冲突而不是删 ——
-        否则「按旧版本号删记忆」会删掉别人刚写的新一版。
-        """
+         删的是**链头**：目标已经被人改过（成了链身）⇒ 冲突而不是删 ——
+        否则「按旧版本号删记忆」会删掉别人刚写的新一版。"""
         if not key:
             return ("not_found", None)
         self._require_rev()
@@ -3969,14 +3861,12 @@ class PgStorage(StorageBase):
                 return ("not_found", None)
             head = self._resolve_chain_head(cur, row)
             if head is None:
-                # 🔴 **orphan**（2026-11 ks_err_tiers）：行**还在**，但它是**演化链的
                 #    历史链身**且**链头已被删除** ⇒ 链断裂 ⇒ 不可删除。
                 #    这**不是**「不存在」（报 not_found 会让客户端以为这条从没存在过）。
                 return ("orphan", None)
             want_rev = str(expected_rev or "").strip()
             if head["key"] != key or (want_rev and head["rev"] != want_rev):
                 return ("conflict", self._conflict_payload(head))
-            # 🔴 **留碑与删同事务**（2026-11 ks_tombstone）：先记「删的是哪一版、
             #    谁的」，再删。留碑失败 ⇒ 抛错 ⇒ 事务回滚 ⇒ **删不掉**
             #    （fail-closed：宁可删不掉，不可删无痕）。
             self._write_tombstone(cur, key, head["rev"], head.get("tags", ""))
@@ -4033,9 +3923,8 @@ class PgStorage(StorageBase):
     def _conflict_payload(head: Dict[str, Any]) -> Dict[str, Any]:
         """conflict 载荷：**当前链头**的最新内容 + 版本号 + 归属 + 时间。
 
-        🔴 载荷里给的是「链头」而不是「你提交的那一行」：输的一方必须拿到
-        **对方刚写进去的那一版**（否则它只能再读一遍才知道自己被覆盖了什么）。
-        """
+         载荷里给的是「链头」而不是「你提交的那一行」：输的一方必须拿到
+        **对方刚写进去的那一版**（否则它只能再读一遍才知道自己被覆盖了什么）。"""
         return {
             "current_key": head["key"],
             "current_rev": head["rev"],
@@ -4047,10 +3936,9 @@ class PgStorage(StorageBase):
     def _free_fragment_key(self, cur: Any, base: str) -> str:
         """找一个没被占用的 key（内容哈希 base；被占则加 `:<epoch>` 后缀）。
 
-        🔴 与 `store()` 的同内容去重路径**同一套规则**（base → base:`<epoch>`）：
+         与 `store()` 的同内容去重路径**同一套规则**（base → base:`<epoch>`）：
         新正文算出的哈希可能已经存在（别处写过同一段内容）⇒ 不能复用那个 key
-        （主键唯一约束会撞）。撞了就另起一个带 epoch 的 key。
-        """
+        （主键唯一约束会撞）。撞了就另起一个带 epoch 的 key。"""
         cur.execute("SELECT 1 FROM ks_fragment WHERE key = %s", (base,))
         if cur.fetchone() is None:
             return base
@@ -4068,13 +3956,13 @@ class PgStorage(StorageBase):
     def reassign_agent(self, old_id: str, new_id: str) -> int:
         """把归属 `agent:<old>` 的记忆整批搬到 `agent:<new>`（返回搬动行数）。
 
-        🔴 **归属只有一个落库形态**：`ks_fragment` 没有 `agent_id` 列，归属就是
+         **归属只有一个落库形态**：`ks_fragment` 没有 `agent_id` 列，归属就是
         `tags` 里的 `agent:<id>` 那个词（`store()` 按 `_agent_id` 注入）⇒
         「改 id」在存储层的全部含义 = **把这个词换掉**（判据见
         `storage_shared.replace_agent_tag`：逗号边界精确相等，
         `agent:win` 不会误伤 `agent:win-desktop`）。
 
-        🔴 **tags 变了必须同事务重算 `content_tsv`**（B 权重含 tags）：不重算就是
+         **tags 变了必须同事务重算 `content_tsv`**（B 权重含 tags）：不重算就是
         「库里写着新归属、BM25 还按旧标签召回」—— 不报错、不空召回，只是**召回
         旧归属**，这是本仓库已知坑。拼法与分词复用 `tsv_expr_params`
         （= `update_fragment_content` 的同一份函数），不另写一份 to_tsvector。
@@ -4082,10 +3970,8 @@ class PgStorage(StorageBase):
         consumed / superseded 的**历史行一起搬**（归属是事实，不是活跃状态）；
         `ks_hit_event`（key 维度，无 agent 列）与审计日志**不动** —— 那是历史。
 
-        ponytail: 一次事务内「先 SELECT 出受影响的行 → 逐行算新 tsv → executemany
         一条 UPDATE」。纯 SQL 一条 UPDATE 做不到 —— A 权重（正文）的词元是
-        jieba 在 Python 侧切的，SQL 侧重算不出同一份词元。
-        """
+        jieba 在 Python 侧切的，SQL 侧重算不出同一份词元。"""
         old_tag = agent_tag(old_id)
         new_tag = agent_tag(new_id)
         if not old_id or not new_id or old_id == new_id:
@@ -4136,13 +4022,12 @@ class PgStorage(StorageBase):
     def _write_tombstone(self, cur: Any, key: str, rev: str, tags: str) -> None:
         """写一条删除墓碑（**必须在删的那个事务里**）。
 
-        🔴 **失败必须让整个删事务回滚**（`fail-closed`）：宁可删不掉，
+         **失败必须让整个删事务回滚**（`fail-closed`）：宁可删不掉，
            不可删无痕 —— 留痕是承诺，兑现不了就别删。这里**不吞异常**，
            异常往上抛 ⇒ 事务回滚 ⇒ 碎片还在、墓碑没写 ⇒ 一致。
 
         归属用 `govern.visibility.fragment_owner`（**唯一一份归属口径**，
-        与检索 / core 可见性同一把尺子）—— 不自造第二套解析。
-        """
+        与检索 / core 可见性同一把尺子）—— 不自造第二套解析。"""
         cur.execute(
             "INSERT INTO ks_tombstone (key, agent_id, rev, deleted_at) "
             "VALUES (%s, %s, %s, %s) "
@@ -4157,11 +4042,9 @@ class PgStorage(StorageBase):
         hot_topic / attention / hot_topic_seen 是**聚合信号**（话题级、非碎片级），
         Redis 侧 forget 也不动它们 ⇒ 这里同样不动，保持后端语义等价。
 
-        🔴 **删前留碑**（2026-11 ks_tombstone）：先 SELECT 出将被删的各行
            `(key, rev, tags)`，删成功后**同事务**逐行写墓碑 ⇒ 批删也「删过可查证」。
            留碑失败 ⇒ 整个事务回滚 ⇒ **删不掉**（fail-closed：宁可删不掉，
-           不可删无痕）。
-        """
+           不可删无痕）。"""
         keys = [k for k in keys if k]
         if not keys:
             return 0
@@ -4184,12 +4067,10 @@ class PgStorage(StorageBase):
             return deleted
 
         # ------------------------------------------------------------------
-    # 细粒度能力探针（StorageBase，2026-10 ks_pcli）
     # Redis 侧这三个方法走 EXISTS / pipeline HINCRBY / HSET；PG 侧逐个对照：
     #   fragment_exists  → ks_fragment.key 是主键，**完全等价**，真查库
     #   touch_fragment   → 无 touch_count/updated_at 列（R6 的核心语义「不覆盖
     #                      content」由调用方 store() 短路保证，与后端无关）
-    #   set_supersedes   → 2026-10 契约 v2 起真落库（`supersedes` 列已补），不再是 unsupported
     # touch_fragment 仍返回 False 并留可辨识日志，**禁止静默跳过**。
     # ------------------------------------------------------------------
 
@@ -4208,9 +4089,7 @@ class PgStorage(StorageBase):
         `__init__.py:600` 的临时 dict 上，不碰碎片库）—— 建列即造无人读的数据。
         R6 真正要保的语义「命中后绝不覆盖原 content」由调用方 store() 短路保证，
         PG 后端照样成立。
-        ponytail: 若将来要做「最近命中时间」排序/衰减，把这两列加进
-        `_DDL_TABLES.ks_fragment` + FRAGMENT_COLUMNS，本方法改成一条 UPDATE 即可。
-        """
+        `_DDL_TABLES.ks_fragment` + FRAGMENT_COLUMNS，本方法改成一条 UPDATE 即可。"""
         if not key:
             return False
         logger.info(
@@ -4224,10 +4103,8 @@ class PgStorage(StorageBase):
     def set_supersedes(self, new_key: str, old_key: str) -> bool:
         """单向留痕：新碎片 `supersedes` 追加 `old_key`。
 
-        2026-10 keepsake_contract_v2 起**不再是 unsupported** —— 契约 v2 补了
         `supersedes` 列，本方法与 Redis / SQLite 侧同款真落库。
-        值是 JSON 数组（`append_supersedes` 单点拼法，三后端同一份）。
-        """
+        值是 JSON 数组（`append_supersedes` 单点拼法，三后端同一份）。"""
         if not new_key or not old_key:
             return False
         self._require_contract_v2("supersedes")
@@ -4241,7 +4118,6 @@ class PgStorage(StorageBase):
         return True
 
     # ------------------------------------------------------------------
-    # 检索命中打点（2026-10 ks_hit_tracking）
     #
     # 落库形态：**ks_hit_event 追加行表**（PG 选表不选 zset 的理由见该表 DDL 注释
     # —— 命中是流水，要按天窗 `count(*)`，表一次 GROUP BY 就够；PG 侧没有
@@ -4250,19 +4126,15 @@ class PgStorage(StorageBase):
     # ------------------------------------------------------------------
 
     def _submit_hit_work(self, fn: Any) -> bool:
-        """PG 侧执行器：把打点丢进检索那条复用线程池（不打新线程 ⇒ 连接数有上界）。
-
-        🔴 落库走**本线程从池里借的那条连接**，绝不与调用线程抢同一条
+        """落库走**本线程从池里借的那条连接**，绝不与调用线程抢同一条
         （psycopg Connection 非线程安全，见 `_tx` 的注释）—— 池化之后这条
-        纪律由池子兜住，不需要再打 `in_worker` 标记。
-        """
+        纪律由池子兜住，不需要再打 `in_worker` 标记。"""
         self._search_pool().submit(fn)
         return True
 
     def _fire_hits(self, fragments: List[Dict[str, Any]]) -> None:
         """检索返回前的命中打点：纯侧写，绝不影响检索结果（限频 / 异步 / fail-open
-        三件事都在共用的 `fire_hits` 里）；PG 侧只多传一个自己的执行器。
-        """
+        三件事都在共用的 `fire_hits` 里）；PG 侧只多传一个自己的回调线程池。"""
         try:
             fire_hits(self, [f.get("_key") for f in fragments if f.get("_key")],
                       submit=self._submit_hit_work)
@@ -4358,12 +4230,11 @@ class PgStorage(StorageBase):
             return cur.rowcount or 0
 
     # ------------------------------------------------------------------
-    # 幂等键（2026-10 ks_idem）
     #
     # 落库形态：**ks_idem_event 登记表**（(owner, idem_key) 主键 → frag_key）。
     # 与 SQLite 侧同款语义，只有 SQL 方言不同（`%s` vs `?`）。
     #
-    # ⚠️ **局限（别当互斥锁读）**：登记**只在成功落库后**写 ⇒ 并发的两个
+#  **局限（别当互斥锁读）**：登记**只在成功落库后**写 ⇒ 并发的两个
     #    同键请求最坏**都写**（后到者登记撞主键被静默忽略）。它治的是
     #    「超时后客户端收不到响应再发同键」这一类**先后**重试。
     # ------------------------------------------------------------------
@@ -4532,11 +4403,10 @@ class PgStorage(StorageBase):
     def match_attention(self, content: str, top_n: int = 10) -> float:
         """内容命中高注意力话题的加权值（公式与 attention.match_attention_boost 同）。
 
-        🔴 走进程级 TTL 快照：`rerank_with_decay` 对**每条候选**都调一次本方法，
+         走进程级 TTL 快照：`rerank_with_decay` 对**每条候选**都调一次本方法，
         而它取回的那张榜（scope + top_n + 未过期）在整轮重排里是**同一批行**。
         不缓存就是「每条候选一次往返」——实测占了 search() 总耗时的大头
-        （见 /tmp/ks_pgperf_rootcause.txt）。写路径一律 `_snap_drop("attn")`。
-        """
+        （见 /tmp/ks_pgperf_rootcause.txt）。写路径一律 `_snap_drop("attn")`。"""
         if not content:
             return 1.0
         # 加权公式是后端无关的纯计算 → 与 Redis 侧共用 storage_shared 同一份
@@ -4546,10 +4416,9 @@ class PgStorage(StorageBase):
     def match_hot_topics(self, text: str, limit: int = 10) -> float:
         """内容命中热词的衰减加权命中数（公式与 Redis match_hot_topics 同）。
 
-        🔴 同 `match_attention`：热词榜 + last_seen 走进程级 TTL 快照，
+         同 `match_attention`：热词榜 + last_seen 走进程级 TTL 快照，
         写路径 `_snap_drop("hot")` 后立刻失效。**只缓存取回的行**，
-        `hot_topic_weighted_hits` 仍按每条候选的文本实算 ⇒ 加权公式与排序零改动。
-        """
+        `hot_topic_weighted_hits` 仍按每条候选的文本实算 ⇒ 加权公式与排序零改动。"""
         if not text:
             return 0.0
         topics, last_seen = self._hot_snapshot(limit)

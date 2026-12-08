@@ -3,17 +3,15 @@
 调度**不在本文件**：`run_tiering()` 只跑一轮、纯同步、无线程无定时器；
 每天的 cron 由 `scripts/tiering_cron.py` 发起（挂 cron 是运维接线的事，本模块不碰）。
 
-## 🔴 默认关死
+## 默认关死
 
 `tiering.enabled` **缺省 false**，缺这一节 / `enabled=false` ⇒ `run_tiering()`
 第一行就返回 `{"skipped": "disabled"}`，**一条都不写**（连状态文件都不碰）。
 上线 ≠ 机制启动：观察期用 `--dry`（`enabled=true` + dry）人肉跑几天，
-看清 stats 再由人在设置弹框里开总开关。这是本单的第一条红线。
+看清 stats 再由人在设置弹框里开总开关。这是本模块的第一条红线。
 
 ## 命中数据为什么对全库一视同仁（别误以为要按 agent 分域）
 
-命中打点（`storage.record_hits`）在 **primary（主脑）检索**里同样产生 ——
-主脑每轮注入前的那次 prefetch 检索，召回了什么就记什么。所以：
 「升提名只统计非 primary 可检索域」这个问题**不成立**，本模块也不按 agent 分域。
 提名对全库一视同仁，「别把我的手写常驻记忆降掉」这件事由 `is_explicit_core()`
 豁免判据挡（见下），而不是靠分域。
@@ -24,10 +22,10 @@
    `promote_nominate.window_days` 内命中 ≥ `promote_nominate.nominate_min_hits`
    （默认 3000）⇒ 打 `core_candidate` + `tier:auto-hot:<提名日>`（reason 写进
    tags，审核页一眼看出是哪来的申请）。**不新造表**：复用既有候选审核队列。
-   🟡 阈值取 3000 是口语碎片凭高频检索打点也能进的现实压力 —— 现流量下基本
+   阈值取 3000 是口语碎片凭高频检索打点也能进的现实压力 —— 现流量下基本
    等于关死本轨，但核心层手动 promote 端点不受影响（人批走另一条路）。
-   🔴 **孤儿命中不进提名**（2026-10-23 案）：条目已删、命中事件还留着 ⇒
-   静默跳过，**不计 failed**（否则次日班车无谓地红）。存在性判据复用
+   **孤儿命中不进提名**：条目已删、命中事件还留着的，提名时静默跳过，
+   **不计 failed**（否则次日班车无谓地红）。存在性判据复用
    `get_fragments_batch`（三后端语义一致：缺失的 key 不出现在结果里）。
 2. **自动审核通过 / 驳回（替换旧 auto_promote）**：候选自提名日起满
    `promote_auto.review_window_days` 天（默认 7），评估**自提名日起累计命中**
@@ -36,14 +34,13 @@
    `tier:auto-promoted` 痕迹）；不足 ⇒ **自动驳回**：摘 `core_candidate`、
    保留 `tier:auto-hot:<提名日>` 历史戳、加 `tier:auto-rejected:<驳回日>`
    短戳，条目留检索层。未满窗的候选**不动**（人也可手动先批/驳）。
-   🔴 **命中窗口的锚点是提名日**（`hits_stats(since=提名日)`），不是
+   **命中窗口的锚点是提名日**（`hits_stats(since=提名日)`），不是
    「现在减 7 天」的滚动窗 —— 见下「基数与复核口径」；阈值数字不动，
    动的只是**数哪一段**。
    **预算护栏**：自动批准的那一步 `used + len(content) > budget` ⇒ 本轮
    跳过、留在队列里等下一轮 —— 绝不硬塞；驳回不耗预算、不受这条护栏约束。
-3.
 3. **降级三轨**（全部只**提名** + 进审核队列；只有「强降」是自动动作）：
-   * **信号轨**（`_rule_signal_demote`，**不看水位**，本单新增）：常驻条目的
+   * **信号轨**（`_rule_signal_demote`，**不看水位**，本模块新增）：常驻条目的
      `feedback_score` 解析为负（人工点「没用」-2 / 已纠正 -1）⇒ 直接打
      `tier:demote-candidate`。**不受 `explicit_core` 豁免**（豁免只保护
      「自动降级」这个动作，见下）；已带建议标的跳过（幂等）。stats 键
@@ -51,42 +48,37 @@
    * **压力轨**（`_rule_demote`）：`used/budget ≥ warn_ratio` ⇒ 按「最不活跃先走」提名退居候选
      （`tier:demote-candidate`），降到 `release_ratio` 为止或 `batch_cap` 到顶。
      排序分 = 近 90 天命中数**升序** → `last_hit` 旧 → `updated` 旧。
-     🟡 **信号弱化注释**：常驻条目绝大多数命中为 0（它们是被**注入**的，不是靠
+     （**信号弱化注释**：常驻条目绝大多数命中为 0（它们是被**注入**的，不是靠
      检索召回的），所以「最不活跃」在多数时候退化成「最旧的那条」——
-     这是有意的保守：宁可降旧不降新、也不要用一个根本不存在的热度差去排序。
+     这是有意的保守：宁可降旧不降新、也不要用一个根本不存在的热度差去排序。）
    * **强降**：占比达 100% 且 `force_at_full` ⇒ 队列里**最尾部的一条**自动 demote。
      保守到只降 1 条：一次只让水位回到可谈判的区间，其余仍走人工审核。
    * **豁免**：`demote_exempt.explicit_core` 命中的条目**只进建议、永不自动降**
-     （可被提名、可被人审核掉，但班车不许替主脑决定）；自动升进来的
+     （可被提名、可被人审核掉，但班车不许替人决定）；自动升进来的
      （`tier:auto-promoted`）**不豁免** —— 它是机器放进来的，机器也该能请出去。
-     🔴 豁免挡的是**自动动作**（强降），不挡**提名**：信号轨对手写条目照样提名
+     豁免挡的是**自动动作**（强降），不挡**提名**：信号轨对手写条目照样提名
      （见上），否则「这条误导」这句人话在常驻层里没人听得到。
 
-## 2026-10 常驻层入口改革：core 不再直写 + 提名即带基数
-
-用户拍板的两条新规矩（**阈值一律不动**：提名 3000 / 自动批 5000 / 观察窗 7 天）：
+## 常驻层写入口：core 不再直写 + 提名即带基数
 
 1. **任何写入都不直接进 core**：写 `core` 意图 ⇒ 落普通记忆条目 + 打候选标，
    进既有的待审核队列。常驻层从此只有两个入口：**审核页人工批准**、
    **候选满观察期自动通过**。
    写闸在 `adapters/hermes/provider.py::_apply_write_gate`（本模块只提供
    候选标与提名函数，**判据不在两处各写一份**）：
-   * 非 primary 写 core ⇒ 也落 `core_candidate` **+ 提名日戳**（2026-10
-     ks_perm_scope：**子代理自荐常驻 = 与主脑同流程**；此前「降级但不打戳」
-     等于**死候选**，班车永远不审它）；
+   * 非 primary 写 core ⇒ 也落 `core_candidate` + 提名日戳（子代理自荐常驻
+     与主代理同流程；此前「降级但不打戳」等于**死候选**，班车永远不审它）；
    * primary 写 core ⇒ 也落 `core_candidate` + 提名日戳（**不再直通**）；
    * 人工显式直写（控制台 promote / CoreView / MCP `memory_add` 显式 core）
-     ⇒ 仍是直写 —— 那是「人在批」的等价动作。
-     🔴 2026-10 ks_share_tighten：**只对 primary 生效**（MCP 侧按凭据反查的
-     角色判）—— 外部代理带 core 标签进来不许绕审核进常驻。
+     ⇒ 仍是直写 —— 那是「人在批」的等价动作，但**只对 primary 生效**
+     （MCP 侧按凭据反查的角色判）—— 外部代理带 core 标签进来不许绕审核进常驻。
 2. **提名即带基数**（`tiering.nominate_backfill_hits`，默认 3000，0 = 关闭）：
    成为候选的**瞬间**给该 key 补写这么多条**命中事件**（批量 INSERT，
    分块，不逐条）。为什么是「打点」而不是「打个标」：规则二判的是
    **窗口内命中数**（`hits_stats` 数的是事件行数），基数必须是它能数到的东西。
    驳回摘候选标时**基数不回滚** —— 打点是历史事实，不是可撤销的额度。
 
-🟢 **基数与复核口径**（2026-10 主脑裁定，**阈值数字一个没动**）：
-复核数的是「**自提名日起累计命中**」，窗口锚点是**提名日**
+**基数与复核口径**（**阈值一律不动**）：复核数的是「**自提名日起累计命中**」，窗口锚点是**提名日**
 （`hits_stats(since=提名日)`），不是「现在减 7 天」的滚动窗。
 为什么必须这样：复核发生在「提名满 7 天」之后，若还数滚动 7 天窗，
 提名那刻补的 3000 条基数**早已滑出窗口** ⇒ 基数白补、候选永远攒不到
@@ -94,13 +86,12 @@
 对历史命中**不封顶**。改的是**数哪一段**，不是「判多热」——
 3000/5000/7 天三个数字原封不动。
 
-（此前这里记的是「基数滑出窗口、自动批准仍看真实命中」那个边界；
-主脑已裁定按上面这条口径执行，边界取消。）
+（此前这里记过「基数滑出窗口、自动批准仍看真实命中」的那个边界，按本节口径取消。）
 
 ## 为什么降级建议**不进** `retrieval.exclude_tags`（与晋升候选方向相反）
 
-主脑检索出口默认排除 `core_candidate`（未审的晋升候选会污染注入、还会抢召回）。
-`tier:demote-candidate` 恰恰**不排除**：降级建议存在的意义就是「提醒主脑这条
+检索出口默认排除 `core_candidate`（未审的晋升候选会污染注入、还会抢召回），
+而 `tier:demote-candidate` 恰恰**不排除**：降级建议存在的意义就是「提醒人这条
 常驻在吃预算、建议退位」，藏进排除区它就永远没人看得见 —— 一个没人看得见的
 提醒等于没有提醒。两个方向处理不同，是刻意的，不是漏配。
 
@@ -108,11 +99,10 @@
 
 升/降/打标**一律**经既有单条路径（`api/routers/ops.py` 的 `_with_core` /
 `_apply`，隐含「写前备份 + 写后回读 + 审计」）：本模块**不自拼 UPDATE SQL**、
-不自己开 PG 连接（G4 静态闸）。层次上 `core` 反向 `import api` 看着别扭，
+不自己开 PG 连接（静态自检把关）。层次上 `core` 反向 `import api` 看着别扭，
 但在这里让「打标签的语义只有一份」比层次洁癖重要 —— 那是防漂移的唯一办法。
 （`api.routers.ops` 也不 import 本模块的写路径，只用它的**配置 schema**，
-没有环。）
-"""
+没有环。）"""
 
 from __future__ import annotations
 
@@ -141,17 +131,14 @@ CANDIDATE_TAG = "core_candidate"
 #: 徽标，混进同一个队列会让审核页分不清「批准=升常驻」还是「批准=降常驻」。
 DEMOTE_CANDIDATE_TAG = "tier:demote-candidate"
 
-#: 晋升提名标前缀，**带提名日**：`tier:auto-hot:2026-10-16`。
 #: 为什么要日期：规则二判「自提名日满 review_window_days」，而打标签**不动**条目时间戳
 #: （`update_fragment_fields` 不刷 `updated`；PG 侧压根没有 `updated_at` 列）。
 #: 没有一个跨后端可读的「打标时刻」，就没有跨后端可比的「挂多久了」。
-#: 审核页显示成「auto-hot · 2026-10-16」，顺带回答「这条是谁、什么时候提的」。
 AUTO_HOT_PREFIX = "tier:auto-hot"
 
 #: 自动升进来的痕迹（压力轨**不豁免**它们，见模块 docstring 规则 3）。
 AUTO_PROMOTED_TAG = "tier:auto-promoted"
 
-#: 自动驳回痕迹，带驳回日：`tier:auto-rejected:2026-10-23`。
 #: 驳回**不动** `tier:auto-hot:<提名日>` 历史戳（那是哪条提的、什么时候提的）；
 #: 这一段只回答「这条被班车驳了、什么时候驳的」，给回看用。
 AUTO_REJECTED_PREFIX = "tier:auto-rejected"
@@ -159,16 +146,12 @@ AUTO_REJECTED_PREFIX = "tier:auto-rejected"
 #: 冲突证据标前缀，**带 key**：`tier:evid:memory:frag:xxxx`。
 #: 谁打的：写侧管线（`core/pipeline.py`）判 UPDATE/DELETE 且目标是常驻条目时 ——
 #: 那正是「这条常驻与更新的事实冲突」的一手证据，写侧不该自己封常驻（那是人的
-#: 拍板），改把它连同证据 key 一起提名进本队列，由人在审核页裁决。
 #: 前缀的**唯一定义在这里**，pipeline 反向 import 本常量（G5 单点闸）。
 EVID_PREFIX = "tier:evid"
 
-#: 时效降级轨（2026-12 S10 core_shadow_hit_demote）：自动退层痕迹，带退层日：
-#: `tier:auto-demoted:2026-12-07`。退层 = 摘 `core` 标签 + 加本痕迹，**只摘标不删行**
 #: （退层≠删除：条目落回普通检索层，仍可检索回流）。提名标沿用
 #: `DEMOTE_CANDIDATE_TAG`（同一张审核队列，审核页无需认新徽标）。
 #:
-#: 🔴 **提名日戳必须用自己的前缀**（2026-12-07 实锤修）：本轨最初复用
 #: `AUTO_HOT_PREFIX`（=`tier:auto-hot:<日>`，那是**晋升**提名日戳），结果
 #: 「这条什么时候被退层提名」与「这条当年什么时候被提名升常驻」串成一条线 ——
 #: `nominated_on()` 按标签顺序返回**第一个**匹配，常驻条目几乎都带一条几个月前的
@@ -187,14 +170,13 @@ CORE_PERMANENT_TAG = "core:permanent"
 #: `explicit_core` 豁免判据的三个信号（判据本体见 `is_explicit_core`）：
 EXEMPT_TAG = "memory"        # Hermes 显式写 core 时 tags 恒含它（provider `_core_write`）
 DISTILL_TAG = "auto-distill" # 提炼产物恒含它 ⇒ 非人手写
-AGENT_PREFIX = "agent:"      # 第三方域（子代理）⇒ 非主脑手写
+AGENT_PREFIX = "agent:"
 
 #: 阈值缺省（= config 里 `tiering` 节写不写都一样；见模块 docstring）
 #: `promote_nominate.nominate_min_hits` 默认 3000 是用户在带流量验证后定的
 #: 严口径 —— 口语碎片高频打点也能进的旧值（5）会污染候选队列。
 #: `promote_auto` 现在只两个键（review_window_days=7、promote_approve_hits=5000），
 #: 旧 age_days/recent_window_days/recent_min_hits 已不再使用 —— config.json 里
-#: 残留的旧键会被 `resolve_tiering` 静默忽略、由 DEFAULTS 兜底（见 GATES G4）。
 DEFAULTS: Dict[str, Any] = {
     "enabled": False,
     "promote_nominate": {"window_days": 7, "nominate_min_hits": 3000},
@@ -202,7 +184,6 @@ DEFAULTS: Dict[str, Any] = {
     "demote_pressure": {"warn_ratio": 0.90, "release_ratio": 0.80, "force_at_full": True},
     "demote_exempt": {"explicit_core": True},
     "batch_cap": 50,
-    # 提名基数（2026-10 常驻层入口改革）：成为候选的瞬间给该 key 补写的
     # 命中事件条数。默认 3000（与提名阈值同量级）＝「这条至少这么热」；
     # 0 = 关闭（只提名，不补基数）。见模块 docstring「提名即带基数」。
     "nominate_backfill_hits": 3000,
@@ -260,10 +241,9 @@ HITS_KEY_CHUNK = 400
 def _parse_bool(value: Any, default: bool) -> bool:
     """布尔解析：只认真布尔与 `true/1/yes/on`（大小写不敏感）的字符串。
 
-    🟡 **数字不认**（`enabled: 1` 到底是开还是关不该猜），其它一律回落缺省 ——
+     **数字不认**（`enabled: 1` 到底是开还是关不该猜），其它一律回落缺省 ——
     对 `enabled` 来说回落就是 `false`，也就是「关」：把一个看不懂的值猜成
-    「开」，等于让班车在用户没说要开的时候每天动常驻层。
-    """
+    「开」，等于让班车在用户没说要开的时候每天动常驻层。"""
     if isinstance(value, bool):
         return value
     if isinstance(value, str):
@@ -414,9 +394,7 @@ def tag_list(tags: Any) -> List[str]:
 
 
 def is_explicit_core(tags: Any, *, exempt: bool = True) -> bool:
-    """这条是不是**主脑显式写入**的常驻条目（`demote_exempt.explicit_core` 判据）。
-
-    🔴 判据（三个条件全中才算，写死在这里 + 单测双向钉）：
+    """判据（三个条件全中才算，写死在这里 + 单测双向钉）：
       1. tags 里有**完整标签** `memory` —— Hermes `memory` 工具写 core 时 tags 恒为
          `core,{target}`，target 缺省就是 `memory`（provider `_core_write`）；
       2. **不含** `auto-distill` —— 自动提炼产物恒带这个标（有则说明是机器写的）；
@@ -424,8 +402,7 @@ def is_explicit_core(tags: Any, *, exempt: bool = True) -> bool:
 
     反面（MCP add、控制台新增/导入带 promote）**不豁免**：它们写的 tags 里没有
     `memory` 标 —— 机器写进来的东西就该能被机器请出去，只有「人自己写的」才享有
-    豁免。`exempt=False` 时整条豁免关掉（配置项本身可关）。
-    """
+    豁免。`exempt=False` 时整条豁免关掉（配置项本身可关）。"""
     if not exempt:
         return False
     ts = tag_list(tags)
@@ -476,10 +453,9 @@ def _add_tag(tags: List[str], tag: str) -> List[str]:
 def nominated_on(row: Dict[str, Any]) -> Optional[datetime]:
     """**晋升**链的提名时刻：`tier:auto-hot:<日期>` 标签上的日期；没有则 None。
 
-    🔴 只服务 `promote_nominate` / `promote_auto` 两条链。时效降级轨的提名时刻
+     只服务 `promote_nominate` / `promote_auto` 两条链。时效降级轨的提名时刻
     走 `stale_nominated_on()`（前缀 `tier:demote-nominated`）—— 两者语义不同，
-    共用一个前缀会让「几个月前被提名升常驻」被读成「刚被提名退层」。
-    """
+    共用一个前缀会让「几个月前被提名升常驻」被读成「刚被提名退层」。"""
     for t in tag_list(row.get("tags")):
         if t.startswith(AUTO_HOT_PREFIX + ":"):
             day = _parse_ts(t.rsplit(":", 1)[-1] + "T00:00:00+00:00")
@@ -492,9 +468,7 @@ def stale_nominated_on(row: Dict[str, Any]) -> Optional[datetime]:
     """**时效降级轨**的提名时刻：`tier:demote-nominated:<日期>`；没有则 None。
 
     没有这一戳的条目（含只有晋升戳 `tier:auto-hot:*` 的常规常驻条目、以及
-    被压力轨/信号轨打了候选标的人肉队列）在本轨里一律算「未提名」——
-    否则会拿晋升日算退层缓冲，直接绕过 14 天缓冲（2026-12-07 实锤）。
-    """
+    被压力轨/信号轨打了候选标的人肉队列）在本轨里一律算「未提名」——"""
     for t in tag_list(row.get("tags")):
         if t.startswith(DEMOTE_NOMINATED_PREFIX + ":"):
             day = _parse_ts(t.rsplit(":", 1)[-1] + "T00:00:00+00:00")
@@ -509,15 +483,14 @@ def stale_eligible(row: Dict[str, Any], *, now: datetime, window: timedelta,
 
     三个条件全中才算（与 `_rule_core_stale_demote` 同一份判据，面板
     `/api/v1/core/stale` 直接调它 —— 两处各写一遍迟早一套显示「已到期可降」、
-    另一套班车根本不提名，2026-12-07 就是这么出的假信号）：
+    另一套班车根本不提名，出过这种假信号）：
 
     1. 没被 `exempt_tag`（缺省 `core:permanent`）豁免；
     2. **挂常驻满一个窗口**（`_row_time` 起算）：新入常驻的条目天然 0 命中，
        只看命中数会把刚上来的热条目当冷条提名；
     3. 窗口命中数 `≤ threshold`。
 
-    时间戳解析不出来 ⇒ 判不满窗（宁可漏不可错）。
-    """
+    时间戳解析不出来 ⇒ 判不满窗（宁可漏不可错）。"""
     tags = tag_list(row.get("tags"))
     if exempt_tag and exempt_tag in tags:
         return False
@@ -590,8 +563,6 @@ def read_state() -> Dict[str, Any]:
 def _hits_since_nomination(storage: Any, rows: List[Dict[str, Any]]) -> Dict[str, int]:
     """每条候选「**自提名日起**累计命中」→ `{key: hits}`。
 
-    🔴 **窗口锚点是提名日，不是「现在减 review_window_days」**（2026-10 主脑裁定）：
-
     * 复核发生在「提名满 review_window_days」之后，若还数滚动 7 天窗，
       提名那刻补的基数（`tiering.nominate_backfill_hits`，默认 3000 条）
       早已滑出窗口 ⇒ 基数白补，候选永远攒不到批准门槛；
@@ -604,8 +575,7 @@ def _hits_since_nomination(storage: Any, rows: List[Dict[str, Any]]) -> Dict[str
     不受「挂钟 vs 注入的 now」的漂移影响（滚动窗做不到这点）。
 
     没有提名日戳的（老数据 / 收紧前子代理降级落的候选）⇒ 不在本函数里算数，
-    调用方按「仍待审」处理（它们本来也不该被自动批）。
-    """
+    调用方按「仍待审」处理（它们本来也不该被自动批）。"""
     groups: Dict[datetime, List[str]] = {}
     for row in rows:
         key = str(row.get("key") or "")
@@ -629,7 +599,7 @@ def candidates_progress(
 ) -> Dict[str, Any]:
     """一批候选「离批准还差什么」→ 审核页用（**只读，一个字段都不写**）。
 
-    🔴 数法必须与班车**完全同一份实现**：自动提名的候选走
+     数法必须与班车**完全同一份实现**：自动提名的候选走
     `_hits_since_nomination()`（窗口锚在提名日，含提名时补的基数），
     人工/子代理提名（无 `tier:auto-hot:` 戳）走滚动窗，并且**不给窗口与百分比** ——
     它们本来就不参与自动复核，编个进度等于骗人。
@@ -645,8 +615,7 @@ def candidates_progress(
     * `waiting`  —— 未满观察窗，班车现在不动它；
     * `approve` —— 已到窗且命中 ≥ 阈值 ⇒ 下一班会自动打 core；
     * `reject`  —— 已到窗且命中 < 阈值 ⇒ 下一班会自动驳回（摘候选标，留检索层）；
-    * `manual`  —— 无提名日戳，只能人批。
-    """
+    * `manual`  —— 无提名日戳，只能人批。"""
     cfg = t or resolve_tiering()
     pa = cfg.get("promote_auto") or {}
     approve_hits = int(pa.get("promote_approve_hits") or DEFAULTS["promote_auto"]["promote_approve_hits"])
@@ -672,7 +641,6 @@ def candidates_progress(
     hits: Dict[str, int] = dict(_hits_since_nomination(storage, auto_rows))
     manual_keys = [str(r.get("key")) for r in rows if nominated_on(r) is None]
     if manual_keys:
-        # 🔴 滚动窗锚点必须吃注入的 moment（2026-11-18 ks_date_landmine）：
         # 此前漏传 ⇒ manual 分支数的是真实钟滚动窗，now 注入只保护了 auto 分支。
         # 后果=测试按固定 NOW 写，跨过「NOW+窗口」那一刻起必红且永久红（生产上
         # now=None ⇒ moment=真实 UTC now，语义与改前逐字相同，零行为变化）。
@@ -708,14 +676,13 @@ def _hits_by_key(storage: Any, keys: List[str], window_days: Optional[int] = Non
                  since: Optional[datetime] = None) -> Tuple[Dict[str, int], Dict[str, str]]:
     """一批 key 的窗口命中数 / 最近命中时刻 → `({key: hits}, {key: last_hit})`。
 
-    🔴 **分块问存储层**：三个后端的 `hits_stats(keys=...)` 都把 keys 摊成一条
+     **分块问存储层**：三个后端的 `hits_stats(keys=...)` 都把 keys 摊成一条
     `IN (?,?,…)`，而 SQLite 的参数上限是 999（PG 同理有上限）。一次把上千个
     常驻条目的 key 丢过去 ⇒ 查询直接炸 ⇒ 班车一整个跑不起来。常驻层上百条时
     平时不炸，正是「平时没事、攒够就整轮挂掉」的那种坏，所以这里固定分块。
 
     `since`（绝对时刻）= 窗口锚点，给了就从那一刻起算（`window_days` 作废）；
-    不给才是「现在减 window_days」的滚动窗（规则一提名、降级排序用滚动窗）。
-    """
+    不给才是「现在减 window_days」的滚动窗（规则一提名、降级排序用滚动窗）。"""
     hits: Dict[str, int] = {}
     last_hit: Dict[str, str] = {}
     uniq = [k for k in dict.fromkeys(keys) if k]
@@ -749,12 +716,10 @@ def candidate_tags(tags: Any, now: Optional[datetime] = None) -> str:
 
     * 给了 `now` ⇒ 追加 `tier:auto-hot:<提名日>`（规则二判「挂多久了」与
       审核页显示「哪来的申请」都靠这个戳）—— **primary 与子代理都走这一支**
-      （2026-10 ks_perm_scope：子代理自荐常驻 = 与主脑同一条审核/班车链）；
     * `now=None` ⇒ **只换标签不补戳**（不提名 ⇒ 班车规则二不去自动审它；
       保留这个口子给「只是打个候选标、没打算提名」的调用方）。
 
-    其余标签原样保留、顺序不变（只把 `core` 那一项换掉）。
-    """
+    其余标签原样保留、顺序不变（只把 `core` 那一项换掉）。"""
     parts = [t.strip() for t in str(tags or "").split(",") if t.strip()]
     kept = [CANDIDATE_TAG if t == CORE_TAG else t for t in parts]
     if CANDIDATE_TAG not in kept:
@@ -769,13 +734,12 @@ def candidate_tags(tags: Any, now: Optional[datetime] = None) -> str:
 def backfill_nominate_hits(storage: Any, key: str, count: int) -> int:
     """提名基数：给 `key` 补 `count` 条命中事件，返回实际写入条数。
 
-    🔴 **批量写，不逐条 insert**：`storage.record_hits_repeat` 一次落
+     **批量写，不逐条 insert**：`storage.record_hits_repeat` 一次落
     N 行（PG 走多行 INSERT 并按参数上限分块，SQLite 同款）。逐条 insert 3000 次 = 3000 次往返，班车一轮 50 条提名
     就是 15 万次往返 —— 那不是「慢」，那是把定时任务变成事故。
 
     **fail-open**：后端不可达 / 未实现该原语 ⇒ warning + 返回 0，
-    绝不把「补基数失败」升级成「提名失败」（提名已经落库了，基数是附属品）。
-    """
+    绝不把「补基数失败」升级成「提名失败」（提名已经落库了，基数是附属品）。"""
     try:
         n = int(count or 0)
     except (TypeError, ValueError):
@@ -850,14 +814,13 @@ def _rule_nominate(storage: Any, t: Dict[str, Any], now: datetime, *,
                    dry_run: bool, stats: Dict[str, Any]) -> None:
     """窗口内够热 ⇒ 打候选标（进既有审核队列，不直接升常驻）。
 
-    🔴 **孤儿命中（条目已删、命中残留）静默跳过**：不进提名、不计 failed
-    （三后端同一入口 ⇒ 一处改好；判据见 `get_fragments_batch` 的契约）。
-    """
+     **孤儿命中（条目已删、命中残留）静默跳过**：不进提名、不计 failed
+    （三后端同一入口 ⇒ 一处改好；判据见 `get_fragments_batch` 的契约）。"""
     cfg = t["promote_nominate"]
     cap = t["batch_cap"]
     backfill = int(t.get("nominate_backfill_hits") or 0)
     limit = max(HOT_SCAN_MIN, cap * HOT_SCAN_FACTOR)
-    # 🔴 **窗口锚点必须吃注入的 `now`**（规则一同规则二；漏接 = 测试红 +
+# **窗口锚点必须吃注入的 `now`**（规则一同规则二；漏接 = 测试红 +
     # 未来可注入时钟做回填/对照实验时静默失真）：`since` 给了就从那一刻起算，
     # `window_days` 作废（见 StorageBase.hits_stats）。不传 `since` ⇒ 三后端
     # 内部退回「真挂钟减 window_days」，注入时钟形同虚设（生产语义不变：
@@ -870,7 +833,7 @@ def _rule_nominate(storage: Any, t: Dict[str, Any], now: datetime, *,
     keys = [str(r.get("key") or "") for r in hot if r.get("key")]
     rows = storage.get_fragments_batch(keys) if keys else {}
     if keys and not rows:
-        # 🔴 整批读回来一条都没有 ⇒ 更像**后端读失败**（Redis 侧
+# 整批读回来一条都没有 ⇒ 更像**后端读失败**（Redis 侧
         # `get_fragments_batch` 失败只打 warning 并返回空 dict），不是
         # 「所有 key 都是孤儿」⇒ 留一条痕迹，免得班车安安静静一条不提名。
         logger.warning("keepsake: 提名候选批量读回空（%d 个 key）—— 可能后端读失败，"
@@ -882,7 +845,6 @@ def _rule_nominate(storage: Any, t: Dict[str, Any], now: datetime, *,
     for key in keys:
         row = rows.get(key)
         if row is None:
-            # 🔴 孤儿命中（2026-10-23 案）：条目已删、命中事件还留着 ⇒
             #   **静默跳过**：不进提名、**不计 failed**（否则次日班车无谓地红）。
             #   存在性判据用 `get_fragments_batch` 的同一份读（契约：缺失的 key
             #   不出现在结果里）⇒ PG / SQLite 两个后端一处改好。
@@ -907,7 +869,6 @@ def _rule_nominate(storage: Any, t: Dict[str, Any], now: datetime, *,
                 stats["failed"].append({"rule": "nominate", "key": key,
                                         "reason": type(e).__name__})
                 continue
-            # 提名即带基数（2026-10 常驻层入口改革）：打标成功后才补打点 ——
             # 没进候选队列的条目不该凭空多出 3000 次召回。
             if backfill > 0:
                 backed_up += backfill_nominate_hits(storage, key, backfill)
@@ -931,7 +892,7 @@ def _rule_auto_review(storage: Any, t: Dict[str, Any], now: datetime, *,
     * **自提名日起累计命中** ≥ `promote_approve_hits` ⇒ 自动打 core
       （走手动 promote 同一条存储路径：`_with_core` + `_apply` + 加
       `tier:auto-promoted`），与规则三的「机器放进来的不豁免」天然兼容）；
-      🔴 命中口径的窗口锚点是**提名日**（`_hits_since_nomination`），
+       命中口径的窗口锚点是**提名日**（`_hits_since_nomination`），
       不是「现在减 review_window_days」—— 基数（提名瞬间补的那 3000 条）
       在复核那一刻**仍然计入**；
     * 不足 ⇒ 自动驳回：摘 `core_candidate`、保留 `tier:auto-hot:<提名日>`
@@ -940,8 +901,7 @@ def _rule_auto_review(storage: Any, t: Dict[str, Any], now: datetime, *,
     * 未满窗的候选**不动**（人可手动先批/驳；本轮也不计入 approved/rejected，
       计入 still_pending）。
 
-    返回本轮因自动批准产生的占用字符数（驳回不增占用，故不入 used）。
-    """
+    返回本轮因自动批准产生的占用字符数（驳回不增占用，故不入 used）。"""
     cfg = t["promote_auto"]
     review_days = int(cfg["review_window_days"])
     approve_hits = int(cfg["promote_approve_hits"])
@@ -1025,13 +985,12 @@ def _pressure_order(rows: List[Dict[str, Any]], hits: Dict[str, int],
                     last_hit: Dict[str, str]) -> List[Dict[str, Any]]:
     """「最不活跃先走」排序：近 90 天命中数升序 → last_hit 旧 → updated 旧。
 
-    🟡 **命中数这个信号在常驻层是弱化的**（见模块 docstring 规则 3）：常驻条目是被
+     **命中数这个信号在常驻层是弱化的**（见模块 docstring 规则 3）：常驻条目是被
     **注入**的，不是靠检索召回的，绝大多数长期命中为 0 ⇒ 实际多数轮次由后两个键
     决定顺序。这是刻意的保守：没有真实热度差时，按「旧」总比按「新」安全。
 
     时间戳**升序**即「越旧越靠前」；解析不出来的记 `-inf`（当作最旧 ——
-    没有时间戳的条目不该因为「排不进去」而被判成最新、永远留在常驻里）。
-    """
+    没有时间戳的条目不该因为「排不进去」而被判成最新、永远留在常驻里）。"""
     def _ts_key(value: Any) -> float:
         dt = _parse_ts(value)
         return dt.timestamp() if dt else float("-inf")
@@ -1054,20 +1013,19 @@ def _rule_signal_demote(storage: Any, t: Dict[str, Any], *, dry_run: bool,
     才动），不是判据。而「人说过这条没用」是**真信号**：负反馈走的是
     `record_feedback(False)`（-2）/ `correct_fragments`（-1），都是人在点。
 
-    🔴 **本轨不受 `demote_exempt.explicit_core` 豁免**（与压力轨/强降的处置刻意
-    不同）：豁免保护的是「班车替主脑做主、自动降级」；本轨只**提名**一个建议，
+    **本轨不受 `demote_exempt.explicit_core` 豁免**（与压力轨/强降的处置刻意
+    不同）：豁免保护的是「班车替机器做主、自动降级」；本轨只**提名**一个建议，
     批不批仍然在人手里。若连提名都豁免，用户明确说过「这条误导」也会被班车装作
     没听见 —— 那条豁免就荒谬了。只有 100% 强降那条**自动动作**维持豁免。
 
-    幂等：已带 `DEMOTE_CANDIDATE_TAG` 的跳过（一天只提一次，不刷标签）。
-    """
+    幂等：已带 `DEMOTE_CANDIDATE_TAG` 的跳过（一天只提一次，不刷标签）。"""
     out: Dict[str, Any] = {"count": 0, "keys": [], "already": 0, "dry_run": dry_run}
     stats["signal_nominate"] = out
     rows = [r for r in storage.list_by_tag(CORE_TAG) or [] if r.get("key")]
     if not rows:
         return
     # `list_by_tag` 的列集里**没有** feedback_score（那是「列常驻条目的浏览面」，
-    # 加列要动三个后端，本单不值得）⇒ 批量补一次全字段读（三后端都实现了）。
+    # 加列要动三个后端，不值得）⇒ 批量补一次全字段读（三后端都实现了）。
     try:
         full = storage.get_fragments_batch([str(r["key"]) for r in rows]) or {}
     except Exception as e:      # noqa: BLE001 —— 读不到就一条都不提（宁可漏）
@@ -1134,7 +1092,7 @@ def _rule_demote(storage: Any, t: Dict[str, Any], *, budget_total: int, used: in
         if key in queued or DEMOTE_CANDIDATE_TAG in tag_list(row.get("tags")):
             continue
         if is_explicit_core(row.get("tags"), exempt=exempt_on):
-            out["exempt_held"] += 1     # 豁免：可以进建议，但班车不替主脑做主
+            out["exempt_held"] += 1
         nominated.append(key)
         relief += len(str(row.get("content") or ""))
         if not dry_run:
@@ -1183,7 +1141,7 @@ def _rule_core_stale_demote(storage: Any, t: Dict[str, Any], now: datetime, *,
     —— 一条常驻挂了很久、窗口内没人检索过，它占着的预算本身就是损耗，不需要等
     水位报警。豁免判据只有一条：`exempt_tag`（缺省 `core:permanent`，用户明说
     「这条永久常驻」）—— 本轨**不受** `demote_exempt.explicit_core` 豁免影响，
-    两套豁免口径互不覆盖（explicit_core 挡的是「班车替主脑做主」，exempt_tag
+    两套豁免口径互不覆盖（explicit_core 挡的是「班车替机器做主」，exempt_tag
     挡的是「用户点名保这条」）。
 
     两段式（同一张候选队列）：
@@ -1193,8 +1151,7 @@ def _rule_core_stale_demote(storage: Any, t: Dict[str, Any], now: datetime, *,
       （`_demote`：只摘 core 标不删行，`AUTO_DEMOTED_PREFIX` 日戳留痕）；
       false 只统计待退（pending），批不批仍在人手里。
     hits > 阈值 ⇒ 不提名、不摘标（冷回来了就继续留常驻；已提名的也不摘 ——
-    摘标留给人在审核页做，班车不替人翻案）。
-    """
+    摘标留给人在审核页做，班车不替人翻案）。"""
     cfg = t["demote_stale"]
     out: Dict[str, Any] = {"window_days": int(cfg["window_days"]),
                            "hit_threshold": int(cfg["hit_threshold"]),
@@ -1212,7 +1169,7 @@ def _rule_core_stale_demote(storage: Any, t: Dict[str, Any], now: datetime, *,
     rows_by_key = {str(r["key"]): r for r in rows}
     keys = [str(r["key"]) for r in rows]
     by_tag = {str(r["key"]): tag_list(r.get("tags")) for r in rows}
-    # 🔴 「时效」的第二个判据：**挂常驻满一个窗口**（age ≥ window_days）。
+# 「时效」的第二个判据：**挂常驻满一个窗口**（age ≥ window_days）。
     # 新入常驻的条目天然 0 命中，只看命中数会把刚上来的热条目当冷条提名
     # （信号轨用例种 `created=NOW` 的条目就是这么被打中的）—— 时效的含义是
     # 「挂了够久还没人用」，窗口从 `_row_time`（updated_at → created）起算。
@@ -1230,7 +1187,7 @@ def _rule_core_stale_demote(storage: Any, t: Dict[str, Any], now: datetime, *,
             if exempt_tag and exempt_tag in tags:
                 out["exempt"] += 1
                 continue
-            # 🔴 资格判据单点 `stale_eligible`（面板 `/api/v1/core/stale` 调同一份）：
+# 资格判据单点 `stale_eligible`（面板 `/api/v1/core/stale` 调同一份）：
             # 挂满窗口 + 未豁免 + 窗口命中≤阈值，三条全中才进本轨。达不到的
             # 一律**原样放着**（不提名也不摘标）——「到期 ≠ 该降」由这条闸负责：
             # 缓冲期满时若窗口内又热回来，这里就先出轨了，走不到降级分支。
@@ -1281,11 +1238,10 @@ def _rule_core_stale_demote(storage: Any, t: Dict[str, Any], now: datetime, *,
 def budget_total_of(config: Optional[Dict[str, Any]]) -> int:
     """注入预算字符数（`retrieval.core_char_budget`）。
 
-    🔴 口径与 provider 的 `_core_budget()` **同一个键**：调用方
+     口径与 provider 的 `_core_budget()` **同一个键**：调用方
     （`scripts/tiering_cron.py`）把整份 config.json **读一次**传进来，
     预算与 provider 读的是同一个文件里的同一个值 —— 口径仍只有一份，
-    不在这里另存一份常量。键缺失 / 非法 ⇒ 回落 60000（与 provider 同款兜底）。
-    """
+    不在这里另存一份常量。键缺失 / 非法 ⇒ 回落 60000（与 provider 同款兜底）。"""
     raw = (config or {}).get("retrieval", {}) if isinstance(config, dict) else {}
     value = (raw or {}).get("core_char_budget") if isinstance(raw, dict) else None
     if isinstance(value, bool) or not isinstance(value, (int, str)):

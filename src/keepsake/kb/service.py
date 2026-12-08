@@ -5,16 +5,15 @@
 `kb_remove`，代理用的那一面）**共用**的那一份：连接、探列、写事务、切块、
 归属、可见性、删除判据，全在这里或 `keepsake.kb.ingest`（写判据的唯一来源）。
 
-🔴 **这一层不 import fastapi**：MCP 服务只依赖 `mcp` + 存储后端，控制台的
+**这一层不 import fastapi**：MCP 服务只依赖 `mcp` + 存储后端，控制台的
 fastapi 是**可选依赖**（`pyproject.toml` 里没有它）—— 代理侧的知识库工具
 不能因为「这台机器没装控制台」就整个 import 失败。所以错误类型是本模块的
 `KbError`（code + 人话 + 状态码），控制台在 `api/app.py` 里把它转成与
 `HTTPException` **逐字同形**的 JSON，MCP 工具面把它转成 `ToolError`。
 ⇒ 代理看到的与人在控制台看到的是同一件事。
 
-🔴 **归属与可见性用治理面那一把尺子**（`keepsake.govern.visibility`）：
+**归属与可见性用治理面那一把尺子**（`keepsake.govern.visibility`）：
 `visible_agent_ids`（看得见谁的） / `can_remove_fragment`（能删谁的）——
-不在这儿另发明一套。🔴 **kb 旗分旗**（2026-11 ks_share_kb）：知识库面读
 `share_kb` 那一列（与记忆面的 `share_memory` **解耦**），**结构同尺**；
 记忆面一个字节都不改（口径共用 ≠ 改记忆面）。
 
@@ -25,8 +24,7 @@ fastapi 是**可选依赖**（`pyproject.toml` 里没有它）—— 代理侧�
 2. **列名不写死**：表结构在知识库 PG 里，不在本仓库 ⇒ 启动后按
    `information_schema` 探一次真实列名再拼查询，标识符过白名单正则。
 3. **老库缺列 ⇒ 降级或人话报错，绝不裸崩**：读路径降级（缺列 = 没有这根列的
-   语义），写路径给带迁移 SQL 的人话错误。
-"""
+   语义），写路径给带迁移 SQL 的人话错误。"""
 
 from __future__ import annotations
 
@@ -68,8 +66,7 @@ class KbError(Exception):
 
     控制台路由把它转成 `{"detail": {"error": code, "message": message}}`
     （`api/app.py` 的异常处理器），MCP 工具面把它转成 `ToolError`（只带人话）。
-    🔴 message 里**不许**出现连接串 / 口令 / 完整凭据。
-    """
+     message 里**不许**出现连接串 / 口令 / 完整凭据。"""
 
     def __init__(self, code: str, message: str, status: int = 500) -> None:
         super().__init__(message)
@@ -89,10 +86,8 @@ _CAND_ID = ("id", "chunk_id", "key", "uuid")
 _CAND_DOC = ("doc_id", "document_id", "doc", "knowledge_id")
 _CAND_TITLE = ("title", "name", "doc_title", "document_title")
 _CAND_TSV = ("content_tsv", "tsv", "search_vector", "content_vector_ts")
-#: 分词对齐列（chunks.text_seg，2026-12 kb_seg_recall_fix）。**可选探测**：
 #: 老库未迁移时探不到 ⇒ 查询侧退回旧 `tsv`/ILIKE 路径（fail-open）。
 _CAND_TSV_SEG = (ingest.TEXT_SEG_COLUMN,)
-#: 语义向量列（chunks.embedding，2026-12 kb_embedding_hybrid）。**可选探测**：
 #: 老库未迁移时探不到 ⇒ 语义路整个放弃、行为与改前一字不差（fail-open）。
 _CAND_EMB = (ingest.KB_EMBEDDING_COLUMN,)
 
@@ -126,13 +121,12 @@ SOURCE_TYPE_RE = _IDENT_RE
 
 #: **代理写入**允许的来源类型（`store_document` 的白名单）。
 #:
-#: 🔴 `skill` / `skill_hk` **不在里面**：那是夜间灌入器的地盘（代理写进去的文档
+#:  `skill` / `skill_hk` **不在里面**：那是夜间灌入器的地盘（代理写进去的文档
 #: 会被死文档清理扫掉，等于凭空丢数据）。`agent` = 代理域（默认）；`manual` =
 #: 控制台手建域（代理写进去的，控制台也能改删 —— 那是管理员的地盘，允许）。
 AGENT_WRITABLE_SOURCE_TYPES = ("agent", "manual")
 
 #: 老库未迁移各列时的修复 SQL —— **报给人看的，不自己跑**
-#: （生产迁移由主脑执行；代码擅自 ALTER 生产表不是本项目的活）。
 _CTYPE_MIGRATION_HINT = (
     "ALTER TABLE documents ADD COLUMN IF NOT EXISTS content_type text NOT NULL DEFAULT 'note'; "
     "UPDATE documents SET content_type='skill' WHERE source_type IN ('skill','skill_hk'); "
@@ -183,13 +177,12 @@ def _dsn() -> str:
 def _pg() -> Tuple[Any, Any]:
     """返回 (驱动模块, 行工厂)。psycopg2 优先，退 psycopg3 —— 两版 API 基本同构。
 
-    🔴 **两版都要求显式 `import` 子模块**：`import psycopg2` 不会加载
+     **两版都要求显式 `import` 子模块**：`import psycopg2` 不会加载
     `psycopg2.extras`，直接取 `.RealDictCursor` 会裸炸
     `AttributeError: module 'psycopg2' has no attribute 'extras'`；
     psycopg3 同理（`psycopg.rows.dict_row`）。所以下面两行 import 都必须写。
     子模块缺失按「这版驱动不可用」处理（`AttributeError` 一起兜住），
-    退另一版；两版都不可用 ⇒ 结构化 500 `kb_no_driver`，绝不漏裸 AttributeError。
-    """
+    退另一版；两版都不可用 ⇒ 结构化 500 `kb_no_driver`，绝不漏裸 AttributeError。"""
     try:
         import psycopg2                      # noqa: PLC0415 —— 延迟导入：没装也不影响非 KB 接口
         import psycopg2.extras               # noqa: PLC0415,F401 —— 行工厂在这个子模块里
@@ -217,10 +210,9 @@ def _connect_kwargs(pg: Any, row_factory: Any) -> Dict[str, Any]:
     * psycopg3：`row_factory=dict_row` —— 传 `cursor_factory` 会得到
       `row_factory() got an unexpected keyword argument 'row_factory'`（500）。
 
-    🔴 **按模块名分流，不按签名猜**：两个驱动的 `connect()` 签名里两个参数都有，
+     **按模块名分流，不按签名猜**：两个驱动的 `connect()` 签名里两个参数都有，
     猜不出来；而假驱动（测试里塞进 `sys.modules` 的）没有 `__name__` ⇒ 走
-    psycopg2 老口径，88/91 上的既有假驱动测试零改动。
-    """
+    psycopg2 老口径，88/91 上的既有假驱动测试零改动。"""
     if getattr(pg, "__name__", "") == "psycopg":
         return {"row_factory": row_factory}
     return {"cursor_factory": row_factory}
@@ -229,11 +221,10 @@ def _connect_kwargs(pg: Any, row_factory: Any) -> Dict[str, Any]:
 def connect() -> Any:
     """打开只读连接（上下文管理器）。
 
-    🔴 **判断顺序硬约束**：先 `_dsn()` 判未配置，再 `_pg()` 载驱动。
+     **判断顺序硬约束**：先 `_dsn()` 判未配置，再 `_pg()` 载驱动。
     顺序反了的话，未配置 DSN 会被「驱动没装/不完整」盖住，客户端拿到的是
     `kb_no_driver` 而不是 `kb_unconfigured`，定位不了真因。所有取数都走这里，
-    顺序只此一处，不再散落在各接口里。
-    """
+    顺序只此一处，不再散落在各接口里。"""
     dsn = _dsn()
     pg, row_factory = _pg()
     return pg.connect(dsn, connect_timeout=5, **_connect_kwargs(pg, row_factory))
@@ -276,7 +267,7 @@ def table_columns(schema: str, tables: Sequence[str]) -> Dict[str, set]:
     with connect() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                # 🔴 显式 cast 到 text[]：ANY 的元素类型 PG 没法从上下文推断，
+# 显式 cast 到 text[]：ANY 的元素类型 PG 没法从上下文推断，
                 # 驱动会替我们选 —— psycopg2 把 str 列表适配成 text[]，
                 # `sql_identifier = text` 无操作符 ⇒ 探列直接 500。
                 "SELECT table_name, column_name FROM information_schema.columns "
@@ -311,13 +302,12 @@ def write_names(schema: str) -> Dict[str, str]:
     写路径**没有降级余地**：缺哪根列都报 `kb_schema_unknown`，
     不许「这根列探不到就少写一个字段」—— 那会静默丢内容还报成功。
 
-    🆕 `ctype`（content_type）与 `tags`（自由标签）是**仅有的两个例外：探不到就给
+     `ctype`（content_type）与 `tags`（自由标签）是**仅有的两个例外：探不到就给
     空串**。老库未迁移时，不写这两样的端点（导出、真删）仍能跑；真要写类型的/
     标签的端点由调用方给出**人话错误**（提示跑迁移）。
 
-    🆕 `agent`（归属列）同样**探不到就给空串**：老库未迁移 ⇒ 全库无主（读路径
-    照旧），真要写归属的路径（代理存文档）由调用方给出带迁移 SQL 的人话错误。
-    """
+     `agent`（归属列）同样**探不到就给空串**：老库未迁移 ⇒ 全库无主（读路径
+    照旧），真要写归属的路径（代理存文档）由调用方给出带迁移 SQL 的人话错误。"""
     tabs = table_columns(schema, (config.KB_TABLE_DOCUMENTS, config.KB_TABLE_CHUNKS))
     gone = missing(tabs)
     if gone:
@@ -386,13 +376,12 @@ def _now_iso() -> str:
 
 
 # --------------------------------------------------------------------------
-# 语义路共用件（2026-12 kb_embedding_hybrid）：embedder 取用 + RRF 纯函数
 # --------------------------------------------------------------------------
 
 def kb_embedder() -> Any:
     """KB 写/查两路共用的 embedder —— **storage 侧已建的同一个实例**。
 
-    🔴 **禁止新造 embedder / 禁止第二份 build 逻辑**：embedder 的构造只有一处
+     **禁止新造 embedder / 禁止第二份 build 逻辑**：embedder 的构造只有一处
     （`core.factory._build_embedder`），storage 单例持有它（`api.deps.get_storage`
     → `PgStorage._embedder` / `SqliteStorage._embedder`，同一份实例）。这里只从
     既有实例上**取**（属性名按持有形状探，不 new、不再读一遍 config 重建）——
@@ -400,8 +389,7 @@ def kb_embedder() -> Any:
 
     拿不到的形状（MCP 直连不装控制台 deps、storage 未初始化、embedder 段没配、
     `_registered=False` 即维度哨兵 0）⇒ None ⇒ KB 写路径不写向量、查询路纯词法
-    （= 改前行为，fail-open，绝不抛）。
-    """
+    （= 改前行为，fail-open，绝不抛）。"""
     try:
         from keepsake.api.deps import get_storage       # noqa: PLC0415 — 延迟导入：
         # 控制台 fastapi 是可选依赖（见模块 docstring），MCP 直连时取不到就 None
@@ -420,7 +408,7 @@ def kb_embedder() -> Any:
 
 def rrf_fuse(seg_items: List[Dict[str, Any]], knn_items: List[Dict[str, Any]],
              k: int = 60, limit: int = 10) -> List[Dict[str, Any]]:
-    """RRF 融合 —— 🔴 **纯函数**：不碰库、不碰 config，任何环境可单测。
+    """RRF 融合 ——  **纯函数**：不碰库、不碰 config，任何环境可单测。
 
     score(chunk) = Σ 1/(k + 该路排名)，k=60（业界常用值，与记忆侧
     `core.shared.rrf_fuse` 同 k 不同键 —— 记忆侧按 content 去重，KB 的天然
@@ -434,8 +422,7 @@ def rrf_fuse(seg_items: List[Dict[str, Any]], knn_items: List[Dict[str, Any]],
 
     与记忆侧那台 RRF **不共用**：那边耦合 `storage._final_limit` 与 content 去重键，
     KB 的身份键/limit 语义都不同，硬套一个函数会互迁出双份语义（本函数保持无状态，
-    记忆侧的成熟口径以注释对照，不再抄第二个 storage 耦合进来）。
-    """
+    记忆侧的成熟口径以注释对照，不再抄第二个 storage 耦合进来）。"""
     scores: Dict[str, float] = {}
     items: Dict[str, Dict[str, Any]] = {}
     for rank, row in enumerate(seg_items, 1):
@@ -458,7 +445,6 @@ def rrf_fuse(seg_items: List[Dict[str, Any]], knn_items: List[Dict[str, Any]],
 
 
 # --------------------------------------------------------------------------
-# 重排层（2026-12 kb_rerank）：融合后接 rerank —— 🔴 全链 fail-open
 # --------------------------------------------------------------------------
 
 #: KB 检索重排的送排上限：融合候选取前 30 条（KNN 路的 LIMIT 30 同源同一份
@@ -474,10 +460,9 @@ def _kb_reranker() -> Any:
     不需要第三个单例缓存。缺节 / 读不到 / 构造失败 ⇒ None ⇒ 重排层整个不存在
     （= 改前行为，与 embedder 红线同口径：缺配置只降级、绝不打断检索）。
 
-    🔴 **模块级别名是测试接缝**：monkeypatch `kb_service._kb_reranker`
+     **模块级别名是测试接缝**：monkeypatch `kb_service._kb_reranker`
     即可注入假 reranker，不用动 `search_documents` 签名（`_connect` 别名
-    同款纪律）。
-    """
+    同款纪律）。"""
     try:
         from keepsake.core.factory import load_config   # noqa: PLC0415 — 延迟导入
         return reranker_from_config(load_config())
@@ -531,7 +516,7 @@ def _apply_rerank(query: str, items: List[Dict[str, Any]], *,
     if not pairs:
         # None / 空回包：原序不动（rerank 一次 WARN 的纪律在 reranker 内部）
         return {"mode": mode, "items": _cap(items)}
-    # 🔴 排序判据落在这里，不依赖上游：/rerank 协议只约定 results[{index,
+# 排序判据落在这里，不依赖上游：/rerank 协议只约定 results[{index,
     # relevance_score}]，**不约定回包有序**（core.reranker 现在自己排了，
     # 但 _apply_rerank 是服务层契约，换任何 Reranker 实现都必须成立）。
     pairs = sorted(pairs, key=lambda p: (-float(p[1]), int(p[0])))
@@ -568,8 +553,7 @@ def clean_tags(raw: Any) -> List[str]:
     5. 去重**保序**（先出现的赢 ⇒ 卡片上的顺序与用户输入一致，可预期）；
     6. 去重后 > `TAG_MAX_ITEMS` 项 ⇒ 拒（`too_many_tags`）。
 
-    🟡 **长度按字符数**（中文按字算，不是字节）：限的是「chip 行看不看得下」。
-    """
+     **长度按字符数**（中文按字算，不是字节）：限的是「chip 行看不看得下」。"""
     if raw is None:
         return []
     if not isinstance(raw, (list, tuple)):
@@ -607,14 +591,13 @@ def visible_scope(caller_agent_id: str, registry: Any, *,
     判据只有一份：`govern.visibility.visible_agent_ids` —— **kb 旗分旗，结构同尺**：
     非 primary = {自己} ∪ {`share_kb=1` 的已批准代理}；primary = 全量。
 
-    🔴 知识库面读**自己那一列**（`share_kb`），与记忆面（`share_memory`）
+     知识库面读**自己那一列**（`share_kb`），与记忆面（`share_memory`）
     **解耦**：开记忆共享**不会**让知识库文档外露，反之亦然。
     记忆面的可见性一个字都没改（那边缺省仍是 `share_memory`）。
 
     **无主文档（`agent_id IS NULL`）人人可见**（收紧前的公共数据，历史 1844 篇
     全是无主）：这条由调用方的 SQL 谓词补上（`agent_id IS NULL OR ...`），
-    与记忆侧「无归属的条目人人可见」同一条纪律。
-    """
+    与记忆侧「无归属的条目人人可见」同一条纪律。"""
     ids = visible_agent_ids(caller_agent_id, registry, is_primary=is_primary,
                             flag=SHARE_KB_COLUMN)
     return sorted(ids) if ids is not None else None
@@ -643,13 +626,11 @@ def store_document(*, title: str, content: str, tags: Sequence[str] = (),
                    is_primary: bool = False) -> Dict[str, Any]:
     """存一篇文档（**走既有 ingest 管线**：切块 / 幂等 / 审核 status 链全不变）。
 
-    * **归属** = `agent_id`（凭据反查的调用方；primary 也打 —— 主脑写的归主脑）；
     * **审核链不变**：非 primary ⇒ `pending`（**不切块**，正文存 `review_meta.body`，
       等控制台批准时才切）；primary ⇒ `effective`（直进，与站内手建同款）；
     * **键带归属**（`ingest.agent_source_key`）：两个代理存同一篇内容不撞行
       （`(source_type, source_key)` 是唯一约束，撞了就是「后写的覆盖先写的，
-      归属还被改掉」——最难查的一类坏）。
-    """
+      归属还被改掉」——最难查的一类坏）。"""
     title = str(title or "").strip()
     content = str(content or "").strip()
     if not title or not content:
@@ -659,7 +640,7 @@ def store_document(*, title: str, content: str, tags: Sequence[str] = (),
         raise KbError("bad_source_type",
                       f"source_type 只能是标识符（小写字母/数字/下划线）：{source_type}", 400)
     if st not in AGENT_WRITABLE_SOURCE_TYPES:
-        # 🔴 灌入器的地盘（skill / skill_hk）**代理不许写**：写进去的文档会被
+# 灌入器的地盘（skill / skill_hk）**代理不许写**：写进去的文档会被
         # 死文档清理扫掉（等于凭空丢数据），还会搅乱灌入器的 live 集。
         raise KbError("bad_source_type",
                       f"source_type 只能是：{', '.join(AGENT_WRITABLE_SOURCE_TYPES)}；"
@@ -689,16 +670,16 @@ def store_document(*, title: str, content: str, tags: Sequence[str] = (),
                 text=content, names=names,
                 content_hash=ingest.content_hash(title, content),
                 content_type=ingest.DEFAULT_CONTENT_TYPE, tags=clean,
-                # 🔴 待审时**不切块**（chunk=False）：正文改存 review_meta.body，
+# 待审时**不切块**（chunk=False）：正文改存 review_meta.body，
                 # 等批准时才 replace_chunks —— 未审正文不进检索索引。
                 status=ingest.STATUS_PENDING if pending else None,
                 chunk=not pending,
                 agent_id=agent_id or None,
-                # 🆕 语义向量：embedder 可用 + names 探到 chunk_emb 列 ⇒ 同事务写
+# 语义向量：embedder 可用 + names 探到 chunk_emb 列 ⇒ 同事务写
                 # embedding（replace_chunks 内部单块失败不阻断入库）；否则与改前
                 # 一字不差（列清单/事务形状零变化）。
                 embedder=kb_embedder() if names.get("chunk_emb") else None,
-                # 🆕 修订审计操作者：代理面 = 调用方归属；夜间灌入器（agent_id 空）
+# 修订审计操作者：代理面 = 调用方归属；夜间灌入器（agent_id 空）
                 # 记 source_type（= skill/skill_hk，看得出是哪个域灌的）。
                 revision_by=agent_id or st)
             # `unchanged` = 同键同 hash，一行都没动 ⇒ 不许往已生效那篇的
@@ -725,21 +706,19 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
     * `agent_scope=None` ⇒ 不过滤（primary / 控制台 / 老库没有归属列）；
     * 否则只回 `agent_id IS NULL`（无主老文档）或 `agent_id ∈ scope` 的文档。
 
-    🔴 **待审 / 已驳回的文档检索一律不可见**（`status='effective'` 谓词）——
+     **待审 / 已驳回的文档检索一律不可见**（`status='effective'` 谓词）——
     与控制台检索同一口径（pending 阶段压根没切块，这里仍要带上谓词：防的是
     「批准前的行被人绕过写面塞了块」与已驳回行残留的旧块）。
     老库没有 status 列 ⇒ 不加这个谓词（存量行照常可检索，与迁移前一字不差）。
 
-    🆕 分词查询路（2026-12 kb_seg_recall_fix，`mode="seg"`）：探到 chunks 的
     分词对齐列（`text_seg` ⇒ 生成列 `tsv_seg`）时优先走 —— 查询词先过
     `query_lexemes(tsv_lexemes(q))`（与记忆侧**逐字同口径**的单源），再拼
     `to_tsquery('simple', '词元' | …)` 召回 + `ts_rank` 排序；多词 AND（每个
     分词都要命中）由同列上的 AND 式 tsquery 复核闸补齐。
-    🔴 **fail-open**：分词列不存在（老库未迁移）**或**查询词归一后为空 ⇒
+     **fail-open**：分词列不存在（老库未迁移）**或**查询词归一后为空 ⇒
     退回旧 `tsv`/ILIKE 路径 —— 行为一字不变（旧 `tsv` 列原样保留当 fallback，
     迁移 SQL 不回灌不删它）。
 
-    🆕 hybrid 语义路（2026-12 kb_embedding_hybrid，`mode="hybrid"`）：**三个
     条件全满足**才走 —— 分词列在 ∧ embedder 可用（`kb_embedder()`）∧ chunks
     有 embedding 列（且 config `retrieval.kb_hybrid` 未显式关掉，缺省 true）。
     两路各取 top30，RRF（k=60，`rrf_fuse` 纯函数）融合后取 limit：
@@ -747,12 +726,11 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
     * **seg 路** = 现逻辑原样（`ORDER BY score DESC LIMIT 30`）；
     * **KNN 路** = `ORDER BY c.embedding <=> %s::vector LIMIT 30`（查询向量 =
       `embedder.get_embedding(q)`；返回 None ⇒ 整路放弃退回 seg）；
-    * 🔴 **谓词拆两束（r3）**：`q_where`（分词 tsquery / 多词 AND 复核）只进
+    *  **谓词拆两束（r3）**：`q_where`（分词 tsquery / 多词 AND 复核）只进
       seg 主查询；`g_where`（status 过滤 + agent_scope 可见性）**两路都必须带**
       —— KNN 路漏了 status 就是 pending 文档泄题；KNN 路**不带查询谓词**（带了
       就被词法预过滤成 0 行，语义召回失效）；
-    * 任一条件不满足 ⇒ 行为与改前**一字不差**（seg/tsvector/ilike 三态原样）。
-    """
+    * 任一条件不满足 ⇒ 行为与改前**一字不差**（seg/tsvector/ilike 三态原样）。"""
     q = str(query or "").strip()
     if not q:
         raise KbError("empty_query", "检索词不能为空", 400)
@@ -788,7 +766,7 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
     # 老库没有 tags 列 ⇒ 投影**空数组**（不是 NULL、不是缺键）
     select_tags = f"COALESCE(d.{d_tags}, '{{}}'::text[])" if d_tags else "'{}'::text[]"
     # 来源路径列（chunks.source_path，v3 起每块落 source_key —— 溯源断点收口）。
-    # 🔴 可选探测（同 chunk_text 探列纪律）：老库无此列 ⇒ 投影空串，不崩不缺键。
+# 可选探测（同 chunk_text 探列纪律）：老库无此列 ⇒ 投影空串，不崩不缺键。
     c_path = next((ident(c) for c in _CAND_SRC_PATH if c in chunks), None)
     select_path = f"COALESCE(c.{c_path}, '')" if c_path else "''"
     d_status = next((ident(c) for c in _CAND_STATUS if c in docs), None)
@@ -805,21 +783,20 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
         seg_lex = []
 
     if c_seg and seg_lex:
-        # ---- 分词查询路（新，2026-12 kb_seg_recall_fix）----
         # 列名不另写死：分词列探到的是 `text_seg`，其生成列就是 `tsv` 前缀 +
         # `_seg` 后缀（`text_seg` → `tsv_seg`）—— 两根列在迁移 SQL 里一对一配套
         # （docs/sql/20261204_kb_text_seg.sql）；上面已验过生成列真在探到的列集里。
         tsv_seg = "tsv" + c_seg[-4:]
         # 每个词元单引号引用（词内含 : ' 也不破语法；' 靠写两遍转义），
         # OR 召回 + ts_rank 排序（**同一个** to_tsquery：召回与打分同口径）。
-        # 🔴 q_where/q_params = 查询相关谓词束（r3 拆束）：只进 seg 主查询，
+# q_where/q_params = 查询相关谓词束（r3 拆束）：只进 seg 主查询，
         #    KNN 语义路不带（语义路必须能召回词法漏检的块）。
         tsquery = " | ".join("'" + lex.replace("'", "''") + "'" for lex in seg_lex)
         seg_tq = "to_tsquery('simple', %s)"
         mode, q_where, q_params = "seg", f"c.{tsv_seg} @@ {seg_tq}", [tsquery]
         rank = f"ts_rank(c.{tsv_seg}, {seg_tq})"
         rank_params = [tsquery]
-        # 🔴 多词 AND：OR 召回吃 GIN 索引，候选里却混着「只命中部分词元」的行
+# 多词 AND：OR 召回吃 GIN 索引，候选里却混着「只命中部分词元」的行
         #    ⇒ 收尾追加同一根列上的 AND 式 tsquery（`词元1 & 词元2 & …`，
         #    每个词元都要命中 —— 与「每个分词都要命中」同义；tsvector 对 tsvector
         #    的 `@>` 在 PG 里没有操作符，AND 复核就用 tsquery 的 & 组合）。
@@ -838,7 +815,6 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
         mode, q_where, q_params = "ilike", f"c.{c_text} ILIKE %s", [f"%{q}%"]
         rank, rank_params = "0.0::float8", []
 
-    # 🔴 **谓词拆两束**（2026-12 kb_embedding_hybrid r3，修「KNN 路被词法谓词
     # 预过滤成 0 行」——语义召回等于没上的设计级缺陷）：
     #   * `q_where / q_params` = **查询相关谓词**（分词 tsquery 及多词 AND 复核，
     #     或旧 tsv / ILIKE 匹配条件）—— **只进 seg 主查询**；
@@ -854,7 +830,7 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
         g_wheres.append(f"d.{d_status} = %s")
         g_params.append(ingest.STATUS_EFFECTIVE)
     if agent_scope is not None and d_agent:
-        # 🔴 可见性谓词：**无主人人可见** + 归属在可见集里的。
+# 可见性谓词：**无主人人可见** + 归属在可见集里的。
         # 「无主」= NULL **或空串**（空串 = 没人认领，与记忆侧「空归属 = 无归属」
         # 同一把尺子；判成「有主但没人叫那个名字」会把无主文档藏起来）。
         # 归属列不存在（老库未迁移）⇒ 全库无主 ⇒ 不过滤（与「无主=可见」同口径）。
@@ -862,19 +838,18 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
                         f"d.{d_agent} = ANY(%s::text[]))")
         g_params.append(list(agent_scope))
     g_where = " AND ".join(g_wheres)
-    # seg 主查询：WHERE = q_where AND g_where（🔴 查询谓词在前、守卫在后，params 同序）。
+# seg 主查询：WHERE = q_where AND g_where（ 查询谓词在前、守卫在后，params 同序）。
     where = f"{q_where} AND {g_where}" if g_where else q_where
     params = [*q_params, *g_params]
 
-    # KNN 路的占位符顺序（🔴 照 SQL 文本逐字对齐）：SELECT 投影
+# KNN 路的占位符顺序（ 照 SQL 文本逐字对齐）：SELECT 投影
     # `(c.{c_emb} <=> %s::vector) AS distance` 是第 1 个（位置在 WHERE **之前**），
     # WHERE 只放守卫束（status → 可见性，按 g_where 语序），ORDER BY 的
     # `%s::vector` 是最后 1 个 ⇒ knn_params = [向量字面量, *g_params, 向量字面量]
     # （同一个字面量传两份：首尾各一）。
-    # 🔴 送排候选池（kb_rerank_r3，修 F2）：hybrid 路的重排要从 30 条里挑，
+# 送排候选池（kb_rerank_r3，修 F2）：hybrid 路的重排要从 30 条里挑，
     # 融合前就不能先把池截到 limit。只对 page=1 的 hybrid 路扩容；seg/旧路
     # 与深翻页保持原分页口径（页间不重叠）。缺省 = limit（旧三态路）。
-    # 🔴 池判定后置于 q_vec（拿到查询向量才能断定 hybrid 路成立 = 任务书口径
     # 「knn_sql 非空」；但必须先于 knn_sql 拼装求值 —— f-string 求值顺序，
     # LIMIT {int(pool)} 写进 KNN SQL 文本，池后置即 NameError）。
     pool = int(limit)
@@ -886,7 +861,7 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
         if q_vec:
             if int(page) == 1:
                 pool = max(int(limit), MAX_RERANK_DOCS)
-            # 🔴 KNN 的 WHERE **只用守卫束 g_where**：语义路必须能召回词法漏检
+# KNN 的 WHERE **只用守卫束 g_where**：语义路必须能召回词法漏检
             # 的块（这正是 hybrid 的意义）；查询谓词是 seg 路的私产。
             g_clause = f" WHERE {g_where}" if g_where else ""
             knn_sql = (
@@ -910,14 +885,14 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
         f"{rank} AS score {joined} WHERE {where} "
         f"ORDER BY score DESC, chunk_id ASC LIMIT %s OFFSET %s"
     )
-    # 🔴 取数连接走 `connect()`（**模块属性查名访问**）：测试接缝靠
+# 取数连接走 `connect()`（**模块属性查名访问**）：测试接缝靠
     # monkeypatch.setattr(kb_service, "connect", ...) 生效 —— 别名 `_connect`
     # 在 import 时已绑定原函数对象，patch `connect` 不影响它（r3 修
     # test_kb_share_kb_scope 的 fake_kb 夹具被别名绕过的回归）。`_connect`
     # 别名保留：hybrid 执行级用例显式 patch 两个名字。
     with connect() as conn:
         with conn.cursor() as cur:
-            # 🔴 占位符顺序 = SQL 文本里的出现顺序：ts_rank(%s) 在 SELECT（第 1 个），
+# 占位符顺序 = SQL 文本里的出现顺序：ts_rank(%s) 在 SELECT（第 1 个），
             # WHERE 的 tsquery(%s) 与 status(%s) 在后 ⇒ 必须 **rank_params 在前**、
             # params 在后。批2 前两边都是同一个 q、顺序无所谓；批2 往 params 里追加了
             # status 值后，[*params, *rank_params] 会把 'effective' 喂给 tsquery、
@@ -928,7 +903,7 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
             knn_rows: List[Any] = []
             if knn_sql:
                 # KNN 路：knn_params = [向量字面量, *g_params(守卫), 向量字面量]
-                # —— 🔴 WHERE 只带守卫束（status/可见性两路同带，漏了就是 pending
+# ——  WHERE 只带守卫束（status/可见性两路同带，漏了就是 pending
                 # 泄题），不带查询谓词（语义路必须能召回词法漏检的块）。执行失败
                 # （老 pgvector / 维度漂移等）⇒ 整路放弃退回 seg，不阻断检索。
                 try:
@@ -954,9 +929,8 @@ def _row_out(r: Any, *, score_key: str) -> Dict[str, Any]:
 
     `score_key`：seg 路 = `score`（ts_rank），KNN 路 = `distance`（余弦距离，
     越小越近 —— 原样放进 `score` 字段仅作展示，排序判据是 RRF 名次分）。
-    🆕 `source_path`（溯源断点收口）：命中块的出处（建库时落的 source_key）；
-    老库无该列时投影空串（键恒在，取不到 = 没有出处语义，与 ctype/tags 同款降级）。
-    """
+     `source_path`（溯源断点收口）：命中块的出处（建库时落的 source_key）；
+    老库无该列时投影空串（键恒在，取不到 = 没有出处语义，与 ctype/tags 同款降级）。"""
     return {"chunk_id": str(r["chunk_id"]), "doc_id": str(r["doc_id"] or ""),
             "title": str(r["title"] or ""), "snippet": str(r["snippet"] or ""),
             "content_type": str(r.get("content_type") or ""),
@@ -968,9 +942,8 @@ def _row_out(r: Any, *, score_key: str) -> Dict[str, Any]:
 def _doc_int(raw: Any) -> int:
     """文档 id 必须是整数（PG 的 bigserial）—— 不是 ⇒ 报错，不进 SQL。
 
-    🔴 不做隐式转换：字符串 id 进 `= %s` 会变成 `bigint = text`（无操作符炸库）；
-    而「看起来能跑」的驱动适配差异更危险 —— 显式报错最省事。
-    """
+     不做隐式转换：字符串 id 进 `= %s` 会变成 `bigint = text`（无操作符炸库）；
+    而「看起来能跑」的驱动适配差异更危险 —— 显式报错最省事。"""
     try:
         return int(str(raw).strip())
     except (TypeError, ValueError):
@@ -981,11 +954,10 @@ def get_document(*, doc_id: Any,
                  agent_scope: Optional[Sequence[str]] = None) -> Optional[Dict[str, Any]]:
     """取一篇文档的详情（标题 + 全部切片正文 + 归属 + 状态）。
 
-    🔴 **不可见 ⇒ None**（not-found 语义：存在性本身也不许泄露，与 `memory_get`
+     **不可见 ⇒ None**（not-found 语义：存在性本身也不许泄露，与 `memory_get`
     同纪律 —— 未共享代理的条目按「不存在」回）。
 
-    返回的 `content` 是**全部切片正文按序拼起来**（正文只存在于切片里）。
-    """
+    返回的 `content` 是**全部切片正文按序拼起来**（正文只存在于切片里）。"""
     doc_id = _doc_int(doc_id)
     schema = ident(config.pg_schema())
     names = write_names(schema)
@@ -1008,20 +980,18 @@ def remove_document(*, doc_id: Any, confirm: bool, caller_agent_id: str,
                      agent_scope: Optional[Sequence[str]]) -> Dict[str, Any]:
     """删一篇文档（**真删**：chunks + documents，同一事务；删前备份全文）。
 
-    🔴 **删除口径比读更严**（与记忆同一把尺子，`govern.visibility.can_remove_fragment`）：
+     **删除口径比读更严**（与记忆同一把尺子，`govern.visibility.can_remove_fragment`）：
 
-    * **primary** ⇒ 全量可删（= 主脑现状逐字不变）；
     * **非 primary** ⇒ 只有**自己名下**的与**无主的老文档**可删；
       别人的 —— **含 `share_memory=1` 的共享代理的** —— 一律拒（**不回显任何
       正文**，只说「不是你的」）。
 
-    🔴 拒的文案**不区分「不存在」与「不是你的」**（与 `memory_remove` 同纪律）：
+     拒的文案**不区分「不存在」与「不是你的」**（与 `memory_remove` 同纪律）：
     存在性本身也不许泄露。
 
-    🔴 **灌入器维护的文档（skill / skill_hk）代理不许删**：那是夜间灌入器的
+     **灌入器维护的文档（skill / skill_hk）代理不许删**：那是夜间灌入器的
     地盘（改了当晚就被覆盖、被删的文档也会被清理扫掉）—— 与控制台的
-    `kb_doc_immutable` 同一口径。
-    """
+    `kb_doc_immutable` 同一口径。"""
     if not confirm:
         raise KbError("confirm_required",
                       "删除需要显式确认：确认后请重新调用 kb_remove(id=..., confirm=True)", 400)
@@ -1045,14 +1015,14 @@ def remove_document(*, doc_id: Any, confirm: bool, caller_agent_id: str,
                 raise KbError("kb_doc_immutable",
                               f"这篇由夜间灌入器维护（source_type={doc.get('source_type')}），"
                               f"代理不许删：{doc_id}", 409)
-            # 🔴 与控制台真删同款：只对**已生效**的文档开放（待审/已驳回归审核
+# 与控制台真删同款：只对**已生效**的文档开放（待审/已驳回归审核
             # 面板管；正文还在 review_meta 里，从这里删就是绕过审核动作）。
             st = str(doc.get("status") or ingest.STATUS_EFFECTIVE)
             if st != ingest.STATUS_EFFECTIVE:
                 raise KbError("kb_doc_not_effective",
                               f"知识库文档还在审核队列里（status={st}），"
                               f"删请到待审面板批准或驳回：{doc_id}", 409)
-            # 🔴 删前备份全文与全部切片（备份写不成功 ⇒ 一行都不删）
+# 删前备份全文与全部切片（备份写不成功 ⇒ 一行都不删）
             snapshot = {"document": dict(doc),
                         "chunks": ingest.document_chunks(cur, schema, doc_id, names=names)}
             backup = audit.backup_document(doc_id, snapshot)

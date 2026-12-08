@@ -1,6 +1,6 @@
 """控制台（只读）运行配置 —— 全部来自环境变量或文件，**零硬编码密钥**。
 
-本单（keepsake_p1_console_ro_v1）后端严格只读：只挂 GET 路由，
+本模块后端严格只读：只挂 GET 路由，
 所有凭据靠环境变量注入，代码里不出现任何 token / 连接串 / 口令字面量。
 
 取值优先级：**环境变量 > 文件 > 既有 keepsake 默认值**。
@@ -47,13 +47,11 @@ REMEMBER_SESSION_TTL = 30 * 86400
 STORAGE_CONFIG_ENV = "KEEPSAKE_CONFIG"
 
 # --------------------------------------------------------------------------
-# 记忆契约 v2（演化链 + 适用条件，2026-10）
 # --------------------------------------------------------------------------
 # ks_fragment 的四根新列：is_latest / supersedes / supersede_reason / applicability。
 # 这里是**给人看的修复文案**，与 `keepsake.storage_shared.CONTRACT_V2_MIGRATION_HINT`
 # 同一份内容（两处各有一份是因为控制台与存储层各自可能先失败；文案一字不差，
 # 改一处必须改另一处）。**代码不擅自 ALTER 生产表** —— 迁移脚本落在
-# `docs/sql/20261018_contract_v2.sql`，由主脑执行。
 CONTRACT_V2_MIGRATION_HINT = (
     "ALTER TABLE ks_fragment ADD COLUMN IF NOT EXISTS is_latest text NOT NULL DEFAULT '1'; "
     "ALTER TABLE ks_fragment ADD COLUMN IF NOT EXISTS supersedes text NOT NULL DEFAULT ''; "
@@ -67,22 +65,18 @@ APPLICABILITY_LABEL = "[适用条件]"
 #: 知识库 PG 连接串 —— **只从环境读**，代码里绝不出现连接串与口令
 PG_DSN_ENV = "KEEPSAKE_PG_DSN"
 
-#: cron jobs.json 路径（任务书给的是 /root/.hermes/cron/jobs.json；
 #: 这里按既有 provider 的 `~/.hermes/cron` 口径取，env 可改）
 CRON_JOBS_ENV = "KEEPSAKE_CRON_JOBS"
 DEFAULT_CRON_JOBS = str(Path.home() / ".hermes" / "cron" / "jobs.json")
 
-#: 知识库 schema（表名固定为 skill_documents/documents/chunks —— 任务书口径）
 PG_SCHEMA_ENV = "KEEPSAKE_PG_SCHEMA"
 DEFAULT_PG_SCHEMA = "public"
 
-#: 知识库三表名（任务书给定）
 KB_TABLE_SKILL_DOCS = "skill_docs"
 KB_TABLE_DOCUMENTS = "documents"
 KB_TABLE_CHUNKS = "chunks"
 
 # --------------------------------------------------------------------------
-# nudge 跨进程投递（2026-10 ks_nudge_xproc）
 # --------------------------------------------------------------------------
 
 #: nudge 投递端点（配置项 `nudge.publish_endpoint`）—— env 覆盖用。
@@ -123,9 +117,8 @@ def console_token() -> str:
     两处都没有 ⇒ 返回空串（调用方按「未配置」拒绝一切 /api/* 请求，
     401 而不是放行 —— 配置缺失绝不能退化成无认证）。
 
-    🔴 本函数**只把 token 交给比较方**，任何返回体 / 日志 / 异常消息里
-    都不许出现 token 本身。
-    """
+     本函数**只把 token 交给比较方**，任何返回体 / 日志 / 异常消息里
+    都不许出现 token 本身。"""
     tok = _env(TOKEN_ENV)
     if tok:
         return tok
@@ -189,9 +182,8 @@ def nudge_publish_endpoint() -> str:
     取值优先级：env `KEEPSAKE_NUDGE_PUBLISH_ENDPOINT` → `config.json` 的
     `nudge.publish_endpoint` → 缺省 `http://127.0.0.1:8210/internal/publish`。
 
-    🔴 端点**不可达**时控制台如实回报 `publish_endpoint_unavailable`，
-    不谎报已送达（见 `api/routers/messages.py`）。
-    """
+     端点**不可达**时控制台如实回报 `publish_endpoint_unavailable`，
+    不谎报已送达（见 `api/routers/messages.py`）。"""
     env = _env(NUDGE_PUBLISH_ENDPOINT_ENV)
     if env:
         return env

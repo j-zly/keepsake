@@ -1,11 +1,10 @@
-"""
-keepsake — Keepsake记忆系统 for Hermes Agent.
+"""keepsake — Keepsake记忆系统 for Hermes Agent.
 
 每次对话自动检索相关记忆注入上下文，支持：
-  - 🔍 向量搜索 — RediSearch KNN 语义检索
+  -  向量搜索 — RediSearch KNN 语义检索
   - ⏳ 时间衰减 — 新记忆权重高，旧记忆逐步降权
-  - 📝 自动写入 — memory(action='add') 操作自动存档完整内容
-  - 🏷️ 标签过滤 — 可选按标签范围搜索
+  -  自动写入 — memory(action='add') 操作自动存档完整内容
+  -  标签过滤 — 可选按标签范围搜索
 
 安装: pip install keepsake
 激活: config.yaml 中设置 memory.provider: keepsake
@@ -14,7 +13,6 @@ keepsake — Keepsake记忆系统 for Hermes Agent.
 配置文件: ~/.config/keepsake/config.json (或 KEEPSAKE_CONFIG 自定义路径)
 
 --------------------------------------------------------------------------
-分层（2026-10 keepsake_p0_layout_v1）
 --------------------------------------------------------------------------
 实现本体已按三层搬走，本文件**只做对外门面**：
 
@@ -32,8 +30,7 @@ keepsake — Keepsake记忆系统 for Hermes Agent.
 `keepsake._has_tag` 这些名字原封不动，而 monkeypatch("keepsake.X") 也仍然
 打在 provider 真正使用的那份 globals 上 —— 拷贝式 re-export 会让 patch 打空，
 那才是真正的行为变化。`__path__` 显式带过来、子包属性补挂、模块级 `__getattr__`
-兜住懒解析，子模块路径与搬家前一致。
-"""
+兜住懒解析，子模块路径与搬家前一致。"""
 
 from __future__ import annotations
 

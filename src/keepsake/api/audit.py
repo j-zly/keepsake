@@ -1,7 +1,7 @@
 """写操作的**自动备份**与**审计** —— 纯文件，不建表、不改 DB schema。
 
-任务书硬约束 3/4 的落地。两个根目录都可用环境变量改（测试与非 root 环境走
-临时目录；线上默认落在 `/root/.hermes/backup/` 下）：
+两个根目录都可用环境变量改（测试与非 root 环境走临时目录；
+线上默认落在 `/root/.hermes/backup/` 下）：
 
 * 备份 `CONSOLE_BACKUP_DIR` → `<root>/<YYYYMMDD>/`
     - 单条操作：`<key>.before.json`（改前整条 fragment 原文）
@@ -9,15 +9,14 @@
     - 合并/遗忘实跑：`merge.<ts>.dryrun.json` + `affected.<ts>.before.jsonl`
 * 审计 `CONSOLE_AUDIT_DIR` → `audit-YYYYMMDD.jsonl`，每次写追加一行
 
-🔴 **审计里不许出现 token / 连接串 / 口令**：`record()` 只接受动作名、
+**审计里不许出现 token / 连接串 / 口令**：`record()` 只接受动作名、
 目标 key、布尔结果与一段**由调用方自己写死的**简短理由，绝不转发异常消息
 （异常消息里可能有 DSN）。
 
-🔴 **审计失败 = fail-closed**：`record()` 的 I/O 异常直接往上抛，
+**审计失败 = fail-closed**：`record()` 的 I/O 异常直接往上抛，
 由全局异常处理器转 500 —— 写操作宁可不许做，也不许在没留痕的情况下做。
 调用方拿到的 `HTTPException`（400/404/409）不会因为审计写失败而变 500：
-那些分支先落审计再抛，审计本身抛出的异常由全局处理器兜住。
-"""
+那些分支先落审计再抛，审计本身抛出的异常由全局处理器兜住。"""
 
 from __future__ import annotations
 
@@ -30,7 +29,6 @@ from typing import Any, Dict, Iterable, Optional
 
 logger = logging.getLogger("keepsake.api.audit")
 
-#: 备份根目录（默认任务书给的口径）
 BACKUP_ROOT_ENV = "CONSOLE_BACKUP_DIR"
 DEFAULT_BACKUP_ROOT = "/root/.hermes/backup/console_ops"
 
@@ -77,12 +75,11 @@ def audit_file() -> Path:
 def precheck() -> None:
     """写操作前的**落盘自检**：确保这次操作留得下痕（建目录 + 以追加模式打开）。
 
-    🔴 这是 fail-closed 的落点：审计写不进去时**宁可不许写**，也不许先改完
+     这是 fail-closed 的落点：审计写不进去时**宁可不许写**，也不许先改完
     数据、再发现记不上账（那样调用方拿到 500、数据却已经变了 —— 「报失败」
     与「真没改」必须一致）。
 
-    只开不写，所以不产生空行；`record()` 照旧追加完整的一行 JSON。
-    """
+    只开不写，所以不产生空行；`record()` 照旧追加完整的一行 JSON。"""
     path = audit_file()
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8"):

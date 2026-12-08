@@ -1,7 +1,6 @@
-"""
-SQLite 存储后端 — keepsake 第三个存储实现（批 1：读写原语 + schema 自愈；批 2：检索）。
+"""SQLite 存储后端 — keepsake 第三个存储实现（批 1：读写原语 + schema 自愈；批 2：检索）。
 
-🔴 **本批能力边界（务必先读）**
+**能力边界（务必先读）**
   已实现：health_check / ensure_index / close / store / get_fragment /
     get_fragments_batch / fragment_exists / touch_fragment / scan_fragment_keys /
     write_fragments_batch / update_fragment_fields / delete_fragments_batch /
@@ -33,12 +32,11 @@ SQLite 存储后端 — keepsake 第三个存储实现（批 1：读写原语 + 
   * 同一实例内所有语句走一把 `RLock`：`check_same_thread=False` 的连接对象
     本身不是线程安全的，Python 侧必须自己串行化。写事务是**整个事务体**都在锁内
     （BEGIN → 语句 → COMMIT，见 `_write`），不是只锁 BEGIN 那一步。
-    ponytail: 进程内读写互斥（粗粒度）。跨进程读仍是并发的（WAL）。
     升级路径：读路径另开一条只读连接（`file:...?mode=ro`），不共用这把锁。
 
 ## schema 自愈（批 1 的重点）
   1. **建表即包含全部列** ⇒ 空库首次 `ensure_index()` 一次成功。
-     （★ PG 踩过的坑：`CREATE TABLE` 与后续 `ALTER` 撞车 ⇒ 迁移段回滚 ⇒
+     （ PG 踩过的坑：`CREATE TABLE` 与后续 `ALTER` 撞车 ⇒ 迁移段回滚 ⇒
        `ensure_index` 返回 False ⇒ provider 起不来。这里从根上避开。）
   2. **先查后补**：`PRAGMA table_info` 核对，缺哪列才 `ALTER TABLE ADD COLUMN`
      （幂等；SQLite 的 ADD COLUMN 要求新列有默认值，本表所有列都带 DEFAULT）。
@@ -54,7 +52,6 @@ SQLite 存储后端 — keepsake 第三个存储实现（批 1：读写原语 + 
     hash                   → `store()` 落内容 hash（与 key 的哈希段同源）
     embed_bin              → `store()` 落 float32 blob（与 Redis 侧同一 struct.pack 格式）
     content_tsv            → 批 2：FTS5 的分词文本（jieba 切词后空格分隔）
-    attention_score        → 任务书要求的列集覆盖（本批无读取方，第 2/3 批用）
   二进制只走 BLOB 列（`embed_bin` / `embedding`），文本列一律 str —— 与
   `storage_pg._text_field` / `storage._decode_hash_value` 同一口径：
   **静默兜底解码把二进制毁成乱码，比报错更糟。**
@@ -62,7 +59,7 @@ SQLite 存储后端 — keepsake 第三个存储实现（批 1：读写原语 + 
 ## 批 2：检索（FTS5 + jieba + BM25 + 共用重排 + 辅助结构）
   * **分词在 Python 侧**（jieba），与 PG 同路：写库时切一次存进 `content_tsv`，
     查库时 FTS5 只在**空格分隔的 token 串**上匹配。
-    🔴 为什么不用 trigram 分词器：它有 3 字下限，「证书续签」里的「证书」这种
+     为什么不用 trigram 分词器：它有 3 字下限，「证书续签」里的「证书」这种
     2 字词查恒 0 —— 中文检索里 2 字词占大头，必须靠 jieba 预切 + 默认分词器。
   * **打分复用 PG 的同一个 `storage_pg.bm25_score`**（p2.1 起）：FTS5 只负责**召回**
     与候选窗口粗排（对应 PG 侧候选 CTE 里的 `ts_rank_cd`），最终相关性分在 Python 侧
@@ -77,18 +74,13 @@ SQLite 存储后端 — keepsake 第三个存储实现（批 1：读写原语 + 
     `search` 在向量路不可用时记 WARNING 后降级 BM25 单路并照常返回结果。
 
 ## 向量
-  **检索**本批不做（任务书明写）。但**写入已在**：`store()` 有 embedder 就落
   float32 blob（与 Redis/PG 同一 `struct.pack` 小端格式）—— 否则切到 sqlite 后端
   的历史记忆会全部无向量，回头得补一次全量 backfill。`embedding` 列与
   `sqlite-vec` 留到第 3 批（**可选懒加载**，不是硬依赖）。
 
-
-> **2026-11 校准**：Redis 后端已整体移除（2.0.0）。本文件里大量「与 Redis / PG 侧对齐 /
 > 同源 / 逐字一致」的行文是**设计出处记录**（列名、blob 布局、判据口径的历史来源），
 > 指向 1.1.x 的实现，不是现行后端清单 —— 现行后端只有 PG / SQLite，共用实现看
-> `core/shared.py` 与 `core/factory.py`。
-
-"""
+> `core/shared.py` 与 `core/factory.py`。"""
 
 from __future__ import annotations
 
@@ -167,11 +159,9 @@ from .shared import (
     stamp_owner_tag,
     tag_match_sql,
     visibility_filter_sql,
-    # 分词口径单源 + 确定性 tiebreaker（2026-10 ks_recall_v1，见 storage_shared 的说明）
     query_lexemes,
     tiebreak_by_key,
     tsv_lexemes,
-    # 检索面长度地板（2026-10 ks_lenfloor，见 storage_shared 的说明）
     DEFAULT_MAX_CONTENT_LEN,
     content_len_clause,
     resolve_max_content_len,
@@ -206,7 +196,7 @@ DEFAULT_SQLITE_PATH = str(Path.home() / ".keepsake" / "keepsake.db")
 # 并发写排队上限：busy_timeout 内等不到写锁就重试，重试用尽才抛错。
 BUSY_TIMEOUT_MS = 5000
 # 预算 = WRITE_RETRY_ATTEMPTS × busy_timeout + 退避总睡眠 ≈ 6×5s + 1.6~4.7s ≈ 34s。
-# ★ 为什么从 3 次提到 6 次：实测（tests 见 test_two_processes_concurrent_write_lose_nothing）
+#  为什么从 3 次提到 6 次：实测（tests 见 test_two_processes_concurrent_write_lose_nothing）
 #   两个进程抢**全新库**的建表锁时，慢的那方会在 3 次 ×(5s busy + 0.2/0.4/0.6s) ≈ 6.6s
 #   内抢不到锁 ⇒ `upsert_fragment` fail-open（只 warning、返回 False、不抛）
 #   ⇒ **进程退出码 0 且少行** —— 本项目最危险的「静默丢数据」形态，且跨环境偶发。
@@ -220,7 +210,6 @@ WRITE_RETRY_BACKOFF_S = 0.05
 SQL_PARAM_CHUNK = 400
 
 # 同义词发现的降噪黑名单 / 每词条上限 / 中文判据 / ASCII 短词判据：
-# 2026-10 起**定义搬到了 `storage_shared`**，与 PG 侧共用同一份对象（不是副本）。
 # 这里的三个名字是**别名**（不是复刻）：storage_shared 是唯一 `def`/`frozenset` 定义处，
 # 外部代码与既有测试仍可 `from keepsake.storage_sqlite import _DENOISE_STOPWORDS …`。
 # 判定逻辑本体见 storage_shared.discover_synonym_pairs / synonym_words。
@@ -242,7 +231,6 @@ _EXTRA_COLUMNS: Tuple[Tuple[str, str], ...] = (
     ("embed_bin", "BLOB"),
     ("embedding", "BLOB"),
 )
-# 🔴 `supersedes` **从 _EXTRA_COLUMNS 挪进 FRAGMENT_COLUMNS**（2026-10 契约 v2）：
 #    它不再是「本后端独有的附加列」，而是三后端同款的契约列 —— 留在 _EXTRA_COLUMNS
 #    会与 FRAGMENT_COLUMNS 里那根**重名**，`ALL_COLUMNS` 里出现两次 ⇒ 建表语句
 #    把同一根列定义两遍 ⇒ SQLite 直接报 duplicate column name。
@@ -260,7 +248,6 @@ _COLUMN_DDL: Dict[str, str] = {c: "TEXT NOT NULL DEFAULT ''"
 #: 还是链身」变成靠猜，而猜错的后果是刚写的记忆检索不出来。老行 ALTER 补列时
 #: SQLite 会用 DEFAULT 回填 ⇒ 存量行一律 '1'，迁移后检索面一字不变。
 _COLUMN_DDL["is_latest"] = "TEXT NOT NULL DEFAULT '1'"
-#: rev（2026-10 ks_memory_rev_cas）：乐观并发版本号，默认 '1' —— 存量行 ALTER
 #: 补列时 SQLite 用 DEFAULT 回填 ⇒ 一律 '1' ⇒ 迁移后行为与迁移前逐字一致。
 _COLUMN_DDL[REV_COLUMN] = "TEXT NOT NULL DEFAULT '1'"
 _COLUMN_DDL.update(dict(_EXTRA_COLUMNS))
@@ -347,7 +334,6 @@ _DDL_TABLES: Tuple[Tuple[str, str], ...] = (
     """),
     # 批 2：FTS5 虚表（与上表同源，ensure_index 的「先查后补」循环一并建）
     (FTS_TABLE, _CREATE_FTS),
-    # 2026-10 ks_hit_tracking：检索命中事件（纯追加，无外键 —— 碎片归档后事件仍在）。
     # ts 存 ISO 字符串（本库既有时间列都是 TEXT，如 ks_fragment.updated）：
     # 一律 `datetime.now(timezone.utc).isoformat()` ⇒ 同一 UTC 形态、字典序 == 时序，
     # 窗口比较（`ts >= ?`）与 PG 侧 timestamptz 的语义等价，且不用引依赖。
@@ -357,7 +343,6 @@ _DDL_TABLES: Tuple[Tuple[str, str], ...] = (
         ts  TEXT NOT NULL
     )
     """),
-    # 2026-10 ks_idem：写请求幂等键登记（治「超时后重试落第二条同题条目」）。
     # owner = 归属代理（本次实际打标的 agent:<id>）⇒ A 代理的键命中不了 B 的条目。
     # created 用 TEXT 固定宽度 ISO-8601 UTC（见 core/base.idem_now_iso）——
     # TTL 判定按字典序 == 时序，与 PG 侧同口径。
@@ -370,7 +355,6 @@ _DDL_TABLES: Tuple[Tuple[str, str], ...] = (
         PRIMARY KEY (owner, idem_key)
     )
     """),
-    # 2026-11 ks_tombstone：删除墓碑（删过可查证 + 复活 rev 接续）。
     # key 就是碎片的 key（内容哈希）⇒ 复活同正文时命中它，rev 从它接续。
     # agent_id = 被删那条的归属（写墓碑时用 govern.visibility.fragment_owner 解析）。
     ("ks_tombstone", """
@@ -381,12 +365,10 @@ _DDL_TABLES: Tuple[Tuple[str, str], ...] = (
         deleted_at TEXT NOT NULL DEFAULT ''
     )
     """),
-    # 2026-10 ks_agent_registry：代理注册表（身份 / 角色 / 凭据 / 上下文开关）。
     # DDL **不在这里另抄一份** —— 唯一定义处是 `govern/registry.py::KS_AGENT_DDL`
     # （它只依赖标准库，反向 import 不会成环）；两个后端建表语句复制一份必然漂，
     # 而漂的后果是「注册表在一侧永远不存在、治理在换后端时静默失效」。
     (TABLE_KS_AGENT, KS_AGENT_DDL),
-    # 2026-11 ks_multi_credential：一代理多凭据（逐把作废 / 逐把看用量）。
     # 与 PG 侧同一份 DDL（定义在 `govern/registry.py`），两边不许各抄一份。
     (TABLE_CREDENTIAL, KS_CREDENTIAL_DDL),
 )
@@ -400,7 +382,6 @@ _DDL_INDEXES: Tuple[Tuple[str, str], ...] = (
     ("idx_ks_fragment_consumed_by",
      "CREATE INDEX IF NOT EXISTS idx_ks_fragment_consumed_by "
      "ON ks_fragment (consumed_by)"),
-    # ponytail: prune 按 ts 删走顺序扫（每 key 300 秒去抖，行量小），不另建 ts 索引。
     ("idx_ks_hit_event_key_ts",
      "CREATE INDEX IF NOT EXISTS idx_ks_hit_event_key_ts "
      "ON ks_hit_event (key, ts)"),
@@ -479,7 +460,6 @@ def _sha12(text: str) -> str:
 
 
 #: unicode61 的词元口径 = `\w+`（含下划线，ASCII 大小写由 unicode61 折叠）。
-#: 2026-10 ks_recall_v1：这个词元口径改为与 PG 侧共用 `storage_shared.LEXEME_RE`
 #: （同一个函数对象）—— 两个后端的「词」从此有同一个定义。
 _WORD_RE = storage_shared.LEXEME_RE
 
@@ -487,30 +467,26 @@ _WORD_RE = storage_shared.LEXEME_RE
 def _tsv_lexemes(text: str) -> List[str]:
     """文本 → **词元**列表（按 unicode61 的口径切开；纯标点/空白自然消失）。
 
-    🔴 为什么要多切一刀：jieba 会吐出带连字符/点号的整块（如 `needs-attention`）。
+     为什么要多切一刀：jieba 会吐出带连字符/点号的整块（如 `needs-attention`）。
     FTS5 的 `unicode61` 会把它索引成**两个** token（needs / attention），PG 的
     `to_tsvector('simple', …)` 同样 ⇒ 但 `content_tsv` 里仍是一个空格分隔的「词」，
     于是「按空格数长度」与「按词元数长度」算出来的 doclen / avgdl 会漂。
     这里统一成 unicode61 词元（等价于 PG 的 lexeme），FTS5 索引内容**逐字不变**
-    （unicode61 本来就是这么切的），但 Python 侧与 SQL 侧的计数口径对齐了。
-    """
+    （unicode61 本来就是这么切的），但 Python 侧与 SQL 侧的计数口径对齐了。"""
     return _WORD_RE.findall(text or "")
 
 
 def _tok_string(text: str, stem: bool = True) -> str:
     """文本 → FTS5 可索引的**空格分隔 token 串**（jieba 切词，与 PG 同路）。
 
-    🔴 为什么必须切：FTS5 的 `unicode61` 分词器按「非字母数字」切，
+     为什么必须切：FTS5 的 `unicode61` 分词器按「非字母数字」切，
     一整串中文会被当成**一个** token ⇒ 查「流程」永远命中不了「部署流程」。
     预切 + 空格分隔后，unicode61 把空格当天然边界，索引/查询两侧口径一致。
 
-    🔴 为什么不用 trigram 分词器：它有 3 字下限，中文里 2 字词（网关/备份）
-    占大头 ⇒ 查 2 字恒 0 命中。任务书明写「不要 trigram」。
+     为什么不用 trigram 分词器：它有 3 字下限，中文里 2 字词（网关/备份）
 
-    2026-10 ks_recall_v1：函数体改为直接复用 `storage_shared.tsv_lexemes`
     （PG 侧 `_tsv_tokens` 用的同一个函数对象）⇒ 入库侧与查询侧共用一份分词实现，
-    词典缺失时统一 WARNING，不静默退回另一套分词。
-    """
+    词典缺失时统一 WARNING，不静默退回另一套分词。"""
     return " ".join(tsv_lexemes(text, stem=stem))
 
 
@@ -542,12 +518,11 @@ class SqliteStorage(StorageBase):
     （沿用 Redis 历史契约），但**留桩方法显式抛 NotImplementedError**，
     检索类绝不静默返回空列表。
 
-    🔴 **唯一的例外是 schema 未就绪**（p1.2）：此时抛 `StorageNotReadyError`
+     **唯一的例外是 schema 未就绪**（p1.2）：此时抛 `StorageNotReadyError`
     而不是 fail-open。理由：表不存在时 fail-open 的形态是「每条 upsert 打一行
     `no such table` warning，进程退出码仍是 0、库里 0 行」—— fail-open 在这里
     等于**静默丢数据**，比抛错坏得多。逐条级错误（锁竞争、单条脏值）仍然
-    fail-open + 汇总告警，与 PG/Redis 同口径。
-    """
+    fail-open + 汇总告警，与 PG/Redis 同口径。"""
 
     #: 本后端**支持** rev CAS（真实现：BEGIN IMMEDIATE + 同事务比对，见 `cas_update`）。
     supports_rev_cas = True
@@ -555,11 +530,9 @@ class SqliteStorage(StorageBase):
     #: 本后端**支持**幂等键（真实现：`ks_idem_event` 登记表，见 `idem_lookup`）。
     supports_idempotency = True
 
-    #: 本后端**留删除墓碑**（2026-11 ks_tombstone）：删一条 ⇒ 同事务写一行
     #: `ks_tombstone`（key / 归属 / 删除时的 rev / 删除时刻）。
     supports_tombstone = True
 
-    #: 检索面长度地板的**类级默认**（2026-10 ks_lenfloor）—— 缺省 5000。
     #: 实例值见 `self._max_content_len`（构造参数 `max_content_len` 覆盖它）。
     MAX_CONTENT_LEN = DEFAULT_MAX_CONTENT_LEN
     #: 类级兜底：`__new__` 造裸实例（不跑 `__init__`）时也能取到地板值。
@@ -583,7 +556,6 @@ class SqliteStorage(StorageBase):
         candidate_count: int = DEFAULT_CANDIDATE_COUNT,
         final_limit: int = DEFAULT_FINAL_LIMIT,
         bm25_limit: int = DEFAULT_BM25_LIMIT,
-        # 2026-10 ks_lenfloor：检索面长度地板（超长条目视为噪音、不进检索面）。
         # 缺省走**类级默认** `MAX_CONTENT_LEN`（5000）；配置来源见
         # `storage_shared.max_content_len_from_config`（retrieval.max_content_len）。
         max_content_len: Optional[int] = None,
@@ -602,7 +574,6 @@ class SqliteStorage(StorageBase):
         synonym_jaccard_threshold: float = 0.5,
         synonym_min_co_occurrence: int = 3,
         synonym_scan_batch: int = 500,
-        # 2026-10 ks_recall_v1：只读连接（评测器用）——`file:...?mode=ro` URI，
         # 让「评测绝不写库」由**数据库本身**兜底，而不是靠调用方自觉不调写方法。
         readonly: bool = False,
         **_: Any,
@@ -634,7 +605,6 @@ class SqliteStorage(StorageBase):
         self._candidate_count = int(candidate_count)
         self._final_limit = int(final_limit)
         self._bm25_limit = int(bm25_limit)
-        # 检索面长度地板（2026-10 ks_lenfloor）—— 谓词吃**实例值**，不写死 600。
         self._max_content_len = resolve_max_content_len(
             max_content_len, default=self.MAX_CONTENT_LEN)
         self._decay_half_days = int(decay_half_days)
@@ -648,7 +618,6 @@ class SqliteStorage(StorageBase):
         self._attention_emotion_factor = float(attention_emotion_factor)
         self._hot_topic_decay_half_days = int(hot_topic_decay_half_days)
         # ---- 同义词发现阈值（批 3；不写死魔数，全部可由配置覆盖）----
-        # 2026-10 ks_sqlite_p3_1：`storage.storage_from_config` 的 sqlite 分支已补上
         # 这 3 个 kwarg（cfg 顶层键，键名/默认值与 RedisStorage.__init__ 同源），
         # 缺口已闭合 —— 经配置装配与直连构造取到的是同一套阈值。
         self._synonym_min_word_freq = int(synonym_min_word_freq)
@@ -675,11 +644,10 @@ class SqliteStorage(StorageBase):
     def _text_to_blob(self, text: str) -> Optional[bytes]:
         """文本 → float32 二进制 blob（小端，与 Redis 侧 `struct.pack` 同格式）。
 
-        🔴 与 Redis 侧唯一差别：没有 `embed_cache` 往返（那依赖 Redis 缓存键），
+         与 Redis 侧唯一差别：没有 `embed_cache` 往返（那依赖 Redis 缓存键），
         本地后端直接调 embedder —— 少一次网络往返，无功能差异。
-        本批还没有向量**读取**方（第 3 批接 sqlite-vec），但写入必须先在：
-        否则切到 sqlite 后端的历史记忆全部无向量，要回头补全量 backfill。
-        """
+        向量**读取**方尚未提供（预留 sqlite-vec），但写入必须先在：
+        否则切到 sqlite 后端的历史记忆全部无向量，要回头补全量 backfill。"""
         if not self._has_embedder():
             return None
         vec = self._embedder.get_embedding(text)
@@ -697,10 +665,8 @@ class SqliteStorage(StorageBase):
         WAL + busy_timeout 是并发正确性的两个前提，每次建连都设一遍
         （WAL 是**文件级**属性但只在建连时生效一次，busy_timeout 是连接级）。
 
-        🔴 `readonly=True`（2026-10 ks_recall_v1，评测器用）：走 `file:…?mode=ro`
         URI，**由 SQLite 自己**拒掉一切写语句 —— 「评测不污染记忆库」不再依赖
-        调用方自觉。只读连接不能切 journal_mode（WAL 写文件头），故跳过该 PRAGMA。
-        """
+        调用方自觉。只读连接不能切 journal_mode（WAL 写文件头），故跳过该 PRAGMA。"""
         if self._readonly:
             if self._path == ":memory:":
                 raise ValueError("storage_sqlite: readonly=True 不支持 :memory:（无库可读）")
@@ -761,18 +727,16 @@ class SqliteStorage(StorageBase):
         重试只包住**拿写锁**这一步（`BEGIN`），不包事务体 —— 事务体重跑等于把
         上半截副作用再执行一遍。重试用尽 → 向上抛（调用点各自决定 fail-open 还是报错）。
 
-        ★ 守卫放这里（而不是每个写方法各写一遍）：所有写路径都经过 `_write()`，
+         守卫放这里（而不是每个写方法各写一遍）：所有写路径都经过 `_write()`，
         一处守卫覆盖 store/upsert/删/改/反馈全部入口 —— 漏一个就是一个静默丢数据的洞。
 
-        🔴 **p1.3：整个事务体（BEGIN → 语句 → COMMIT/ROLLBACK）都在 `self._lock` 内**
+         **p1.3：整个事务体（BEGIN → 语句 → COMMIT/ROLLBACK）都在 `self._lock` 内**
         —— 原来锁只在 `_begin_immediate()` 里持有/释放、事务体在锁外，于是同一实例
         的两个线程会共用一条 `check_same_thread=False` 的连接各开各的事务：
         后开的那个直接 `cannot start a transaction within a transaction`，
         先开的那个会被另一个线程的 COMMIT 提前提交（**静默丢数据**）。
         跨进程语义不变：WAL 照旧、`busy_timeout` 照旧 —— 进程内串行、跨进程仍排队。
-        代价：同进程读写**粗粒度互斥**（写事务期间读要排队），单进程吞吐换正确性。
-        ponytail: 单连接一把锁。要放开读并发就另开 `file:...?mode=ro` 只读连接。
-        """
+        代价：同进程读写**粗粒度互斥**（写事务期间读要排队），单进程吞吐换正确性。"""
         self._require_ready("写路径")
         with self._lock:
             conn = self._begin_immediate()
@@ -836,10 +800,9 @@ class SqliteStorage(StorageBase):
           * 空库 —— 建表语句**已含全部列**，`IF NOT EXISTS` 一次成功
           * 老库 —— `PRAGMA table_info` 核对后只发**确实缺**的 `ALTER TABLE ADD COLUMN`
 
-        🔴 与 PG 版的差别：这里**不**做「进程内一次性记忆」。SQLite 的健康路径
+         与 PG 版的差别：这里**不**做「进程内一次性记忆」。SQLite 的健康路径
         只是几条 `PRAGMA table_info`（只读、不拿 schema 锁），自愈窗口内成本可忽略；
-        记忆反而会让「别的进程刚补的列」在本进程里看不见。
-        """
+        记忆反而会让「别的进程刚补的列」在本进程里看不见。"""
         try:
             with self._lock:
                 conn = self._db()
@@ -856,11 +819,11 @@ class SqliteStorage(StorageBase):
                         continue
                     cur.execute(f"ALTER TABLE ks_fragment ADD COLUMN {col} {_COLUMN_DDL[col]}")
                     added.append(col)
-                # 🔴 索引必须在补列**之后**建：老库上 consumed_by 列可能还没有，
+#  索引必须在补列**之后**建：老库上 consumed_by 列可能还没有，
                 #    先建索引就是 `no such column: consumed_by` ⇒ ensure_index False。
                 for _, ddl in _DDL_INDEXES:
                     cur.execute(ddl)
-                # 🔴 FTS 自愈（批 2）：批 1 建的库**有数据但索引是空的**
+#  FTS 自愈（批 2）：批 1 建的库**有数据但索引是空的**
                 #    （虚表当时才建/才补）。行数不一致就全量重建一次。
                 #    判据用「计数」而不是「是否存在」—— 空索引与满索引长得一样，
                 #    只有计数能区分；重建是幂等的（DELETE + 逐行重插）。
@@ -889,11 +852,9 @@ class SqliteStorage(StorageBase):
         健康路径成本可忽略。表不存在 ⇒ 返回空集合 ⇒ 判为未就绪。
         **探测本身出错也判未就绪**（不是就绪）。返回 (是否就绪, 探测失败时的原因)。
 
-        🔴 **墓碑表也在就绪判据里**（2026-11 ks_tombstone）：老库（本次上线前建的）
            没有 `ks_tombstone` ⇒ 判未就绪 ⇒ `_require_ready` 补跑一次
            `ensure_index()` 把表补上 ⇒ **删路径不会因为「表不存在」而删无痕**
-           （表缺失时留碑会失败 ⇒ 整个删事务回滚 ⇒ 宁可删不掉）。
-        """
+           （表缺失时留碑会失败 ⇒ 整个删事务回滚 ⇒ 宁可删不掉）。"""
         try:
             with self._lock:
                 cur = self._db().cursor()
@@ -981,7 +942,7 @@ class SqliteStorage(StorageBase):
                 continue
             row[col] = (_blob_value(fields[col]) if col in _BLOB_COLUMNS
                         else _text_value(fields[col], col))
-        # 🔴 迁移/批量写（`write_fragments_batch` → 本方法）拿来的行往往**没有
+#  迁移/批量写（`write_fragments_batch` → 本方法）拿来的行往往**没有
         # entities 字段**（Redis hash / 导出 json 都可能缺），而 `store()` 是用
         # `extract_entities(content)` 落实体的 —— 两条写路径口径不一致 ⇒ 同一份
         # 语料经 PG 侧 store() 入库有 entities、经这里入库没有 ⇒ 检索返回的字段
@@ -1054,7 +1015,6 @@ class SqliteStorage(StorageBase):
         try:
             with self._write() as cur:
                 # 去重：同内容已存在 → 保留 feedback_score + 旧版标失效 + 新版独立 key
-                # 2026-10 ks_retrieval_v3：链头判重（Hy-Memory `_retrieval/dedup.py` 移植）。
                 # 同 key 命中行时，**只在它是链头**（is_latest≠'0'）才走版本化；
                 # 链身是被 supersede 顶掉的旧条，由当前链头代表 ⇒ 不动它，
                 # 直接走独立 key。复本保留确定性 = 最早 created 者为链头代表
@@ -1074,7 +1034,6 @@ class SqliteStorage(StorageBase):
                         )
                     # 链身（is_latest='0'）⇒ 不动它，新写入照样要独立 key（主键唯一约束）
                     key = f"{key}:{int(time.time())}"
-                # 🔴 **复活语义**（2026-11 ks_tombstone）：行不在但**墓碑在**
                 #    ⇒ 「同正文重 add 复活已删条目」⇒ 新行 rev **从墓碑接续**
                 #    （不再归 1 —— 版本历史不断裂），并**消费掉**这条墓碑。
                 #    无墓碑 ⇒ 下面逐字不变（rev 走列默认值 '1'）。
@@ -1149,10 +1108,8 @@ class SqliteStorage(StorageBase):
         与 PG 侧 `content_tsv = A(content) || B(entities + tags)` **同一召回面**：
         正文、实体、标签三路都进索引（对应 Redis 的 `@content|@entities|@tags`）。
 
-        🔴 2026-10 ks_en_stem：**标签流不进词干化**（`stem=False`）—— 标签是
         「精确逗号边界」判据，词干化会破坏它（见 PG 侧 `tsv_expr_params` 的注释）。
-        正文与实体是内容词，与 PG 侧同路词干化 ⇒ 两后端索引逐字同形。
-        """
+        正文与实体是内容词，与 PG 侧同路词干化 ⇒ 两后端索引逐字同形。"""
         return " ".join(x for x in (_tok_string(content or ""),
                                     _tok_string(entities or ""),
                                     _tok_string(tags or "", stem=False)) if x)
@@ -1172,10 +1129,9 @@ class SqliteStorage(StorageBase):
     def _fts_rebuild(self, cur: sqlite3.Cursor) -> int:
         """**全量重建** FTS（老库首次补索引 / 自愈用）。
 
-        🔴 为什么需要：批 1 建的库已有数据但没有 FTS 表，补建虚表后索引是空的
+         为什么需要：批 1 建的库已有数据但没有 FTS 表，补建虚表后索引是空的
         ⇒ 检索恒 0 命中，而「表在、查询正常执行、结果永远为空」正是最危险的
-        静默失败形态。`ensure_index()` 用「行数不一致就重建」这条幂等判据兜住。
-        """
+        静默失败形态。`ensure_index()` 用「行数不一致就重建」这条幂等判据兜住。"""
         cur.execute(f"DELETE FROM {FTS_TABLE}")
         rows = cur.execute(
             "SELECT key, content, COALESCE(entities,''), COALESCE(tags,'') FROM ks_fragment"
@@ -1284,9 +1240,8 @@ class SqliteStorage(StorageBase):
             return False
 
     # ------------------------------------------------------------------
-    # 乐观并发（CAS）—— 2026-10 ks_memory_rev_cas
     #
-    # 🔴 **与 PG 侧语义逐条同款**（同一条链、同一个冲突载荷形状），
+#  **与 PG 侧语义逐条同款**（同一条链、同一个冲突载荷形状），
     #    差别只在**锁的实现**：PG 侧是 `SELECT ... FOR UPDATE`（行级排他锁），
     #    SQLite 侧是 `BEGIN IMMEDIATE`（**开口就拿写锁**，不延迟升级 ——
     #    延迟升级是 SQLite 最典型的 `database is locked` 死锁来源）。
@@ -1302,13 +1257,12 @@ class SqliteStorage(StorageBase):
     ) -> Tuple[str, Optional[Dict[str, Any]]]:
         """CAS 改写一条碎片（单事务：读版本 → 比对 → 建新行 → 封旧边）。
 
-        🔴 **为什么是「新建一行」而不是原地 UPDATE**：记忆条目的 key 是
+         **为什么是「新建一行」而不是原地 UPDATE**：记忆条目的 key 是
         **内容哈希** —— 改正文就意味着换 key（语义与 PG 侧逐条同款，理由见
         `core/pg.py::cas_update` 的 docstring）。改写 = 新条目 + 旧条目转链身
         （`is_latest='0'` + `superseded_by`），演化链完整可回溯。
 
-        返回 `(状态, 载荷)`，形状见 `StorageBase.cas_update`。
-        """
+        返回 `(状态, 载荷)`，形状见 `StorageBase.cas_update`。"""
         if not key:
             return ("not_found", None)
         content = str(fields.get("content") or "")
@@ -1335,14 +1289,13 @@ class SqliteStorage(StorageBase):
                     return ("not_found", None)
                 head = self._resolve_chain_head(cur, row)
                 if head is None:
-                    # 🔴 **orphan**（2026-11 ks_err_tiers）：行**还在**，但它是**演化链的
                     #    历史链身**且**链头已被删除** ⇒ 链断裂 ⇒ 不可改写。
                     #    这**不是**「不存在」（报 not_found 会让客户端以为这条从没存在过）。
                     return ("orphan", None)
                 if head["key"] != key:
                     # 目标已经不是链头 ⇒ **有人先改了它** ⇒ 冲突
                     return ("conflict", self._conflict_payload(head))
-                # 🔴 `expected_rev` 空 = **不做版本校验**（老调用方的兼容路径）。
+#  `expected_rev` 空 = **不做版本校验**（老调用方的兼容路径）。
                 #    并发场景下**必须**传，否则照样分叉。
                 want_rev = str(expected_rev or "").strip()
                 if want_rev and head["rev"] != want_rev:
@@ -1406,7 +1359,7 @@ class SqliteStorage(StorageBase):
         except (StorageNotReadyError, ValueError):
             raise
         except Exception as e:      # noqa: BLE001
-            # 🔴 **异常原样上抛**（与 PG 侧同款）：吞掉再返回个假的 conflict
+#  **异常原样上抛**（与 PG 侧同款）：吞掉再返回个假的 conflict
             #    =「静默降级」，调用方会以为「有人抢先改了」而重试 —— 真相是
             #    数据库挂了。重试一万次也是同样结果，必须让人看见。
             logger.warning("storage_sqlite: cas_update(%s) failed: %s: %s",
@@ -1435,14 +1388,12 @@ class SqliteStorage(StorageBase):
                     return ("not_found", None)
                 head = self._resolve_chain_head(cur, row)
                 if head is None:
-                    # 🔴 **orphan**（2026-11 ks_err_tiers）：行**还在**，但它是**演化链的
                     #    历史链身**且**链头已被删除** ⇒ 链断裂 ⇒ 不可删除。
                     #    这**不是**「不存在」（报 not_found 会让客户端以为这条从没存在过）。
                     return ("orphan", None)
                 want_rev = str(expected_rev or "").strip()
                 if head["key"] != key or (want_rev and head["rev"] != want_rev):
                     return ("conflict", self._conflict_payload(head))
-                # 🔴 **留碑与删同事务**（2026-11 ks_tombstone）：先记「删的是哪一版、
                 #    谁的」，再删。留碑失败 ⇒ 抛错 ⇒ `_write()` 回滚 ⇒ **删不掉**
                 #    （fail-closed：宁可删不掉，不可删无痕）。
                 self._write_tombstone(cur, key, head["rev"], head.get("tags", ""))
@@ -1453,7 +1404,7 @@ class SqliteStorage(StorageBase):
         except StorageNotReadyError:
             raise
         except Exception as e:      # noqa: BLE001
-            # 🔴 同 `cas_update`：异常原样上抛，不吞成假的 conflict。
+#  同 `cas_update`：异常原样上抛，不吞成假的 conflict。
             logger.warning("storage_sqlite: cas_remove(%s) failed: %s: %s",
                            key, type(e).__name__, e)
             raise
@@ -1507,9 +1458,8 @@ class SqliteStorage(StorageBase):
     def _conflict_payload(head: Dict[str, Any]) -> Dict[str, Any]:
         """conflict 载荷：**当前链头**的最新内容 + 版本号 + 归属 + 时间。
 
-        🔴 载荷里给的是「链头」而不是「你提交的那一行」：输的一方必须拿到
-        **对方刚写进去的那一版**（否则它只能再读一遍才知道自己被覆盖了什么）。
-        """
+         载荷里给的是「链头」而不是「你提交的那一行」：输的一方必须拿到
+        **对方刚写进去的那一版**（否则它只能再读一遍才知道自己被覆盖了什么）。"""
         return {
             "current_key": head["key"],
             "current_rev": head["rev"],
@@ -1521,8 +1471,7 @@ class SqliteStorage(StorageBase):
     def _free_fragment_key(self, cur: sqlite3.Cursor, base: str) -> str:
         """找一个没被占用的 key（内容哈希 base；被占则加 `:<epoch>` 后缀）。
 
-        🔴 与 `store()` 的同内容去重路径**同一套规则**（base → base:`<epoch>`）。
-        """
+         与 `store()` 的同内容去重路径**同一套规则**（base → base:`<epoch>`）。"""
         cur.execute("SELECT 1 FROM ks_fragment WHERE key = ?", (base,))
         if cur.fetchone() is None:
             return base
@@ -1638,11 +1587,10 @@ class SqliteStorage(StorageBase):
     def get_fragments_batch(self, keys: List[str]) -> Dict[str, Dict[str, Any]]:
         """批量读；缺失的 key 不出现在结果里。
 
-        🔴 对齐 Redis 侧 `get_fragments_batch` 的 **HGETALL** 语义 ⇒ 这里读**全列**。
-        ★ Redis 踩过的坑（`embed_bin` 一律 utf-8 解码 ⇒ 抛异常被吞 ⇒ 整批返回空
+         对齐 Redis 侧 `get_fragments_batch` 的 **HGETALL** 语义 ⇒ 这里读**全列**。
+         Redis 踩过的坑（`embed_bin` 一律 utf-8 解码 ⇒ 抛异常被吞 ⇒ 整批返回空
         ⇒ 合并/遗忘静默扫 0 条）：SQLite 的 TEXT/BLOB 本就分型，**BLOB 原样返回 bytes**，
-        结构上不可能复现那条 bug；真出错也只 `logger.warning`（不能是 debug）。
-        """
+        结构上不可能复现那条 bug；真出错也只 `logger.warning`（不能是 debug）。"""
         out: Dict[str, Dict[str, Any]] = {}
         keys = [k for k in keys if k]
         if not keys:
@@ -1666,7 +1614,6 @@ class SqliteStorage(StorageBase):
         return out
 
     # ------------------------------------------------------------------
-    # 常驻核心层（StorageBase 接口，2026-10 keepsake_core_tier_v1）
     # ------------------------------------------------------------------
 
     def list_by_tag(self, tag: str) -> List[Dict[str, Any]]:
@@ -1676,11 +1623,10 @@ class SqliteStorage(StorageBase):
         占位符 `?`），排序键用本后端**真有的** `updated` 列（R6 刷的最近命中时间），
         空串回落 `created` —— 与 Redis 侧同一语义。
 
-        🔴 排除已归档条目（`is_archived='1'`，见 `archive_fragment`）：归档 =
+         排除已归档条目（`is_archived='1'`，见 `archive_fragment`）：归档 =
         版本化失效的同款语义，列表视图只给**活的那一份**。判据
         `COALESCE(is_archived,'') != '1'` 兼容历史行：空串 / NULL / 从未写过
-        这根列的行都算未归档（别写 `is_archived = ''`，会误杀它们）。
-        """
+        这根列的行都算未归档（别写 `is_archived = ''`，会误杀它们）。"""
         clean = self._clean_tag(tag)
         if not clean:
             return []
@@ -1707,7 +1653,7 @@ class SqliteStorage(StorageBase):
     # ------------------------------------------------------------------
     # 维护原语（合并 / 遗忘）
     #
-    # 🔴 扫描用 **keyset 分页**（`key > cursor ORDER BY key LIMIT n`），**禁止 OFFSET**：
+#  扫描用 **keyset 分页**（`key > cursor ORDER BY key LIMIT n`），**禁止 OFFSET**：
     # 全量表上 `OFFSET n` 要先扫掉 n 行才吐数据，页数越多越慢。keyset 走主键索引。
     # ------------------------------------------------------------------
 
@@ -1747,12 +1693,11 @@ class SqliteStorage(StorageBase):
         合并每组只写 1 条 consolidated 碎片 ⇒ 逐条调用即可，
         **不引入第二条写路径**（一条新路径 = 一份要单独测的语义，同 PG 版口径）。
 
-        🔴 **失败可见**（p1.2）：返回值是**实际成功条数**，且有失败时打**一条**汇总
+         **失败可见**（p1.2）：返回值是**实际成功条数**，且有失败时打**一条**汇总
         WARNING（成功 M / 失败 N + 原因分类）。「缺 key」的旧行为是静默 `continue`
         —— 调用方拿到 0 却不知道自己丢了东西；现在它计入失败数并出现在汇总里。
         与 PG/Redis 一致仍是 **fail-open**（个别条失败不抛；schema 整体未就绪由
-        `_write()` 的守卫抛 `StorageNotReadyError`，那是另一回事、不在此列）。
-        """
+        `_write()` 的守卫抛 `StorageNotReadyError`，那是另一回事、不在此列）。"""
         if not rows:
             return 0
         n = 0
@@ -1780,11 +1725,10 @@ class SqliteStorage(StorageBase):
 
         只更新白名单列里出现的字段；其它 key 一律忽略（拼 SQL 前必须白名单校验）。
 
-        🔴 批 2 追加：若本次更新碰了**进索引的三列**（content/entities/tags），
+         批 2 追加：若本次更新碰了**进索引的三列**（content/entities/tags），
         就地重算 `content_tsv` 并同步 FTS —— 否则正文改了、索引还是旧的，
         检索结果**静默错**（不是召回不到，是召回错误内容）。与 PG 侧
-        `update_fragment_fields` 不碰 content_tsv 的差异就此消掉。
-        """
+        `update_fragment_fields` 不碰 content_tsv 的差异就此消掉。"""
         if not key or not fields:
             return False
         # rev **不在这条路径里**：版本号只由 `cas_update` 递增（它是并发语义，
@@ -1821,19 +1765,17 @@ class SqliteStorage(StorageBase):
     def reassign_agent(self, old_id: str, new_id: str) -> int:
         """把归属 `agent:<old>` 的记忆整批搬到 `agent:<new>`（返回搬动行数）。
 
-        🔴 **归属只有一个落库形态**：`ks_fragment` 没有 `agent_id` 列，归属就是
+         **归属只有一个落库形态**：`ks_fragment` 没有 `agent_id` 列，归属就是
         `tags` 里的 `agent:<id>` 那个词 ⇒ 「改 id」在存储层 = 换这个词
         （判据见 `storage_shared.replace_agent_tag`：逗号边界精确相等）。
 
-        🔴 **tags 变了必须同事务重算 `content_tsv` 并同步 FTS5**：本后端有**两份**
+         **tags 变了必须同事务重算 `content_tsv` 并同步 FTS5**：本后端有**两份**
         索引（`content_tsv` 列 + `ks_fragment_fts` 虚表），只改 tags 不重算 =
         「库里新归属、召回还是旧标签」—— 不报错、不空召回，只是召回旧归属。
 
         consumed / superseded 的**历史行一起搬**（归属是事实，不是活跃状态）。
 
-        ponytail: 一条 UPDATE 的形状（逐行参数不同 ⇒ executemany），因为 FTS5
-        虚表必须逐行重写（没有 ON CONFLICT upsert）。
-        """
+        虚表必须逐行重写（没有 ON CONFLICT upsert）。"""
         old_tag = agent_tag(old_id)
         new_tag = agent_tag(new_id)
         if not old_id or not new_id or old_id == new_id:
@@ -1857,7 +1799,7 @@ class SqliteStorage(StorageBase):
                         "UPDATE ks_fragment SET tags = ?, content_tsv = ? WHERE key = ?",
                         (new_tags, tokens, key),
                     )
-                    # 🔴 FTS 虚表同步（先删后插 —— FTS5 没有 ON CONFLICT）
+#  FTS 虚表同步（先删后插 —— FTS5 没有 ON CONFLICT）
                     self._fts_write(cur, key, tokens)
                     moved += 1
         except StorageNotReadyError:
@@ -1868,16 +1810,14 @@ class SqliteStorage(StorageBase):
         return moved
 
     # ------------------------------------------------------------------
-    # 删除墓碑（2026-11 ks_tombstone）
     # ------------------------------------------------------------------
 
     def tombstone_lookup(self, key: str) -> Optional[Dict[str, str]]:
         """查一条删除墓碑（命中 ⇒ 载荷；未命中 ⇒ None）。
 
-        🔴 **老库兜底**：本次上线前建的库还没有 `ks_tombstone` 表 ⇒ 首次查会
+         **老库兜底**：本次上线前建的库还没有 `ks_tombstone` 表 ⇒ 首次查会
         `no such table` ⇒ **补建一次**（`ensure_index` 自愈）再查；补建不成
-        （库坏了）⇒ 按「没有墓碑」处理（读路径不该因为一张附属表把整个读打断）。
-        """
+        （库坏了）⇒ 按「没有墓碑」处理（读路径不该因为一张附属表把整个读打断）。"""
         if not key:
             return None
         sql = ("SELECT key, COALESCE(agent_id, ''), COALESCE(rev, '1'), "
@@ -1900,13 +1840,12 @@ class SqliteStorage(StorageBase):
                          tags: str) -> None:
         """写一条删除墓碑（**必须在删的那个事务里**）。
 
-        🔴 **失败必须让整个删事务回滚**（`fail-closed`）：宁可删不掉，
+         **失败必须让整个删事务回滚**（`fail-closed`）：宁可删不掉，
            不可删无痕 —— 留痕是承诺，兑现不了就别删。这里**不吞异常**，
            异常往上抛 ⇒ `_write()` 回滚 ⇒ 碎片还在、墓碑没写 ⇒ 一致。
 
         归属用 `govern.visibility.fragment_owner`（**唯一一份归属口径**，
-        与检索 / core 可见性同一把尺子）—— 不自造第二套解析。
-        """
+        与检索 / core 可见性同一把尺子）—— 不自造第二套解析。"""
         cur.execute(
             "INSERT INTO ks_tombstone (key, agent_id, rev, deleted_at) "
             "VALUES (?, ?, ?, ?) "
@@ -1921,11 +1860,9 @@ class SqliteStorage(StorageBase):
         hot_topic / attention / hot_topic_seen 是**聚合信号**（话题级、非碎片级），
         Redis 侧 forget 也不动它们 ⇒ 这里同样不动，保持后端语义等价。
 
-        🔴 **删前留碑**（2026-11 ks_tombstone）：先 SELECT 出将被删的各行
            `(key, rev, tags)`，删成功后**同事务**逐行写墓碑 ⇒ 批删也「删过可查证」。
            留碑失败 ⇒ 整个事务回滚 ⇒ **删不掉**（fail-closed：宁可删不掉，
-           不可删无痕）。
-        """
+           不可删无痕）。"""
         keys = [k for k in keys if k]
         if not keys:
             return 0
@@ -1946,7 +1883,7 @@ class SqliteStorage(StorageBase):
                     deleted += cur.execute(
                         f"DELETE FROM ks_fragment WHERE key IN ({placeholders})", chunk,
                     ).rowcount
-                    # 🔴 FTS 必须同步删：不删就是**僵尸行** —— 正文已不存在，
+#  FTS 必须同步删：不删就是**僵尸行** —— 正文已不存在，
                     # 检索仍能召回它，取回正文时又查不到 ⇒ 静默错结果。
                     cur.execute(
                         f"DELETE FROM {FTS_TABLE} WHERE frag_key IN ({placeholders})", chunk,
@@ -2025,7 +1962,6 @@ class SqliteStorage(StorageBase):
             return False
 
     # ------------------------------------------------------------------
-    # 检索命中打点（2026-10 ks_hit_tracking）
     #
     # 落库形态：**ks_hit_event 追加行表**（与 PG 侧同款；本库是单文件嵌入式，
     # 事件量随去抖后很小，行表比任何「计数列挂在主表上」的形态都更省写放大）。
@@ -2117,12 +2053,11 @@ class SqliteStorage(StorageBase):
             return cur.rowcount or 0
 
     # ------------------------------------------------------------------
-    # 幂等键（2026-10 ks_idem）
     #
     # 落库形态：**ks_idem_event 登记表**（(owner, idem_key) 主键 → frag_key），
     # 与 PG 侧同款语义，只有 SQL 方言不同（`?` 占位 + `INSERT OR IGNORE`）。
     #
-    # ⚠️ **局限（别当互斥锁读）**：登记**只在成功落库后**写 ⇒ 并发的两个
+#  **局限（别当互斥锁读）**：登记**只在成功落库后**写 ⇒ 并发的两个
     #    同键请求最坏**都写**（后到者登记撞主键被静默忽略）。它治的是
     #    「超时后客户端收不到响应再发同键」这一类**先后**重试。
     # ------------------------------------------------------------------
@@ -2202,40 +2137,34 @@ class SqliteStorage(StorageBase):
     ) -> Tuple[str, List[Any]]:
         """检索 WHERE 片段（标签 + agent 隔离 + 活记忆），语义逐条对齐 PG/Redis。
 
-        🔴 tag 匹配用 `storage_shared.tag_match_sql`（`instr(','||tags||',', ',tag,')`）
+         tag 匹配用 `storage_shared.tag_match_sql`（`instr(','||tags||',', ',tag,')`）
         而不是 LIKE：库里 `tags` 是**逗号串**（`a,b`，Redis 侧索引也是
         `tags TAG SEPARATOR ,`）⇒ 判据必须是逗号边界上的**完整标签相等**
         （`agent:a` 不会命中 `agent:ab`），且 tag 里的 `%` `_` 不会被当通配符。
 
-        🔴 修的是「竖线包裹」这个既有缺陷：竖线在库里不存在 ⇒ `tag_filter` 非空时
-        召回恒 0、非主脑的 agent 隔离恒 0（实测见 /tmp/ks_tag_pre.txt）。
+         修的是「竖线包裹」这个既有缺陷：竖线在库里不存在 ⇒ `tag_filter` 非空时
         多标签是 OR 并集（拼法用「重复 N 次再 OR 连起来」：**单标签时不能写成
         `(instr(...) > 0 OR )`** —— 那是语法错，整条检索抛 `near ")": syntax
         error`，p2.1 实测过）。
 
-        `visible_agents`（2026-10 ks_share_memory）：**额外**可见的归属代理
         （共享集）。缺省 / 空 ⇒ 共享集那一档为空（其余口径见
         `storage_shared.visibility_filter_sql`）。
 
-        `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，
-        `created >= since AND created < until`（闭开区间）。🔴 边界值经
+        `created >= since AND created < until`（闭开区间）。 边界值经
         `normalize_time_bound` 校验归一（非法格式抛 ValueError，fail-closed）；
         **空串一段一个条件都不拼**（参数列表同步不加）⇒ 缺省生成的 WHERE
         与基线逐字节一致，BM25 主路 / 语料统计 / 子串兜底三处共用本片段，
         自动同窗。参数化占位符（`?`），绝不字符串拼接用户输入。
         与可见性过滤是 AND 交集（先可见性、后时间窗，拼进同一份 WHERE）。
 
-        🔴 2026-10 ks_search_core_filter：非 primary 的**可见性**片段不再由本文件
         自己拼 —— 口径单点挪到 `storage_shared.visibility_filter_sql`（core 与
-        普通条目同一把尺子：按归属判；无归属的老 core 条目仍可见）。
-        """
+        普通条目同一把尺子：按归属判；无归属的老 core 条目仍可见）。"""
         clauses: List[str] = []
         params: List[Any] = []
         effective_agent_id = agent_id if agent_id else self._agent_id
         effective_is_primary = is_primary if is_primary is not None else self._is_primary
 
         if not effective_is_primary:
-            # 🔴 2026-10 ks_search_core_filter：core（常驻层）**不再无条件放行** ——
             #    旧口径「凡带 core 标签的条目人人可搜」绕过了归属过滤（非 primary 能搜到
             #    别人的常驻记忆）。口径单点在 `storage_shared.visibility_filter_sql`：
             #    可见归属 ∪ `shared` ∪ **无归属的** core（后者与 core_list 侧同口径，
@@ -2260,7 +2189,6 @@ class SqliteStorage(StorageBase):
                 params.extend(args)
 
         clauses.append("invalid_at = ''")
-        # 2026-10 ks_retrieval_v3：valid_until 放宽到「空串 OR 未来」——老行/版本化归档
         # 行为不变（它们写入时 valid_until 是当前时刻），新写的意图条目进入读路径
         # 才能在 apply_v2_filters 里惰性降级。
         params.append(datetime.now(timezone.utc).isoformat())
@@ -2268,13 +2196,10 @@ class SqliteStorage(StorageBase):
         # 契约 v2：只要链头（已被顶掉的链身不进检索面）—— 与上面两条同款口径。
         # 常驻层（list_by_tag 的 core 列表）**不加**，见 storage_shared 的说明。
         clauses.append(CHAIN_HEAD_SQL)
-        # 2026-10 ks_lenfloor：长度地板**可配置**（retrieval.max_content_len，缺省 5000）；
-        # 超长条目视为噪音跳过。600 旧值曾把 103 条生产正经条目整条隐身（2026-10 ks_lenfloor 案）。
         # 谓词片段与 PG 侧同源（storage_shared.content_len_clause）。
         clauses.append(content_len_clause(self._max_content_len))
-        # 2026-12 ks_read_temporal：时间窗（可选）。`created` 是 TEXT 列存固定宽度
         # ISO-8601 UTC ⇒ 字典序比较即时序（与上面 valid_until 的字符串比较同款）。
-        # 🔴 空串不拼条件、不加参数 ⇒ 缺省 WHERE 与基线逐字节一致。
+#  空串不拼条件、不加参数 ⇒ 缺省 WHERE 与基线逐字节一致。
         since_n, until_n = (normalize_time_bound(since), normalize_time_bound(until))
         if since_n:
             clauses.append("created >= ?")
@@ -2287,18 +2212,16 @@ class SqliteStorage(StorageBase):
     def _load_synonym_map(self) -> Dict[str, set]:
         """同义词表（对齐 Redis `keepsake:synonyms` / PG `ks_synonym`）。
 
-        🔴 必须同源：PG/Redis 的 BM25 都拿它做查询式扩展，本后端自己造一张表
+         必须同源：PG/Redis 的 BM25 都拿它做查询式扩展，本后端自己造一张表
         就等于「同义词这条召回面单边失效」，三后端对照直接失真。
 
-        🔴 **批 3 修的真 bug：`synonyms` 列是 `TEXT`（存 JSON 串），不是数组。**
+         **批 3 修的真 bug：`synonyms` 列是 `TEXT`（存 JSON 串），不是数组。**
         原来的 `for s in (syns or [])` 是在**逐字符**迭代 JSON 串 ⇒ 词表变成
         `{"[", "网", ...}` 这种单字碎片 ⇒ 查询式扩展注入一堆单字符 token，
         召回面被垃圾词撑大且**不报错**（本项目最典型的静默错形态）。
         现在按 JSON 解；解不开的行**打 WARNING 并跳过**，绝不静默当空。
         （PG 侧**没有**这个 bug：`ks_synonym.synonyms` 是 `jsonb`，psycopg 默认
-          把它解成 Python list，实测确认（2026-10 ks_pg_syn）。本侧是 `TEXT` 存串，
-          必须自己解 —— 两边写法不同是列类型不同导致的，不是同一处逻辑抄歪。）
-        """
+          必须自己解 —— 两边写法不同是列类型不同导致的，不是同一处逻辑抄歪。）"""
         out: Dict[str, set] = {}
         try:
             with self._lock:
@@ -2328,7 +2251,6 @@ class SqliteStorage(StorageBase):
                     out.setdefault(sl, set()).add(key)
         if broken:
             logger.warning("storage_sqlite: 同义词表 %d/%d 行格式非法已跳过", broken, len(rows))
-        # 🔴 2026-10 ks_en_stem：同义词表统一按**词干**归一（老行原形 / 新行词干
         # → 归一后只有一条轨道，扩展出来的词才与索引里的词干对得上）。
         return stem_synonym_map(out)
 
@@ -2396,11 +2318,10 @@ class SqliteStorage(StorageBase):
                   score_key: str = "_combined_score") -> List[Dict[str, Any]]:
         """**并列 tiebreaker**：同分时按 `key` 字典序（升序）定序。
 
-        与 `PgStorage._tiebreak` 同语义（2026-10 ks_recall_v1 起三者共用
-        `storage_shared.tiebreak_by_key` 同一个函数对象）：共用重排只用一个分字段，
+        三个后端共用 `storage_shared.tiebreak_by_key` 同一个函数对象：
+        共用重排只用一个分字段，
         BM25 归一化后大量候选挤在同一值上 ⇒ 排序不稳定会让「同一题连查多次
-        结果不一致」。规则只改同分项之间的相对次序，不改分数、不改条数。
-        """
+        结果不一致」。规则只改同分项之间的相对次序，不改分数、不改条数。"""
         return tiebreak_by_key(fragments, score_key=score_key)
 
     def search(self, query: str, tag_filter: str = "", agent_id: str = "",
@@ -2413,18 +2334,16 @@ class SqliteStorage(StorageBase):
           2. KNN 向量路（`sqlite-vec`，第 3 批可选懒加载）
           3. 两路都非空 → RRF 融合 → v2 后置过滤
 
-        🔴 **降级路径可辨识**：向量扩展不可用时记一条 WARNING 后走 BM25 单路
+         **降级路径可辨识**：向量扩展不可用时记一条 WARNING 后走 BM25 单路
         （与 PG「无 embedder 就只走 BM25」同构），**不是静默返回空**；
         需要向量结果的调用方请直接调 `search_knn`，那里抛的是明确的
         `NotImplementedError`。
 
         `visible_agents`：共享集（额外可见的归属代理），语义见 `base.StorageBase`。
 
-        `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，
         语义与格式见 `base.StorageBase.search`（`created >= since AND created < until`，
         闭开区间；`YYYY-MM-DD` / `YYYY-MM-DD HH:MM:SS`；非法格式抛 ValueError；
-        空串 = 无约束 ⇒ 缺省行为与基线逐字节一致）。
-        """
+        空串 = 无约束 ⇒ 缺省行为与基线逐字节一致）。"""
         effective_agent_id = agent_id if agent_id else self._agent_id
         effective_is_primary = is_primary if is_primary is not None else self._is_primary
 
@@ -2457,14 +2376,12 @@ class SqliteStorage(StorageBase):
           只有一个 unicode61 词元形态的查询词才可能有 df；含 `-`/空格等的多词查询词
           在 tsvector 里压根不存在这个 lexeme ⇒ df=0（与 PG 同，不特殊照顾）。
 
-        ponytail: 每次查询两趟 SQL（N/avgdl 一趟、df 一趟 UNION ALL），无缓存。
         嵌入式单文件库上代价可忽略；语料量级上到十万行再给 df/avgdl 加 TTL 快照
-        （PG 侧 `_snap_get` 那套，同款）。
-        """
+        （PG 侧 `_snap_get` 那套，同款）。"""
         # 只有「单词元」的查询词才可能有 df —— 与 PG 的 lexeme 口径逐字对齐
         singles = sorted({t.lower() for t in terms if _WORD_RE.fullmatch(t)})
         df_sql = " UNION ALL ".join(
-            # 🔴 FTS5 的 MATCH 必须写**表名**（不能给虚表起别名），否则 no such column
+#  FTS5 的 MATCH 必须写**表名**（不能给虚表起别名），否则 no such column
             f"SELECT ? AS term, COUNT(*) AS df FROM ks_fragment f "
             f"JOIN {FTS_TABLE} ON {FTS_TABLE}.frag_key = f.key "
             f"WHERE {FTS_TABLE} MATCH ? AND {where_sql}" for _ in singles)
@@ -2495,7 +2412,7 @@ class SqliteStorage(StorageBase):
         """BM25 全文搜索（jieba 切词 → FTS5 MATCH 召回 → **PG 的同一个 BM25 公式**
         在 Python 侧打分 → 共用 `rerank_with_decay` 重排 → 取 `final_limit` 条）。
 
-        🔴 **p2.1 B3：打分换回 PG 公式**。原来用 FTS5 内建 `bm25()`：它的 idf 变体
+         **p2.1 B3：打分换回 PG 公式**。原来用 FTS5 内建 `bm25()`：它的 idf 变体
         （BM25 默认 vs RediSearch 的 `ln(1+…)`）与长度归一化口径都和 PG 不同，
         同一份语料两后端的名次对不上（同序前缀差一大截）。现在**召回**仍走 FTS5
         （索引在 SQLite 侧），但**打分**用 `storage_pg.bm25_score`（同一个函数
@@ -2504,8 +2421,7 @@ class SqliteStorage(StorageBase):
         对应 PG 侧候选 CTE 里的 `ts_rank_cd` —— 两边都是「窗口粗排、非最终分」。
 
         返回字段与 PG `search_bm25` 逐字段对齐（`SEARCH_FIELDS` + `_key` /
-        `_bm25_score` / `_sim` / `_combined_score` / `_weights`）。
-        """
+        `_bm25_score` / `_sim` / `_combined_score` / `_weights`）。"""
         if not (query or "").strip():
             logger.warning("storage_sqlite: search_bm25 called with an empty query — "
                            "returning no results (explicit, not a backend outage)")
@@ -2515,7 +2431,6 @@ class SqliteStorage(StorageBase):
         # 1. 查询式构造：与 PG 侧逐字同一套（同义词扩展 + sanitize 拆子词）
         terms = _sanitize_terms(
             _expand_terms(segment_query(query), self._load_synonym_map()))
-        # 🔴 2026-10 ks_recall_v1：查询侧按**索引侧同一个 `\w+` 口径**归一词元
         # （PG 侧 `query_lexemes` 同一个函数对象）——改前 `2026-09-22` 这类带符号
         # 整块原样进 MATCH，而 `content_tsv` 里根本没有这个 token ⇒ 恒 0 命中。
         terms = query_lexemes(terms)
@@ -2536,7 +2451,7 @@ class SqliteStorage(StorageBase):
                     f"f.sentiment_score, f.sentiment_label, f.feedback_score, "
                     f"f.entities, f.fragment_type, f.invalid_at, f.valid_until, f.applicability, "
                     f"f.content_tsv, "
-                    # 🔴 FTS5 的 bm25() 只用来给**窗口粗排**（对应 PG 侧的 ts_rank_cd），
+#  FTS5 的 bm25() 只用来给**窗口粗排**（对应 PG 侧的 ts_rank_cd），
                     #    最终分在 Python 侧按 PG 公式重算 —— 见方法 docstring。
                     f"-bm25({FTS_TABLE}) AS bm25_pos, f.rev "
                     f"FROM {FTS_TABLE} JOIN ks_fragment f ON f.key = {FTS_TABLE}.frag_key "
@@ -2545,7 +2460,6 @@ class SqliteStorage(StorageBase):
                     [expr, *params, self._bm25_limit],
                 )
                 rows = cur.fetchall()
-            # 🔴 2026-10 ks_en_stem：**零命中救援档**（子串匹配，等价于 PG 侧的
             #    pg_trgm 档）。BM25 一条都没命中时才走 —— 有命中就**不多查**。
             #    过滤条件**原样带上**（`where_sql` 就是主路那套）⇒ 兜底档不破口。
             is_fallback = False
@@ -2612,21 +2526,20 @@ class SqliteStorage(StorageBase):
                             params: List[Any]) -> List[tuple]:
         """**零命中救援档**：正文子串匹配（`content LIKE '%query%'`）。
 
-        🔴 **为什么需要这一档**：字面路（FTS5 MATCH）对**连体标识符**无能为力
+         **为什么需要这一档**：字面路（FTS5 MATCH）对**连体标识符**无能为力
         —— `StrategyCompare01(2026` 这类串切不成词元 ⇒ 恒 0 命中（生产实测的
         已知病灶）。子串匹配绕开分词，直接在正文上找。
 
-        🔴 **只在 FTS 零命中时走**（调用点在 `search_bm25`）：有命中就**不多查**。
+         **只在 FTS 零命中时走**（调用点在 `search_bm25`）：有命中就**不多查**。
 
-        🔴 **可见性不许破口**：`where_sql` 就是主路那套（标签过滤 + agent 归属
+         **可见性不许破口**：`where_sql` 就是主路那套（标签过滤 + agent 归属
         + 活记忆 + 链头），**原样带上** ⇒ 非 primary 依然搜不到别人的正文。
 
-        🔴 **等价物说明**：PG 侧这一档是 `pg_trgm` + GIN 索引；SQLite 没有
+         **等价物说明**：PG 侧这一档是 `pg_trgm` + GIN 索引；SQLite 没有
         trigram 扩展，数据量也小 ⇒ 直接 LIKE（顺序扫）即可，语义等价。
 
         返回列序与主路**逐字同形**（含 `content_tsv` 与窗口分位），调用方
-        的组包代码不用分叉。
-        """
+        的组包代码不用分叉。"""
         text = (query or "").strip()
         if not text:
             return []
@@ -2738,14 +2651,11 @@ class SqliteStorage(StorageBase):
                    is_primary: Optional[bool] = None,
                    visible_agents: Optional[Iterable[str]] = None,
                    since: str = "", until: str = "") -> List[Dict[str, Any]]:
-        """向量检索 —— 需要 `sqlite-vec` 扩展（第 3 批可选懒加载），本批未实现。
+        """向量检索 —— 需要 `sqlite-vec` 扩展（可选懒加载），未实现。
 
-        since/until 仅为对齐接口签名（2026-12 ks_read_temporal）；本方法必抛。
-
-        🔴 **绝不静默返回空列表**：向量路不可用时唯一正确的形态是抛错，
+         **绝不静默返回空列表**：向量路不可用时唯一正确的形态是抛错，
         让调用方明确知道「这条路没通」。`search()` 会捕获它并降级为 BM25 单路
-        （且打 WARNING）。
-        """
+        （且打 WARNING）。"""
         raise NotImplementedError(
             "sqlite backend: search_knn 需要 sqlite-vec 扩展（向量检索属第 3 批，"
             "可选懒加载依赖）。本后端当前只有 BM25 全文检索可用；"
@@ -2897,11 +2807,10 @@ class SqliteStorage(StorageBase):
     def _iter_fragment_contents(self, batch: int) -> Iterator[str]:
         """分页遍历全库正文（`memory:frag:` 前缀）。
 
-        🔴 走**维护原语**（`scan_fragment_keys` + `get_fragments_batch`）而不是
+         走**维护原语**（`scan_fragment_keys` + `get_fragments_batch`）而不是
         本文件另开一条 SQL —— 同义词/词典与合并/遗忘共用同一条读路径，后端语义
         天然等价；逐条 `get_fragment` 则是 N+1 往返。
-        空正文跳过（返回的条数 = 有正文的碎片数，与 `_scan_coverage_note` 的口径对齐）。
-        """
+        空正文跳过（返回的条数 = 有正文的碎片数，与 `_scan_coverage_note` 的口径对齐）。"""
         cursor = ""
         while True:
             cursor, keys = self.scan_fragment_keys(
@@ -2922,9 +2831,7 @@ class SqliteStorage(StorageBase):
         为什么需要：分页原语在异常时是 **fail-open**（`scan_fragment_keys` /
         `get_fragments_batch` 都只打 WARNING 返回空/残缺）—— 对维护类入口来说，
         「扫到 200/300 条却报告成功」就是**静默少做一半活**。一条 COUNT 聚合即可
-        把这种形态变成可辨识的返回值。
-        ponytail: 一条 COUNT，无缓存；只在低频的维护入口跑，代价可忽略。
-        """
+        把这种形态变成可辨识的返回值。"""
         try:
             with self._lock:
                 total = self._db().execute(

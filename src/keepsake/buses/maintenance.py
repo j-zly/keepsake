@@ -1,6 +1,5 @@
 """合并 · 遗忘（维护）班车（in-process）：同主题碎片合并提炼 + 低价值碎片清理。
 
-收编自宿主 cron 的 `memory_maintenance_cron.sh` → `memory-maintenance.py`
 （仓外 `/root/.hermes/scripts/`）：
 
 * **dry-run / 实跑**：一轮维护要么**只算不写**（预演），要么**真跑**；
@@ -19,8 +18,7 @@
 与控制台 ``/api/v1/ops/merge`` / ``/api/v1/ops/forget`` 同一份判据：
 两边判据漂移才是真危险（备份导出的集合和真跑的集合对不上，等于没备份）。
 
-班车唯一入口是 ``run()``；禁止模块级副作用。
-"""
+班车唯一入口是 ``run()``；禁止模块级副作用。"""
 
 from __future__ import annotations
 
@@ -135,7 +133,7 @@ def run(*, dry_run: Optional[bool] = None) -> Tuple[bool, str]:
 
     summary = _summary(cons, forg, dry=False)
     errors = int(cons.get("errors") or 0)
-    # 🔴 合并有失败 ⇒ 这一轮**报红**（ok=False ⇒ 调度层落 ks_bus_state.ok=false
+# 合并有失败 ⇒ 这一轮**报红**（ok=False ⇒ 调度层落 ks_bus_state.ok=false
     # + rc=1，页面取色成红）。旧口径「整体崩才红」是壳脚本遗留，合并失败无人知。
     if errors:
         summary += f"；合并失败 {errors} 条"

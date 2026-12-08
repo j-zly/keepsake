@@ -1,18 +1,17 @@
 """认证端点：status / setup / login / logout / me。
 
-🔴 公开面**只有** status / setup / login 三条，且：
+公开面**只有** status / setup / login 三条，且：
 
 * `setup` 仅在「还没有管理员」时可用，已初始化 ⇒ 409（否则任何人都能抢注超管）；
 * `login` 的失败文案统一 —— 用户名不存在与口令错都是同一个 401；
 * 失败次数超限 ⇒ 429（限速在**校验口令之前**，所以第 6 次错密码根本不会去
   碰 PBKDF2，也不会刷 PBKDF2 拖慢服务）。
 
-🔴 **口令永不进响应体 / 审计 / 日志**：本模块只把 `password` 喂给
+**口令永不进响应体 / 审计 / 日志**：本模块只把 `password` 喂给
 `auth.check_password`，出错时的 detail 是写死的文案，不带任何用户输入。
 
 `change_password`（要会话）复用上面同一套限速与长度判据，处置口径：
-**保留当前会话、作废其余全部**，改前备份旧凭据文件再原子写回。
-"""
+**保留当前会话、作废其余全部**，改前备份旧凭据文件再原子写回。"""
 
 from __future__ import annotations
 
@@ -49,10 +48,9 @@ class LoginBody(BaseModel):
 class ChangePasswordBody(BaseModel):
     """`{"old_password": ..., "new_password": ..., "confirm": true}`。
 
-    🔴 三个字段全走 **POST body**：口令绝不进 URL（URL 会进浏览器历史、
+     三个字段全走 **POST body**：口令绝不进 URL（URL 会进浏览器历史、
     网关访问日志、Referer 头）。`confirm` 与其余写端点同款 —— 改密不可撤销
-    （别人登不进来，自己也得改用新口令），不许顺手点一下就生效。
-    """
+    （别人登不进来，自己也得改用新口令），不许顺手点一下就生效。"""
     old_password: str = ""
     new_password: str = ""
     confirm: bool = False
@@ -182,11 +180,10 @@ def auth_change_password(body: ChangePasswordBody, request: Request,
     4. **旧口令校验**（`check_password`，PBKDF2 + 恒时比较），不过 → 403；
     5. **备份旧凭据文件 → 原子写（0600）→ 作废其余会话 → 审计**。
 
-    🔴 **静态 token（脚本/MCP 通道）改不了口令**：它带来的 `session.username`
+     **静态 token（脚本/MCP 通道）改不了口令**：它带来的 `session.username`
     是 `"static-token"`，与 admin 记录里的 username 比不上 ⇒ 第 4 步必然 403。
     这正是要的 —— 脚本通道不该具备换管理员口令的能力。
-    🔴 口令明文不进审计 / 回包 / 错误消息：审计只记 `revoked_others` 与备份路径。
-    """
+     口令明文不进审计 / 回包 / 错误消息：审计只记 `revoked_others` 与备份路径。"""
     ip = _client_ip(request)
     username = str(session.get("username", ""))
     if auth_mod.rate_limited(ip, username):
@@ -203,7 +200,7 @@ def auth_change_password(body: ChangePasswordBody, request: Request,
         _cp_reject(403, "wrong_password", "旧密码不正确", username)
     auth_mod.clear_failures(ip, username)
 
-    # 🔴 备份必须在写之前：口令哈希丢了管理员就再也登不回来，这不是撤销能救的
+# 备份必须在写之前：口令哈希丢了管理员就再也登不回来，这不是撤销能救的
     backup = audit.backup_json(f"{_CP_ACTION}.{audit.stamp()}.json", auth_mod.load_admin())
     auth_mod.set_password(username, body.new_password)
     # 当前会话保留（改完密不该被自己踢回登录页），其余一律作废

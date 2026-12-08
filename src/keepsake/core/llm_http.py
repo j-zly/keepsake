@@ -2,7 +2,6 @@
 
 ## 为什么要这一层
 
-2026-11-15 用户拍板：**每张 LLM 类卡可独立选协议**。此前三处 LLM 调用
 （提炼/合并通道、检索筛选、控制台连通检测）各自硬编码「OpenAI 兼容
 `{base}/chat/completions` + Bearer」，换个协议就得改三处代码。本模块把
 「怎么拼请求、怎么读响应」收成一处，调用方只管传配置与消息。
@@ -32,8 +31,7 @@
 `cfg` 里属于**传输层**的键（`protocol` / `base_url` / `model` / `api_key` /
 `key_file` / `api_key_file` / `request_extra`）**不进 body**；其余键**原样透传**
 进 body（`request_extra` 单独合并在最后，可覆盖默认参数 —— 与 consolidator
-的既有语义一致）。**调用方只把自己要发出去的参数放进 cfg**。
-"""
+的既有语义一致）。**调用方只把自己要发出去的参数放进 cfg**。"""
 
 from __future__ import annotations
 

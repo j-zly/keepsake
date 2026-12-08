@@ -1,7 +1,6 @@
-"""
-与后端无关的检索共用逻辑 —— PostgreSQL / SQLite 两个后端**共用同一份实现**。
+"""与后端无关的检索共用逻辑 —— PostgreSQL / SQLite 两个后端**共用同一份实现**。
 
-🔴 **这是批 2 的架构重点**：检索后处理（RRF 融合 / v2 过滤 / 综合重排 / 批量载入）
+**这是批 2 的架构重点**：检索后处理（RRF 融合 / v2 过滤 / 综合重排 / 批量载入）
 与「排序权重公式」都是纯函数逻辑，只跟候选 dict 的形状有关，与后端怎么把候选取出来
 无关。两个后端各自抄一份 = 两边迟早漂移，且上层 `_rrf_fuse` / `_rerank_with_decay`
 按同样的键取值，一漂移就**静默错排**（不报错，只是排出来的东西不对）。
@@ -15,7 +14,7 @@
         _rrf_fuse = rrf_fuse            # ← 同一个对象
 
 好处：`PgStorage._rrf_fuse is SqliteStorage._rrf_fuse` 恒为 True（测试直接断言对象
-身份），且 AST 里全仓只有一处 `def`（不���能出现「同名两份实现」）。
+身份），且 AST 里全仓只有一处 `def`（不能出现「同名两份实现」）。
 
 每个函数以 `storage`（self）为第一参，因为它们要读 `self._final_limit` /
 `self._decay_half_days` 等实例权重。真正跟后端有关的部分收敛成两个**必须由每个后端
@@ -27,9 +26,7 @@
 其余全部共用。`storage.py` / `storage_pg.py` 都 `import keepsake.storage_shared`，
 两者之间**不互相 import**（storage_pg 只在文档里说明它对齐 storage 的语义）。
 
-历史上这些函数是 `RedisStorage` 的私有方法（2026-09 引入），本模块只是把它们搬到
-一起，函数体逐行未改（历史：当年由 Redis 侧行为不变兜底；Redis 后端已于 2026-11 移除）。
-"""
+历史上这些函数是 `RedisStorage` 的私有方法（2026-09 引入），本模块只是把它们搬到"""
 
 from __future__ import annotations
 
@@ -48,13 +45,11 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 logger = logging.getLogger("keepsake.storage_shared")
 
 # ---------------------------------------------------------------------------
-# 检索面长度地板（2026-10 ks_lenfloor）
 # ---------------------------------------------------------------------------
 #
-# 🔴 为什么从「硬上限 600」改成「可配置地板」：
+# 为什么从「硬上限 600」改成「可配置地板」：
 #    600 当年是「有效记忆通常 <600 字」的防噪音经验值，但生产实测有 **103 条
 #    600–2408 字符的正经结构化长条目**因此**整条隐身** —— 条目 `get` 取得到、
-#    `search` 零召回（最长的 2408 字；>5000 的 0 条）。用户拍板：不接受硬上限
 #    当产品边界 ⇒ 改成**可配置地板**，缺省 5000（生产现量全部放进来），
 #    真超长（>地板）仍按噪音滤掉。
 #
@@ -157,10 +152,9 @@ def max_content_len_from_config(cfg: Optional[Dict[str, Any]]) -> int:
     return resolve_max_content_len(raw)
 
 # ---------------------------------------------------------------------------
-# 分词口径单源（2026-10 ks_recall_v1）
 # ---------------------------------------------------------------------------
 #
-# 🔴 为什么要有这一节：改前**文档侧与查询侧走的是两套分词**，是「有索引却查不到」
+# 为什么要有这一节：改前**文档侧与查询侧走的是两套分词**，是「有索引却查不到」
 #   的第一号成因（生产实测：`search_bm25("StrategyCompare")` 返 0 条，而同一条碎片
 #   `content_tsv @@ plainto_tsquery('simple','回测')` = true）。
 #
@@ -190,11 +184,10 @@ _dict_warned = False
 def warn_if_domain_dict_missing() -> bool:
     """jieba 自定义领域词典不存在 ⇒ **只告警一次**的 WARNING，返回是否缺失。
 
-    🔴 为什么必须显式告警：文档侧与查询侧都靠这份词典把「回测」这类领域词切成
+     为什么必须显式告警：文档侧与查询侧都靠这份词典把「回测」这类领域词切成
     一个整词。词典缺失时两侧**仍然用 jieba 默认词典**（不是另一套实现，但切法会漂），
     而漂了的直接后果是「入库时切成 A、查询时切成 B」⇒ 静默 0 召回。
-    这类问题不报错、不打日志就完全不可见，所以这里明确说出来。
-    """
+    这类问题不报错、不打日志就完全不可见，所以这里明确说出来。"""
     global _dict_warned
     if _DOMAIN_DICT.exists():
         return False
@@ -217,17 +210,15 @@ def tsv_lexemes(text: str, stem: bool = True) -> List[str]:
     SQLite `unicode61` 本来就这么切，提前切只是为了让 Python 侧的
     doclen/tf/df 计数与索引侧的词元逐字对齐）。
 
-    🔴 2026-10 ks_stem_fix：**英文不再喂 jieba**。旧口径把整句先喂 jieba，
     用户词典里一有英文条目/碎片，整句英文就被切成 "vis" / "it" / "ed" 这类碎块
     ⇒ 索引侧存碎片、查询侧发整词 ⇒ 恒 0 命中（且不报错、不告警）。
     分词管道挪到 `domain/splitter.py` 单点实现（那里是 domain 层，不许反向
     import core ⇒ 词元正则另列一份，`LEXEME_RE` 与它逐字同形）。
 
-    🔴 `stem=True`（默认）：**英文词元追加 Porter2 词干化**（`splitter.stem_english`）
+     `stem=True`（默认）：**英文词元追加 Porter2 词干化**（`splitter.stem_english`）
     —— 这是「索引侧」那一半，与查询侧 `query_lexemes` 调**同一个函数**
     （对称铁律，见 domain/splitter.py 的注释）。
-    `stem=False` 用于**标签流**（标签是精确逗号边界判据，词干化会破坏它）。
-    """
+    `stem=False` 用于**标签流**（标签是精确逗号边界判据，词干化会破坏它）。"""
     warn_if_domain_dict_missing()
     from ..domain.splitter import segment_lexemes       # noqa: PLC0415 — 避免加载期环
     return segment_lexemes(text or "", stem=stem)
@@ -241,14 +232,12 @@ def query_lexemes(terms: List[str]) -> List[str]:
     再丢掉纯符号词元（拆完可能只剩标点）与纯数字里长度 ≤ 2 的碎渣（`09`/`22` 这类
     日期残片，留着只会把候选池灌满噪声）。**只增不减**：原来能命中的词一个都没丢。
 
-    🔴 2026-10 ks_en_stem：每个英文词元额外产出**词干**那一枚
     （`splitter.stem_english`，与索引侧同一个函数）⇒ 查 "runs" 能命中索引里的
     "run"（索引侧 "running" 也存成 "run"）。
-    🔴 **为什么原形那一枚还留着**（不是二选一）：存量行的 `content_tsv` 还没重算
+     **为什么原形那一枚还留着**（不是二选一）：存量行的 `content_tsv` 还没重算
     （重建脚本未跑）时，索引里是**未词干化**的旧词形；只发词干 ⇒ 那批数据在重建
     前**一条都搜不到**（单边词干化 = 召回全废）。原形留着 ⇒ 新旧两种索引都能命中，
-    召回面只增不减（同本节「只增不减」的老纪律）。
-    """
+    召回面只增不减（同本节「只增不减」的老纪律）。"""
     from ..domain.splitter import stem_english           # noqa: PLC0415 — 避免加载期环
 
     out: List[str] = []
@@ -282,10 +271,10 @@ def query_lexemes(terms: List[str]) -> List[str]:
 #: **零命中救援档**（子串匹配，见 PG 的 `_trgm_fallback_rows` / SQLite 的
 #: `_like_fallback_rows`）的**常数分**。
 #:
-#: 🔴 为什么是常数：子串命中没有 tf / doclen / df 口径 ⇒ BM25 公式用不了；
+#:  为什么是常数：子串命中没有 tf / doclen / df 口径 ⇒ BM25 公式用不了；
 #:    而「检索融合评分（RRF / BM25 公式）不动」是硬约束 ⇒ 不在这里新造一套
 #:    打分公式，只给一个固定值，让这些行能过 v2 的相似度地板（0.05）。
-#: 🔴 它**只在主路零命中时**出现 ⇒ 不与任何 BM25 分同场比较。
+#:  它**只在主路零命中时**出现 ⇒ 不与任何 BM25 分同场比较。
 TRGM_FALLBACK_SCORE = 1.0
 
 DECAY_HALF_DAYS = 60                     # 时间衰减半衰期（天）
@@ -295,15 +284,14 @@ HOT_TOPIC_BOOST = 1.2                   # 命中热门话题 ×1.2
 HOT_TOPIC_DECAY_HALF_DAYS = 30          # 热门话题时间衰减半衰期（天）
 
 # 检索产出的 fragment 里固定会出现的字段（后端共用的结果形状）。
-# 🔴 上层 `_rrf_fuse` / `_apply_v2_filters` 按同样的键取值，增删字段必须同步改这里。
+# 上层 `_rrf_fuse` / `_apply_v2_filters` 按同样的键取值，增删字段必须同步改这里。
 FRAGMENT_FIELDS = (
     "content", "tags", "category", "source", "created",
     "sentiment_score", "sentiment_label", "feedback_score",
     "invalid_at", "valid_until", "entities", "fragment_type",
 )
 
-# 🔴 **检索结果**的字段集（两后端必须逐字同形）。
-# `valid_until` 进结果：2026-10 ks_retrieval_v3 意图惰性过期后，
+# **检索结果**的字段集（两后端必须逐字同形）。
 # `apply_v2_filters` 的「第五道」要按 fragment 自身的 valid_until 当场判
 # 「过期 ⇒ 降级 + 剔除」；不读它就无法判断。`_load_fragments_by_keys` 之前
 # 只为「新版继承旧版名次」临时加载，**不动这条字段集合**。
@@ -314,7 +302,6 @@ SEARCH_FIELDS = (
 )
 
 # ---------------------------------------------------------------------------
-# 契约 v2：演化链 + 适用条件（2026-10 keepsake_contract_v2，Hy-Memory 移植）
 # ---------------------------------------------------------------------------
 #
 # 改的是什么：原来「顶掉」只有单向的 `superseded_by`，检索侧只能靠它**逐条剔除**，
@@ -331,13 +318,12 @@ CONTRACT_V2_COLUMNS = ("is_latest", "supersedes", "supersede_reason", "applicabi
 
 #: 检索侧「只要链头」的 SQL 判据（PG / SQLite 共用一份拼法，逐字对齐）。
 #: `COALESCE(..., '1')` 就是「老行 NULL 视为链头」这条纪律的落点。
-#: 🔴 **只加在检索侧**（`_search_filter_sql`）：常驻层（`list_by_tag` 的 core 列表）
+#:  **只加在检索侧**（`_search_filter_sql`）：常驻层（`list_by_tag` 的 core 列表）
 #:    **故意不加** —— 历史 core 条目照常可见，链身与否是「进不进检索」的事，
 #:    不是「还算不算一条记忆」的事。加在这里会让老 core 列表凭空少条目。
 CHAIN_HEAD_SQL = "COALESCE(is_latest, '1') <> '0'"
 
 #: 老库未迁移这四列时的修复 SQL —— **只报给人看，代码不擅自 ALTER 生产表**。
-#: 与 `api/routers/kb.py::_CTYPE_MIGRATION_HINT` 同款纪律；执行由主脑做
 #: （脚本落在 `docs/sql/20261018_contract_v2.sql`）。
 CONTRACT_V2_MIGRATION_HINT = (
     "ALTER TABLE ks_fragment ADD COLUMN IF NOT EXISTS is_latest text NOT NULL DEFAULT '1'; "
@@ -376,10 +362,9 @@ def parse_supersedes(existing: Any) -> List[str]:
       * 契约 v2 之后 = JSON 数组 `["key1","key2"]`；
       * 契约 v2 之前 = **裸 key 串**（解不开就当「单元素列表」读）。
 
-    🔴 单点化的理由：控制台要画「演化链」就得读回这根列，解析规则必须与写侧
+     单点化的理由：控制台要画「演化链」就得读回这根列，解析规则必须与写侧
     逐字同源 —— 两处各写一份，链在控制台上就会**断一截**（写的明明是数组，
-    读出来当裸串，于是只认得第一个 key）。
-    """
+    读出来当裸串，于是只认得第一个 key）。"""
     raw = (existing or "").strip() if isinstance(existing, str) else ""
     if not raw:
         return []
@@ -400,20 +385,17 @@ def is_chain_head(value: Any) -> bool:
     判错方向要是「老数据当成链身」，那一次迁移就把存量记忆整批从检索里抹掉。
     bytes（decode_responses=False）一并认。
 
-    单点化（2026-10 ks_retrieval_v3）：Redis 侧的 `_is_chain_body` 与 SQL 侧的
     `COALESCE(is_latest, '1') <> '0'` 现在都收口到这里 + `CHAIN_HEAD_SQL`，
-    「链头 vs 链身」这条判据整个仓库只允许这两个出口说。
-    """
+    「链头 vs 链身」这条判据整个仓库只允许这两个出口说。"""
     if isinstance(value, (bytes, bytearray)):
         value = value.decode("utf-8", "replace")
     return str(value or "1").strip() != "0"
 
 
 # ---------------------------------------------------------------------------
-# 乐观并发版本号 rev（2026-10 ks_memory_rev_cas）
 # ---------------------------------------------------------------------------
 #
-# 🔴 **为什么是乐观并发（CAS），不是悲观锁**：共享记忆被多个代理同时读写，
+# **为什么是乐观并发（CAS），不是悲观锁**：共享记忆被多个代理同时读写，
 #   悲观持有锁会引出「孤儿锁 / TTL / 续期 / 崩溃释放」一整套子系统，而代理
 #   随时可能被杀掉 ⇒ 锁会跟着进坟墓。乐观并发只多存一列：读的时候把 rev
 #   带出来，写的时候声明 expected_rev，对不上就**拒绝并回最新内容**，
@@ -430,10 +412,9 @@ DEFAULT_REV = "1"
 def rev_of(row: Any) -> str:
     """取一条碎片的 rev（缺列 / 空值 ⇒ '1'）。
 
-    🔴 **缺列环境容错**：老库未迁移时读路径根本 SELECT 不到 rev（列清单被
+     **缺列环境容错**：老库未迁移时读路径根本 SELECT 不到 rev（列清单被
     剔掉了）⇒ 这里兜成 '1'。调用方拿到的是「和迁移前一样」的版本号，
-    不会因为缺列而把所有写都拒掉（那等于全库只读，比不做还糟）。
-    """
+    不会因为缺列而把所有写都拒掉（那等于全库只读，比不做还糟）。"""
     if isinstance(row, dict):
         value = row.get(REV_COLUMN)
     else:
@@ -568,15 +549,13 @@ _SCORING_NOW: Optional[datetime] = None
 def scoring_now() -> datetime:
     """评分路径统一读这里的时间。**默认 = 真实墙钟，与引入本函数之前逐字一致。**
 
-    为什么要有（2026-10-12 实测）：`rerank_with_decay` 的时衰减、`match_hot_topics`
     的热词衰减都以「查询那一刻」求值 ⇒ 同一行两次查询分数就不同；两条 `bm25`/`sim`
     逐位相同、只差 1e-7 级衰减项的行，**1.5 秒内会互相穿过**（诊断实录：round0
     A 领先 5.2e-8、round1 B 反超 1.3e-8）⇒ 评测「同题连跑 3 轮 key 序列逐字相同」
     偶发失败。评测器用 `frozen_scoring_now()` 把时钟钉死即可复现；生产不冻结。
 
-    🔴 写路径（`store()` 落 `created`、timeline/时间戳落库）**不许**读本函数 ——
-    冻住写时间会污染数据。只有「按当前时间算权重」的读路径才走这里。
-    """
+     写路径（`store()` 落 `created`、timeline/时间戳落库）**不许**读本函数 ——
+    冻住写时间会污染数据。只有「按当前时间算权重」的读路径才走这里。"""
     return _SCORING_NOW if _SCORING_NOW is not None else datetime.now(timezone.utc)
 
 
@@ -614,7 +593,7 @@ def frozen_scoring_now(ts: Optional[datetime] = None):
 #: `tags TAG SEPARATOR ,`（RediSearch 按逗号切 token 后精确匹配）。
 #: 所以 SQL 侧的命中判据必须是「**逗号**边界上的完整标签相等」。
 #:
-#: 🔴 历史上这里写的是「**竖线**包裹 + 子串」（`instr('|'||tags||'|', '|tag|')`），
+#:  历史上这里写的是「**竖线**包裹 + 子串」（`instr('|'||tags||'|', '|tag|')`），
 #:    竖线在库里根本不存在 ⇒ 只要该行有第二个标签就永远匹配不上（`tag_filter`
 #:    非空时召回恒 0，`agent:` 隔离同病）。现在改成逗号边界，语义对齐 Redis。
 #: 用 `instr`/`replace` 而不是 `LIKE`：tag 里的 `%` `_` 不当通配符；
@@ -623,7 +602,6 @@ def frozen_scoring_now(ts: Optional[datetime] = None):
 #: （实测 PG 18.6 报 `function instr(text, unknown) does not exist`）⇒ PG 侧必须用
 #: `strpos`，SQLite 侧才是两参的 `instr`。
 #:
-#: ponytail: 空格容错只做「逗号两侧各一个空格」这一轮 replace（迁移进来的原样行
 #:            就是 `c, d` 这种形态）。连续多个空格（`a,  b`）不归一，若真出现
 #:            再把这两层 replace 套两遍即可 —— 现在不套，避免每行多两次字符串扫描。
 _TAG_COL_NORM = "replace(replace(',' || {col} || ',', ' ,', ','), ', ', ',')"
@@ -666,7 +644,7 @@ def tags_match_exact(tags: Any, wanted: Iterable[str]) -> bool:
 # 治理保留标签（单一判据：提炼 cron 与控制台写端点共用本节）
 # ---------------------------------------------------------------------------
 #
-# 🔴 为什么必须单点（实测事故 + 复发路径）：
+# 为什么必须单点（实测事故 + 复发路径）：
 #   `core` / `core_candidate` / `shared` / `agent:*` 是**治理保留字** —— 谁
 #   能声明它们，等于谁就能决定「这条记忆是否进常驻、是否进候选审核队列、
 #   是否归属某个代理」。自动提炼的 LLM 无权声明（它聊到「候选审核」就会
@@ -687,22 +665,20 @@ RESERVED_TAG_EXACT = frozenset({CORE_TAG, "core_candidate", SHARED_TAG})
 #: 前缀即保留的标签族（代理归属由存储层按 `_agent_id` 注入，不是调用方能填的）。
 RESERVED_TAG_PREFIX = "agent:"
 
-#: 🔒 治理前缀族（sanitize 判定用）：`agent:` 归属 + `tier:` 班车时间线戳 +
+#:  治理前缀族（sanitize 判定用）：`agent:` 归属 + `tier:` 班车时间线戳 +
 #: `core:` 豁免命名空间。S10 造 `core:permanent`/`tier:demote-nominated` 时漏
-#: 登记本表，蒸馏件从正文抄词即可自封豁免（2026-12-07 实锤：04e2eb720b1a）。
 #: 注意：归属注入/解析（agent_tag、_reattribute）仍单认 `RESERVED_TAG_PREFIX`，
 #: 本元组只用于「是不是保留字」的剥离判据。
 RESERVED_TAG_PREFIXES = ("agent:", "tier:", "core:")
 
 #: **无归属**条目的归属桶（`daily_counts_by_agent` 契约里的 `"-"`）。
-#: 🔴 老库里没打 `agent:` 标签的条目归这一桶（前端显示「未标注」）——
+#:  老库里没打 `agent:` 标签的条目归这一桶（前端显示「未标注」）——
 #:    不假装它是某个代理写的，也不把它摊到别人头上。
 UNATTRIBUTED_AGENT = "-"
 
-#: **受控**元认知标签（2026-10 keepsake_reconcile_v2，Hy-Memory `models/memory.py:169-207`
 #: 的薄版）—— 提炼管线对自己产出的**自评**，声明它们不改变任何人的权限。
 #:
-#: 🔴 为什么它们不是上面那个 `RESERVED_TAG_EXACT` 的同类：治理保留字（`core` /
+#:  为什么它们不是上面那个 `RESERVED_TAG_EXACT` 的同类：治理保留字（`core` /
 #:    `core_candidate`）是「谁能声明它，决定一条记忆进不进常驻/审核队列」，谁
 #:    声明都危险，所以一律剥；而 `low_confidence` / `context_dependent` 只描述
 #:    「这条自己拿不准 / 只在特定语境下成立」—— 它不参与召回、排序、注入判据
@@ -723,10 +699,8 @@ def sanitize_distill_tags(raw: Any) -> str:
     剥掉的自造标签**不报错也不记 touched**：自动提炼无权声明任何东西，剥掉继续
     写即可（与提炼侧调 `sanitize_reserved_tags(forbid=())` 同款取舍）。
 
-    ponytail: 只做「白名单里有没有」+ 去重两件事，**不做大小写归一** ——
     `Low_Confidence` 与 `low_confidence` 是两个不同的标签，放行前者的判据只会有
-    一处（这里），归一了就等于承认两种写法等价、而全库未必是那么写的。
-    """
+    一处（这里），归一了就等于承认两种写法等价、而全库未必是那么写的。"""
     allowed = set(META_COGNITIVE_TAGS)
     kept: List[str] = []
     for t in (x.strip() for x in str(raw or "").split(",")):
@@ -745,9 +719,7 @@ def sanitize_reserved_tags(raw: Any, forbid: Tuple[str, ...] = ()) -> Tuple[str,
     静默丢数据。自动提炼（`cron/memory_distill.py`）传空 `forbid`：它无权声明，
     剥掉继续写。
 
-    ponytail: 不做去重与顺序重排 —— 判据只有「是不是保留字」，其余语义
-    （重复标签要不要合并）由存储层的 tags 列自己兜，多做一层就多一处口径。
-    """
+    （重复标签要不要合并）由存储层的 tags 列自己兜，多做一层就多一处口径。"""
     banned = set(forbid)
     kept: List[str] = []
     touched: List[Tuple[str, str]] = []
@@ -765,25 +737,22 @@ def sanitize_reserved_tags(raw: Any, forbid: Tuple[str, ...] = ()) -> Tuple[str,
 def agent_tag(agent_id: str) -> str:
     """代理归属标签（`agent:<id>`）—— 归属的**唯一落库形态**。
 
-    🔴 碎片的归属**没有独立列**：`ks_fragment` 里没有 `agent_id` 列，归属就是
+     碎片的归属**没有独立列**：`ks_fragment` 里没有 `agent_id` 列，归属就是
     `tags` 里的这一个词（`store()` 按 `_agent_id` 注入，见各后端实现）。
-    所以「改 agent_id」在存储层的全部含义 = **把这个词换掉**。
-    """
+    所以「改 agent_id」在存储层的全部含义 = **把这个词换掉**。"""
     return f"{RESERVED_TAG_PREFIX}{agent_id or ''}"
 
 
 def replace_agent_tag(tags: str, old_id: str, new_id: str) -> str:
     """`tags` 里的 `agent:<old>` 精确换成 `agent:<new>`；没命中就原样返回。
 
-    🔴 为什么必须按**标签边界**换、不能 `str.replace`：标签之间用逗号分隔，
+     为什么必须按**标签边界**换、不能 `str.replace`：标签之间用逗号分隔，
     而 `agent:win` 是 `agent:win-desktop` 的前缀 ⇒ 子串替换会把**另一个代理**
     的归属也改掉（两个代理的记忆互相污染，事后从库里看不出来）。
     判据与 `tag_match_sql` 一致：**逗号边界上的完整标签相等**。
 
-    ponytail: 只换**首个精确相等**的那个标签（归属标签本来就只该有一个），
     不做「把所有 agent: 前缀的标签都重写一遍」—— 那是另一个动作
-    （把一条记忆改归别人），语义不同，不能混在「改 id」里。
-    """
+    （把一条记忆改归别人），语义不同，不能混在「改 id」里。"""
     old_tag = agent_tag(old_id)
     new_tag = agent_tag(new_id)
     if not old_id or not new_id or old_tag == new_tag:
@@ -798,14 +767,13 @@ def replace_agent_tag(tags: str, old_id: str, new_id: str) -> str:
 def stamp_owner_tag(tags: str, owner_agent_id: str) -> str:
     """按归属代理 id 盖 `agent:<id>` 标签（**旧的 `agent:` 全替换**）。
 
-    🔴 归属**只认这一处注入**：调用方自报的 `agent:xxx` 一律剥掉 ——
+     归属**只认这一处注入**：调用方自报的 `agent:xxx` 一律剥掉 ——
     **不许自报归属**。远端代理的归属由**凭据反查**得出
     （MCP `memory_add` → `provider.add(caller_agent_id=…)` →
     存储层 `store(owner_agent_id=…)`）；本机直写/提炼管线路径不传这个参数
     ⇒ 落进程默认身份（`self._agent_id`）。
 
-    `owner_agent_id` 为空 ⇒ **原样返回**（不盖任何归属标签）。
-    """
+    `owner_agent_id` 为空 ⇒ **原样返回**（不盖任何归属标签）。"""
     owner = str(owner_agent_id or "").strip()
     if not owner:
         return tags or ""
@@ -819,7 +787,6 @@ def stamp_owner_tag(tags: str, owner_agent_id: str) -> str:
 # 检索可见性（非 primary）—— 三后端共用一份口径
 # ---------------------------------------------------------------------------
 #
-# 🔴 **口径**（2026-10 ks_search_core_filter，与 core_list 侧
 #    `govern/visibility.py::visible_core_fragments` **同口径**）：
 #
 #     非 primary 看得见一行 ⇔
@@ -837,7 +804,7 @@ def stamp_owner_tag(tags: str, owner_agent_id: str) -> str:
 #     侧对同一条老条目给同一个答案，否则「常驻层看得见、检索看不见」这种
 #     半拉子状态最难查。
 #
-# 🔴 **为什么落在这里**：判据散在三个后端各写一份，第三份迟早漏掉前两份的收紧
+# **为什么落在这里**：判据散在三个后端各写一份，第三份迟早漏掉前两份的收紧
 #    （PG/SQLite 走 SQL 片段、Redis 的 RediSearch 查询语言表达不了 ③ 那一档 ⇒
 #    只能取回后在 Python 侧过同一把尺子）。这里是**唯一**那份口径。
 
@@ -909,7 +876,7 @@ def row_visible_after_core_narrow(tags: Any, visible_owners: Iterable[str]) -> b
     """**core 那一档**的归属收窄（历史：Redis 侧专用 —— 判据就是
     `row_visible_to_non_primary`，不多不少）。
 
-    🔴 为什么只收 core 那一档：RediSearch 的查询语言只能做「标签并集」，
+     为什么只收 core 那一档：RediSearch 的查询语言只能做「标签并集」，
     表达不了 ③ ——「有 `core` **且**没有 `agent:`」不是并集，是**差集**（索引又
     没有 `WITHSUFFIXTRIE` ⇒ `agent:*` 前缀匹配用不了）⇒ core 的归属收窄只能
     在候选取回后做。**其余两档（可见归属 / `shared`）由查询式里的标签并集负责**
@@ -920,8 +887,7 @@ def row_visible_after_core_narrow(tags: Any, visible_owners: Iterable[str]) -> b
       * core + 自己的/共享集的归属 ⇒ 留
       * core + **无归属**（老数据）⇒ 留
       * core + 共享层 ⇒ 留（SQL 的 `shared` 分支）
-      * 不带 core ⇒ 留（查询式已按归属/shared 收过）
-    """
+      * 不带 core ⇒ 留（查询式已按归属/shared 收过）"""
     tag_set, _ = _split_tags(tags)
     if CORE_TAG not in tag_set:
         return True
@@ -1012,11 +978,10 @@ def hot_topic_weighted_hits(
 def load_fragments_by_keys(storage: Any, keys: List[str]) -> Dict[str, Dict[str, Any]]:
     """按 key 一次性载入多条 fragment（字段与 search_bm25 产出一致）。
 
-    ⚠️ 必须由后端的 `_fetch_fragments(keys)` 批量取 —— 逐条读就是 N+1 往返
+     必须由后端的 `_fetch_fragments(keys)` 批量取 —— 逐条读就是 N+1 往返
     （Redis 侧实测 0.17s/次，一次查询能白加 1 秒延迟）。
 
-    本函数只做「缓存 + 字段筛选 + _key 标注」，怎么取由后端决定。
-    """
+    本函数只做「缓存 + 字段筛选 + _key 标注」，怎么取由后端决定。"""
     out: Dict[str, Dict[str, Any]] = {}
     if not keys:
         return out
@@ -1093,7 +1058,6 @@ def tiebreak_by_key(
 ) -> List[Dict[str, Any]]:
     """**并列 tiebreaker**：同分时按 `key` 字典序（升序）定序。
 
-    🔴 为什么需要（2026-10 ks_recall_v1 验收锚点）：排序只用一个分字段，而分是
     浮点连乘（sim × decay × emotion × feedback × hot × attention），**同分极其常见**
     （BM25 归一化后大量候选挤在同一个值上）。`list.sort` 稳定 ⇒ 同分行沿用输入次序，
     而输入次序来自候选 SQL 的返回序 / HNSW 的近似返回序，跨次运行不保证一致 ⇒
@@ -1102,8 +1066,7 @@ def tiebreak_by_key(
     规则：**只改同分项之间的相对次序**，不改任何一行的分数、不改条数、不改分档。
     无 `_key` 的行按 `or ""` 兜底 ⇒ 同分时排在有 key 的行**之前**（检索结果恒带
     `_key`，这条只兜异常形状；PG 侧原 docstring 写的是「排在最后」，与代码不符，
-    这里按代码的实际行为写，别再让文档骗人）。
-    """
+    这里按代码的实际行为写，别再让文档骗人）。"""
     if len(fragments) < 2:
         return fragments
     return sorted(fragments,
@@ -1126,9 +1089,8 @@ def is_stale_flagged(tags: Any) -> bool:
     * 逐 token 精确边界匹配：`superseded-by-memory:frag:xxx` 这类**带值形态**按
       前缀命中（打标签者写明被谁取代 ⇒ 更强作废语义）；
       `not-deprecated` 这种**不误命中**（token 边界保护，同 tag_match_sql 纪律）。
-    * 🔴 判据单点：检索面（apply_v2_filters）与常驻注入面（provider._core_fragments）
-      共用本函数，禁止任何一侧自造第二份词表。
-    """
+    *  判据单点：检索面（apply_v2_filters）与常驻注入面（provider._core_fragments）
+      共用本函数，禁止任何一侧自造第二份词表。"""
     if not isinstance(tags, str) or not tags:
         return False
     for tok in tags.split(","):
@@ -1235,7 +1197,6 @@ def apply_v2_filters(storage: Any, fragments: List[Dict[str, Any]]) -> List[Dict
             kept.append(f)
         after_super = kept
 
-    # 第五道：意图惰性过期（2026-10 ks_retrieval_v3 借鉴 Hy-Memory）
     # 读路径顺手做：带 valid_until 且已过期的条目当场降级 + 从本次结果剔除。
     # 不增定时任务、不改 valid_until 现存语义（过去 valid_until 仍由检索过滤先挡掉）。
     # fail-open：降级失败（get_fragment / update_fragment_fields 抛错）只 debug，
@@ -1252,12 +1213,11 @@ def apply_v2_filters(storage: Any, fragments: List[Dict[str, Any]]) -> List[Dict
         after_expire.append(f)
     after_super = after_expire
 
-    # 第六道（2026-11 ks_stale_gate）：stale 标签**机械排除**（治理原则：纪律⇒机制）。
     # 背景实测（#178 后续，zly-hermes seq433 出证据）：演化链旧副本行被人工墓碑化打上
     # superseded / superseded-by-* / stale-key / stale-copy / deprecated 标签后，检索面
     # 照样召回且可拿高分居首（:1793603013 实测 0.176）⇒「命中旧行以权威条为准」只是
     # 纪律不是机制。打标签=声明作废，本闸无条件执行该声明。
-    # 🔴 数据面：PG/SQLite 薄候选行**不带真 tags**（corrected 是合成值 `"corrected"`，
+# 数据面：PG/SQLite 薄候选行**不带真 tags**（corrected 是合成值 `"corrected"`，
     #    会把同行真 stale 声明遮住），所以**一律**走 `_fetch_tags(keys)` 批量取真值兜底
     #    （与 `_fetch_superseded_by` 同款钩子模式，禁 N+1；候选 ≤200 行一条 SQL）。
     #    行内 tags 只作第二保险（Redis 等自带 tags 的后端钩子缺失时仍能排）。
@@ -1305,11 +1265,10 @@ def rerank_with_decay(
     BM25 模式: combined = BM25归一化得分 × 时间衰减 × 情绪权重 × 反馈权重 × 热门权重 × 注意力权重
     KNN 模式:   combined = (1 - 余弦距离/2) × 时间衰减 × 情绪权重 × 反馈权重 × 热门权重 × 注意力权重
 
-    🔴 KNN 的 `score_key` 语义 = **余弦距离**（越小越近），与 Redis
+     KNN 的 `score_key` 语义 = **余弦距离**（越小越近），与 Redis
     `DISTANCE_METRIC COSINE` 返回的 doc.score 一致；PG 侧用 `<=>` 算余弦距离，
     量纲对齐后才可共用本函数。BM25 的原始分先做 min-max 归一化，
-    故 PG 侧 `ts_rank_cd` 的具体刻度不影响最终排序（只影响 _sim 的相对比例）。
-    """
+    故 PG 侧 `ts_rank_cd` 的具体刻度不影响最终排序（只影响 _sim 的相对比例）。"""
     if not fragments:
         return fragments
 
@@ -1383,7 +1342,7 @@ def rerank_with_decay(
             feedback_w = 1.0
 
         # 3d: 热门话题加权
-        # 🔴 读**实例**上的配置（与情绪/反馈/注意力同一口径），模块常量仅作兜底。
+# 读**实例**上的配置（与情绪/反馈/注意力同一口径），模块常量仅作兜底。
         # 这里原本直接读 HOT_TOPIC_BOOST ⇒ `hot_topic_boost` 配置项从头到尾是死的：
         # 传什么都不影响重排。现 getattr 兜底，老对象/桩对象行为不变（默认仍是 1.2）。
         hot_boost = getattr(storage, "_hot_topic_boost", HOT_TOPIC_BOOST)
@@ -1397,7 +1356,7 @@ def rerank_with_decay(
                 elif hits >= 1:
                     hot_w = 1.0 + (hot_boost - 1.0) * (hits / 3.0)
             except Exception as e:
-                # 🔴 静默降级不可接受：排序五因子整段死掉也必须吭声（判据本身不动）
+# 静默降级不可接受：排序五因子整段死掉也必须吭声（判据本身不动）
                 logger.warning("keepsake: 加权查询失败(%s)，本条按权重1.0降级", e)
 
         # 3e: 注意力加权
@@ -1406,7 +1365,7 @@ def rerank_with_decay(
             try:
                 attn_w = storage.match_attention(content)
             except Exception as e:
-                # 🔴 同上：注意力加权查询失败必须吭声（权重回落 1.0）
+# 同上：注意力加权查询失败必须吭声（权重回落 1.0）
                 logger.warning("keepsake: 加权查询失败(%s)，本条按权重1.0降级", e)
 
         frag["_combined_score"] = sim * decay * emotion_w * feedback_w * hot_w * attn_w
@@ -1427,7 +1386,7 @@ def rerank_with_decay(
 # 语料维护的纯计算：同义词发现 + jieba 用户词典（SQLite / PostgreSQL 共用）
 # ---------------------------------------------------------------------------
 #
-# 🔴 **为什么这一段也共用**（与上面的检索后处理同一个理由）：`discover_synonyms`
+# **为什么这一段也共用**（与上面的检索后处理同一个理由）：`discover_synonyms`
 #    的判定链（降噪筛 → 词频门槛 → Jaccard/共现 → 每词条截断 → 与手工项合并）
 #    逐条都在两个后端的 `discover_synonyms` 里各写一遍的话，两边迟早漂移 ——
 #    而同义词表是**检索查询式扩展**的输入（`_expand_terms`），漂移的表现是
@@ -1439,7 +1398,6 @@ def rerank_with_decay(
 # Redis 侧**没有**并进来：它的截断排序（只按 Jaccard 分、不定字典序 tiebreak）
 # 与合并循环（一趟 + `if word in merged: continue`，结果依赖 set 迭代序 ⇒
 # 同一语料两次运行结果不同）是**已知的历史行为**，改成与另两侧一致属于
-# 改 Redis 既有行为，任务书明确禁止（见本次 verdict）。
 
 #: 同义词发现的降噪黑名单（与历史 `RedisStorage.discover_synonyms` 的局部常量逐条同源：
 #: 2 字母高频虚词 + jieba 切英文常见碎块）。
@@ -1454,7 +1412,6 @@ DENOISE_STOPWORDS = frozenset({
 #: 每词条同义表上限（防 hub 式泛连）—— 同 Redis 侧 `_MAX_SYNS_PER_WORD`
 MAX_SYNONYMS_PER_WORD = 8
 
-#: 🔴 2026-11 synonym_giant_group_guard：**同义组**规模上限（组 = 同义词图上的
 #: 连通分量，按**词数**计）。
 #:
 #: 为什么每词条上限（`MAX_SYNONYMS_PER_WORD`）不够：它只管**单个词**的同义表长度，
@@ -1467,18 +1424,15 @@ MAX_SYNONYMS_PER_WORD = 8
 #: 别处再抄一份就会漂（两处口径不一致 = 上限形同虚设）。
 MAX_SYN_GROUP = 8
 
-#: 🔴 2026-11 synonym_giant_group_guard：巨型组告警的**去重集合**（进程内）。
 #: 同一个巨型组每被查一次就 WARNING 一次 ⇒ 日志被刷爆；按组去重，每个组只报一次
 #: （首次仍留痕，不静默跳过）。
 _GIANT_GROUP_WARNED: set = set()
 
-#: 🔴 2026-11 synonym_giant_group_guard：同义并入的**共现次数下限**（兜底常量）。
 #:
 #: 现门槛字段 `synonym_min_co_occurrence` 在「只靠 Jaccard」那条成对路径上**形同虚设**
 #: —— 改前那条路径**不要求任何绝对共现数**（低频词之间共现一次就算同义）⇒ 链式泛连
 #: 出巨型组（生产最大 840 词/组）。
 #:
-#: 取值出处：2026-11 生产同义词巨型组事故复盘 —— 巨型组里的边绝大多数只共现过 2~3 次；
 #: **5 次**是「共现关系成立」的下限（比字段默认 3 更严一档、比每词条上限 8 更紧）。
 #: 字段本身无效/形同虚设（<=1 ⇒ 共现一次即算同义）时用它顶替。
 MIN_COOCCURRENCES = 5
@@ -1517,15 +1471,14 @@ def synonym_words(content: str) -> List[str]:
 def jieba_dict_words(content: str) -> List[str]:
     """正文 → jieba 用户词典的候选词（比 `synonym_words` 宽一档）。
 
-    🔴 两条口径**故意不同**（与 Redis/SQLite 侧逐条一致）：同义词表要的是
+    两条口径**故意不同**（与 Redis/SQLite 侧逐条一致）：同义词表要的是
     「能扩召回的词」，用户词典要的是「jieba 切不开的词」⇒ 这里**不**套
     `DENOISE_STOPWORDS` 与 ASCII 短词判据，只保留长度/停用词/纯数字三条。
 
-    🔴 2026-10 ks_stem_fix：**纯 ASCII 候选不进词典**（判据在选词那一步，
-    `jieba_dict_keep`）—— 英文词此后永不经过 jieba，词典里留英文条目/碎片
+    **纯 ASCII 候选不进词典**（判据在选词那一步，`jieba_dict_keep`）——
+    英文词此后永不经过 jieba，词典里留英文条目/碎片
     只会把整句英文按碎片切开（"visited" → "vis" + "it" + "ed"）。
-    本函数仍照旧**收**这些候选（候选集 ≠ 选词结果），由选词那一步统一剔。
-    """
+    本函数仍照旧**收**这些候选（候选集 ≠ 选词结果），由选词那一步统一剔。"""
     import jieba                                        # noqa: PLC0415
     from ..domain.splitter import _STOP_WORDS                   # noqa: PLC0415
 
@@ -1562,7 +1515,6 @@ def discover_synonym_pairs(
 ) -> Tuple[Dict[str, set], int]:
     """候选词两两配对 → `{词: {同义词}}`（每词条截断到 8）+ 配对数。
 
-    🔴 2026-11 synonym_giant_group_guard —— 成对判据由「Jaccard **或** 共现」改成
     **两者同时满足**：
 
         Jaccard >= `jaccard_threshold`  **且**  共现次数 >= 共现下限
@@ -1572,9 +1524,7 @@ def discover_synonym_pairs(
     组头 task/ssh/agent/the）。共现下限**沿用现成门槛字段** `min_co_occurrence`
     （运维配多少用多少）；字段本身无效/形同虚设（<=1）时用兜底常量
     `MIN_COOCCURRENCES` 顶替（取值出处见该常量注释）。
-    中文对额外要求至少一方是 ≥2 字汉字。
-    """
-    # ponytail: O(候选数²)。候选由词频门槛压住（默认 10 次），
+    中文对额外要求至少一方是 ≥2 字汉字。"""
     # 语料再大一个数量级时该换 MinHash/SIMHash，改动点只在这一个循环里。
     cooc_floor = int(min_co_occurrence) if int(min_co_occurrence) >= 2 else MIN_COOCCURRENCES
     candidates = {w for w, f in word_freq.items() if f >= min_word_freq}
@@ -1599,7 +1549,7 @@ def discover_synonym_pairs(
                     pair_score.get((word_a, word_b), 0.0), jaccard)
 
     # 每词条上限 8：按 Jaccard 降序截断（hub 式泛连被剪掉）。
-    # 🔴 平手时**再按词字典序**定序：只按分数排的话，同分项的先后取决于
+# 平手时**再按词字典序**定序：只按分数排的话，同分项的先后取决于
     #    `set` 的迭代序（PYTHONHASHSEED 随机化）⇒ 同一份语料重跑得到不同的表，
     #    「机械对照」根本无法成立。
     capped: Dict[str, set] = {}
@@ -1617,15 +1567,13 @@ def discover_synonym_pairs(
 def stem_synonym_map(syn_map: Dict[str, set]) -> Dict[str, set]:
     """同义词表 → **英文词条按词干**的形态（中文词条原样）。
 
-    🔴 **为什么要词干化**（2026-10 ks_en_stem）：索引侧与查询侧现在都按 Porter2
     词干建索引（`tsv_lexemes` / `query_lexemes`），同义词表若还存原形，
     扩出来的词进查询式后被词干化 → 与索引里的词干对不上 ⇒ 「同义词联动」这条
     召回面静默失效（查 "discover" 命中不了索引里的 "generat"）。
-    🔴 **为什么要在这里（合并边界）而不是写入边界**：合并后再词干化会把
+     **为什么要在这里（合并边界）而不是写入边界**：合并后再词干化会把
     "generate" 与 "generates" 折成同一个 key ⇒ 两次 INSERT 撞同一行 ⇒
     **后写的覆盖先写的，同义词被洗掉**。在合并前词干化 ⇒ 全表只有一条轨道。
-    词干化后出现的「自己指自己」（"generat" → {"generat"}）在这里剔掉。
-    """
+    词干化后出现的「自己指自己」（"generat" → {"generat"}）在这里剔掉。"""
     from ..domain.splitter import stem_english           # noqa: PLC0415 — 避免加载期环
 
     out: Dict[str, set] = {}
@@ -1647,25 +1595,19 @@ def merge_synonym_maps_guarded(
     """已有（手工/历史）项 + 自动发现项 → 最终 `{词: {同义词}}` + **被跳过的合并次数**。
 
     已有项优先、**不被自动发现覆盖**（手工添加的词条不该被一次 rebuild 洗掉）。
-    🔴 **两趟 + 排序遍历**：若一趟遍历且 `if word in merged: continue`，某词若先
+     **两趟 + 排序遍历**：若一趟遍历且 `if word in merged: continue`，某词若先
     作为别人的反向映射被建出来，它自己的同义表就被这一句跳过 ⇒ 结果取决于
     「谁先被遍历」，而遍历序来自 `set` 迭代序（PYTHONHASHSEED 随机化）⇒
     同一份语料两次运行结果不同，逐 term 对照无从谈起。先按 term 排序、先铺已有
     项、再统一补反向 ⇒ 结果与遍历序完全无关。
-    🔴 2026-10 ks_en_stem：合并**之前**两侧都按词干归一（`stem_synonym_map`）——
     同义词表因此只有一条轨道（词干），不会「原形一行、词干一行」双轨并存。
 
-    🔴 2026-11 synonym_giant_group_guard —— **组规模硬上限 + 并查集探测**：
     合并前用并查集（union-find）维护「同义组」（= 同义词图上的连通分量）的规模；
     **任一目标组规模将超上限**（`max_group`，缺省 `MAX_SYN_GROUP`=8，可覆写）时
     **整次合并跳过**（不截断、不部分合并），并计入返回值 `skipped`（跑批日志里
     也会打出这个计数）。
     改前没有这一层：链式泛连能一路并成 840 词/组（生产实测），检索侧一展开就把
-    BM25 查询式撑成几百词。
-
-    已有（手工/历史）项**不受上限约束、原样保留** —— 存量脏数据的清理由主脑另做
-    （见任务书），本单只防「继续长胖」；上限只约束**新合并进来的**边。
-    """
+    BM25 查询式撑成几百词。"""
     existing = stem_synonym_map(existing)
     discovered = stem_synonym_map(discovered)
 
@@ -1762,7 +1704,6 @@ def synonym_rows(merged: Dict[str, set]) -> List[Tuple[str, str]]:
 def jieba_dict_keep(word: str) -> bool:
     """词条该不该进 jieba 用户词典（**纯 ASCII 一律不进**）。
 
-    🔴 2026-10 ks_stem_fix：英文词此后**永远不经过 jieba** —— 分词管道改成
     「ASCII 词先摘出、其余段才进 jieba」（`domain/splitter.py` 的
     `segment_lexemes`）⇒ 词典里再留英文条目/碎片**只会制造切词碎片**：
     jieba 拿 "it" / "ie" / "ed" 这类碎片去切**整句英文**
@@ -1772,8 +1713,7 @@ def jieba_dict_keep(word: str) -> bool:
     正是词典该管的事。
 
     判据单点在这里（PG / SQLite 两个 `generate_jieba_dict` 都调它），
-    别处再抄一份就会漂。
-    """
+    别处再抄一份就会漂。"""
     return not str(word).isascii()
 
 
@@ -1788,12 +1728,11 @@ def jieba_dict_entries(
     排序键固定成字典序（Redis 侧只按 `-词频` + dict 插入序，同频词的行序跨后端
     对不齐）—— 见 `generate_jieba_dict` 的 docstring。
 
-    🔴 2026-10 ks_stem_fix：**纯 ASCII 词条一律不进分词词典**（判据见
-    `jieba_dict_keep`）。旧口径只挡了「被词干化过的英文词条」，结果两字碎片
+    **纯 ASCII 词条一律不进分词词典**（判据见 `jieba_dict_keep`）。
+    旧口径只挡了「被词干化过的英文词条」，结果两字碎片
     （"it" / "ie" / "ed"）照进词典 ⇒ jieba 按碎片切整句英文 ⇒ 索引侧碎、
     查询侧整、恒 0 命中。现在是「英文永不进 jieba」，碎片从源头断掉。
-    中文 / 中英混排维持旧口径：照常提频到 3。
-    """
+    中文 / 中英混排维持旧口径：照常提频到 3。"""
     freq = dict(word_freq)
     for term in synonym_terms:
         t = str(term)
@@ -1806,14 +1745,11 @@ def jieba_dict_entries(
 
 
 def maintenance_client(storage: Any) -> Any:
-    """【已退役 2026-10 ks_pmn】取「全库维护」用的 Redis 连接。
-
-    合并（consolidator）与遗忘（forgetter）现在**只通过 StorageBase 的维护原语**
+    """合并（consolidator）与遗忘（forgetter）现在**只通过 StorageBase 的维护原语**
     （`scan_fragment_keys` / `get_fragments_batch` / `write_fragments_batch` /
     `update_fragment_fields` / `delete_fragments_batch`）访问存储，两个后端语义等价，
     本函数**已无任何调用方**。保留它只为不打断可能存在的外部 import；
-    新代码请勿再用（它返回 None 就等于「PG 上整条维护链路不可用」的老形态）。
-    """
+    新代码请勿再用（它返回 None 就等于「PG 上整条维护链路不可用」的老形态）。"""
     getter = getattr(storage, "_get_client", None)
     if getter is None:
         return None
@@ -1824,7 +1760,6 @@ def maintenance_client(storage: Any) -> Any:
 
 
 # --------------------------------------------------------------------------
-# 查询式构造助手（2026-11 从 core/redis.py 搬入，随 Redis 后端退役）
 # --------------------------------------------------------------------------
 # 为什么放这里：这两个函数是**后端无关**的查询词处理（同义词展开 + 拆子词清洗），
 # 此前寄居在 redis.py 里、由 pg/sqlite `from .redis import` 反向借用 —— Redis 后端
@@ -1873,19 +1808,15 @@ def _sanitize_terms(terms: List[str], limit: int = 40) -> List[str]:
 def _expand_terms(terms: List[str], synonym_map: Dict[str, set]) -> List[str]:
     """用同义词表展开搜索词列表。
 
-    🔴 2026-10 ks_en_stem：同义词表里的英文词条**按词干存储**
     （`stem_synonym_map`），所以查表**原形与词干各试一次** ——
     老表（原形键）与新表（词干键）都能命中，不会出现「扩不出来 ⇒ 这条召回面
     静默失效」。扩出来的词已是词干，查询侧再词干化一次是幂等的（不变）。
 
-    🔴 2026-11 synonym_giant_group_guard —— **巨型组防御**：扩展前逐组查规模，
     同义词数 > `MAX_SYN_GROUP` 的组**整体跳过、不扩展**（不是截断）。
     为什么：生产 `ks_synonym` 有 1045 组 >50 词、最大一组 840 词（组头
     task/ssh/agent/the），展开后 BM25 查询式被撑成几百词 ⇒ 精度塌方。
-    存量清理由主脑另做，在清理完成前这一层**兜住检索面**。
     上限取**同一个常量源**（`MAX_SYN_GROUP`，与总线合并侧同源），两处口径漂了
-    上限就形同虚设。
-    """
+    上限就形同虚设。"""
     if not synonym_map:
         return terms
     from ..domain.splitter import stem_english   # noqa: PLC0415 — 避免加载期环

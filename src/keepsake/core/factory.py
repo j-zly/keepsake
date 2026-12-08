@@ -1,18 +1,15 @@
 """存储后端工厂 —— `storage_from_config()` 的唯一实现。
 
-2026-11 Redis 后端退役时从 `core/redis.py` 拆出：工厂、后端判定、排序权重键
 口径本就是**后端无关**的，此前寄居在 Redis 实现文件里，导致「删 Redis」必须先
 搬家。本模块不 import 任何具体后端类（延迟导入在分支里），新后端接入 = 加一条
 分支，不再欠「先删别的后端」的技术债。
 
-对外契约（2026-11 定档，破坏性变更）：
   * 合法后端只剩 `postgres` / `sqlite` 两个；
-  * 🔴 **没有默认后端**。缺 `storage.backend` / 空 / 非法 / 写 `redis`
+  *  **没有默认后端**。缺 `storage.backend` / 空 / 非法 / 写 `redis`
     ⇒ `ValueError` 人话报错。旧版「缺省回 redis」的兜底随 Redis 后端一起删除
     —— 静默兜底到一个不存在的后端比报错严重得多（记忆会写丢）。
 兼容层 `keepsake.storage` 模块别名指向本模块（`from keepsake.storage import
-storage_from_config` 的既有 cron/脚本逐字可用）。
-"""
+storage_from_config` 的既有 cron/脚本逐字可用）。"""
 
 from __future__ import annotations
 
@@ -75,22 +72,18 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
         raise ValueError(f"配置文件根节点必须是 JSON 对象: {path}")
     return cfg
 
-# ---- 后端选择（2026-11：redis 已移除，见模块 docstring 的契约） ----
 BACKEND_POSTGRES = "postgres"
 BACKEND_SQLITE = "sqlite"
 _VALID_BACKENDS = (BACKEND_POSTGRES, BACKEND_SQLITE)
 
-#: BM25 候选池默认值（工厂两条分支共用；与 pg.py 的同名常量同值，
-#: 历史沿革见 core/redis.py@1.1.x 的 ks_recall_v1 注释 —— 20→200 的教训不变）。
+#: BM25 候选池默认值（工厂两条分支共用，与 pg.py 的同名常量同值）。
 DEFAULT_BM25_LIMIT = 200
 
 
 def _build_embedder(cfg: Dict[str, Any], path: Any) -> Optional[Embedder]:
     """按配置 `embedder` 段造 embedder；没有/构造失败 → None（只影响向量路）。
 
-    抽出来是为了让两条 SQL 分支**同源**：2026-10 ks_pg_b2 之前 PG 分支
-    压根不造 embedder，导致 PG 侧永远没有向量、KNN 静默搜不到。
-    """
+    压根不造 embedder，导致 PG 侧永远没有向量、KNN 静默搜不到。"""
     emb_cfg = dict(cfg.get("embedder") or {})
     if not emb_cfg.get("model"):
         logger.warning("storage: %s 无可用 embedder 段 → 写入的记忆不会有向量", path)
@@ -110,13 +103,12 @@ def _build_embedder(cfg: Dict[str, Any], path: Any) -> Optional[Embedder]:
 
 
 def resolve_backend(config: Optional[Dict[str, Any]] = None) -> str:
-    """从配置解析后端名。**2026-11 起不再兜底** —— 解析不出就抛，绝不猜。
+    """从配置解析后端名。**不再兜底** —— 解析不出就抛，绝不猜。
 
-    旧口径是「缺行/空/非法一律回 redis」（当年怕「后端选错=记忆静默写丢」）。
+    旧口径是「缺行/空/非法一律回旧默认后端」（当年怕「后端选错=记忆静默写丢」）。
     Redis 后端删除后，这条兜底会把人静默引向一个**不存在**的后端，比报错严重，
     所以连同默认值一起拆掉：`storage.backend` 必须是 `postgres` / `sqlite` 之一。
-    写 `redis` 给专门的迁移报错（旧库数据的出路见 README「从 Redis 迁移」）。
-    """
+    写 `redis` 给专门的迁移报错（旧库数据的出路见 README「从 Redis 迁移」）。"""
     storage_cfg = (config or {}).get("storage")
     raw = storage_cfg.get("backend") if isinstance(storage_cfg, dict) else None
     backend = raw.strip().lower() if isinstance(raw, str) else ""
@@ -134,7 +126,6 @@ def resolve_backend(config: Optional[Dict[str, Any]] = None) -> str:
     )
 
 
-# ---- 2026-10 ks_knob_unify：排序权重键的取值口径（两支共用**唯一**一份实现）----
 # 这 10 个键在 cfg 顶层同名。口径写死为：kwargs（provider 口径） > cfg 顶层 > 模块常量。
 # 缺省值逐字等于 PgStorage/SqliteStorage 的形参默认值（= 模块常量），所以「不配 = 现状」。
 _KNOB_SPECS: Dict[str, tuple] = {
@@ -160,21 +151,20 @@ def _resolve_knobs(cfg: Dict[str, Any], kwargs: Dict[str, Any]) -> Dict[str, Any
     }
 
 
-# ⚠️ def 行故意保持单行：cron/脚本入口的首参名（config_path）被验收门禁逐字匹配，
+# def 行故意保持单行：cron/脚本入口的首参名（config_path）被验收门禁逐字匹配，
 #    折行会被判成「既有签名丢了」。参数含义见下面 docstring。
 def storage_from_config(config_path: Optional[str] = None, *, config: Optional[Dict[str, Any]] = None, **kwargs: Any) -> StorageBase:
     """按 config.json 构造存储后端（**含 embedder**）——cron/脚本统一入口。
 
-    2026-09-15 实锤：`cron/memory_distill.py` 各自手搓存储构造**漏传 embedder**
+    历史教训：脚本各自手搓存储构造**漏传 embedder**
     ⇒ 每小时提炼写入的记忆没有 embed_bin。统一走本函数，避免「东补西补」式接线。
 
-    2026-11：Redis 分支随该后端整体移除；`storage.backend` 必须是
+    Redis 分支随该后端整体移除；`storage.backend` 必须是
     `postgres` / `sqlite`，缺失/非法/`redis` 一律 `ValueError`（见 resolve_backend）。
     仅关键字参数：
       config:   调用方手上已有 cfg 时直接复用，省一次读盘（provider 走这条）
       **kwargs: 10 个排序权重键按 kwargs > cfg 顶层 > 模块常量 合并
-                （见 _KNOB_SPECS / _resolve_knobs），两支共用同一份实现。
-    """
+                （见 _KNOB_SPECS / _resolve_knobs），两支共用同一份实现。"""
     path = Path(config_path or DEFAULT_KEEPSAKE_CONFIG)
     cfg: Dict[str, Any] = {}
     if isinstance(config, dict):
@@ -186,7 +176,6 @@ def storage_from_config(config_path: Optional[str] = None, *, config: Optional[D
             logger.warning("storage: 读配置失败 %s: %s", path, e)
 
     backend = resolve_backend(cfg)
-    # 2026-10 ks_lenfloor：检索面长度地板 —— **唯一配置源**在这里读一次，
     # 两个分支共用同一个值（kwargs 显式传入时 kwargs 胜出，与 _resolve_knobs 同款口径）。
     max_content_len = kwargs.get("max_content_len")
     if max_content_len is None:
@@ -207,15 +196,12 @@ def storage_from_config(config_path: Optional[str] = None, *, config: Optional[D
             embedder=_build_embedder(cfg, path),
             embed_dim=int(cfg.get("embed_dim", 1536)),
             is_primary=bool(cfg.get("is_primary", False)),
-            # 2026-10 ks_sqlite_p2_1：**条数上限与排序权重全部读配置**，与 PG 分支
             # 同一份取值来源（PG 分支就是从这里拿的）。修前这三个键一个都不传
             # ⇒ sqlite 恒用模块默认 ⇒ 同一 query 与 PG 差一个数量级。
             final_limit=int(cfg.get("top_k", 15)),
             bm25_limit=int(cfg.get("bm25_limit", DEFAULT_BM25_LIMIT)),
             candidate_count=int(cfg.get("candidate_k", 20)),
-            # 2026-10 ks_lenfloor：检索面长度地板（同源接线，见函数开头）
             max_content_len=max_content_len,
-            # 2026-10 ks_sqlite_p3_1 / ks_pg_syn：同义词三阈值**同源接线**
             # （同一份 cfg 顶层键、同一组默认值 10/0.5/3；kwargs 显式传入时胜出）。
             synonym_min_word_freq=int(kwargs.get(
                 "synonym_min_word_freq", cfg.get("synonym_min_word_freq", 10))),
@@ -241,7 +227,6 @@ def storage_from_config(config_path: Optional[str] = None, *, config: Optional[D
         password=str(pg_cfg.get("password", "")),
         sslmode=str(pg_cfg.get("sslmode", "")),
         agent_id=str(kwargs.get("agent_id", cfg.get("agent_id", "")) or ""),
-        # 2026-10 ks_pg_b2：检索参数与 embedder 同源构造 ——
         # PG 侧 KNN 靠 embedder，维度必须与其他后端对齐（否则两库向量不可比）
         embedder=_build_embedder(cfg, path),
         embed_dim=int(cfg.get("embed_dim", 1536)),
@@ -249,7 +234,6 @@ def storage_from_config(config_path: Optional[str] = None, *, config: Optional[D
         final_limit=int(cfg.get("top_k", 15)),
         bm25_limit=int(cfg.get("bm25_limit", DEFAULT_BM25_LIMIT)),
         candidate_count=int(cfg.get("candidate_k", 20)),
-        # 2026-10 ks_lenfloor：检索面长度地板（同源接线，见函数开头）
         max_content_len=max_content_len,
         synonym_min_word_freq=int(kwargs.get(
             "synonym_min_word_freq", cfg.get("synonym_min_word_freq", 10))),

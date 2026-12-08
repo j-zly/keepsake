@@ -1,6 +1,4 @@
-"""班车业务函数包 —— 调度器的 **in-process 执行体**（2026-11-16，bus_inprocess_pure_code）。
-
-背景：班车原来是「`/bin/sh` 壳脚本起子进程」（Hermes cron 时代的补丁 —— 当时
+"""背景：班车原来是「`/bin/sh` 壳脚本起子进程」（Hermes cron 时代的补丁 —— 当时
 解释器环境不可控）。现在调度器住在 console 进程内，这个理由已消失 ⇒ 班车改成
 **函数注册**（Quartz 的 JobType 式）：``BUS_JOBS`` 里写的是 ``"模块:可调用"``，
 调度器 import 之后**同进程**调用。
@@ -29,8 +27,7 @@
 4. **依赖走 keepsake 既有 core**：存储走 ``core.factory.storage_from_config``，
    LLM 走 ``core.llm_http`` / ``core.ops.consolidator``；**不自己搓一套**。
 
-本包**不 import 任何子模块**（懒加载）：import 侧要保持零副作用到极致。
-"""
+本包**不 import 任何子模块**（懒加载）：import 侧要保持零副作用到极致。"""
 
 from __future__ import annotations
 

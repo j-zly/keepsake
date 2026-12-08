@@ -146,10 +146,9 @@ class KbTagCounts(BaseModel):
 
     按计数倒序、同数按标签名排序（老库未迁移 tags 列时为空列表，前端整行隐藏）。
 
-    🆕 `total_distinct` = **过滤后**（机器标签已剔除）的真实去重标签数：
+     `total_distinct` = **过滤后**（机器标签已剔除）的真实去重标签数：
     `items` 默认只回 Top-N（chip 行一屏放不下 140 个），这个数让前端能说清
-    「还有多少个没显示」（+N 更多），**不靠前端自己数**。
-    """
+    「还有多少个没显示」（+N 更多），**不靠前端自己数**。"""
 
     items: List[KbTagCount] = Field(default_factory=list,
                                     description="按计数倒序、同数按标签名排序；"
@@ -242,10 +241,9 @@ class KbChunkList(BaseModel):
 class KbPendingItem(BaseModel):
     """待审队列的一行（pending + rejected 都在这里，只读）。
 
-    🔴 **待审文档此刻一块切片都没有**（未审正文不进检索索引），所以正文预览只能
+     **待审文档此刻一块切片都没有**（未审正文不进检索索引），所以正文预览只能
     从 `review_meta.body` 里取 —— 那是提交时的原文，`preview` 截到后端定的
-    `PENDING_PREVIEW_LEN` 字（前端照抄那个数，别自己定另一档）。
-    """
+    `PENDING_PREVIEW_LEN` 字（前端照抄那个数，别自己定另一档）。"""
 
     doc_id: str
     title: str = ""
@@ -305,9 +303,8 @@ class DailyAgentCount(BaseModel):
       **没有归属的老行归 `"-"` 桶**（前端显示「未标注」—— 不假装它属于某个代理）；
     * `n` 是这一天这个代理的新增条目数。
 
-    🔴 **只给「有写入」的格子**（不补 0）：补零/补日是**图表口径**，由前端按
-    `daily`（那一段补齐了每一天）铺横轴 —— 后端不重复发明一份横轴。
-    """
+     **只给「有写入」的格子**（不补 0）：补零/补日是**图表口径**，由前端按
+    `daily`（那一段补齐了每一天）铺横轴 —— 后端不重复发明一份横轴。"""
 
     d: str = Field(..., description="YYYY-MM-DD（UTC）")
     agent: str = Field(..., description="归属代理 id；无归属的老行 = '-'")
@@ -355,9 +352,8 @@ class TodoAgentSummary(BaseModel):
 class TodoSummary(BaseModel):
     """待办计数（`GET /api/v1/todos/summary`）。
 
-    🔴 `overdue` = **开放且已过期**的条数（销掉的不算 —— 过期是活儿没干完）。
-    `by_agent` 是**新增的一段**（按代理分列），老字段一字不改。
-    """
+     `overdue` = **开放且已过期**的条数（销掉的不算 —— 过期是活儿没干完）。
+    `by_agent` 是**新增的一段**（按代理分列），老字段一字不改。"""
 
     open: int = 0
     done: int = 0
@@ -427,9 +423,8 @@ class CronActionBody(BaseModel):
 class AgentItem(BaseModel):
     """注册表里的一行（对外形状与 `govern.registry` 的 `_public` 逐字一致）。
 
-    🔴 **没有 `credential_hash` 也没有明文凭据**：读面永远不回显凭据，
-    明文只在 `POST /agents/{id}/approve` 的一次性响应里出现。
-    """
+     **没有 `credential_hash` 也没有明文凭据**：读面永远不回显凭据，
+    明文只在 `POST /agents/{id}/approve` 的一次性响应里出现。"""
 
     agent_id: str
     name: str = ""
@@ -444,9 +439,8 @@ class AgentItem(BaseModel):
     credential_hint: str = Field("", description="凭据前 8 位，供人工比对（不是凭据）")
     #: 这条凭据能否**还原成明文**（控制台「查看/复制凭据」是否可用）。
     #: false = 机制上线前签发的老行、或签发时服务端没有主密钥 ⇒ 只能回填已有串或换发。
-    #: 🔴 读面不含密文本身（`credential_enc` 永不出库到响应）。
+#:  读面不含密文本身（`credential_enc` 永不出库到响应）。
     recoverable: bool = Field(False, description="凭据是否可还原为明文（可重复复制）")
-    #: 多凭据（2026-11-14）：名下几把 / 几把在用 / 最近一次被用。
     #: `credential_hint` 与 `recoverable` 指的是**最后一把在用的**那把（逐把明细在
     #: `GET /api/v1/agents/{agent_id}/credentials`）—— 列表页给个头，取哪把必须进清单点。
     credential_count: int = Field(0, description="名下凭据总数（含已作废）")
@@ -484,9 +478,8 @@ class AgentList(BaseModel):
 class AgentCredentialItem(BaseModel):
     """一把凭据的对外形状（凭据清单的一行）。
 
-    🔴 没有 hash、没有密文、更没有明文：`credential_hint` 是本来就公开的 8 位，
-    `cred_id` 只是定位编号（能进 URL 与审计，不是秘密）。
-    """
+     没有 hash、没有密文、更没有明文：`credential_hint` 是本来就公开的 8 位，
+    `cred_id` 只是定位编号（能进 URL 与审计，不是秘密）。"""
 
     cred_id: str = Field("", description="凭据编号（定位用，不是秘密）")
     label: str = Field("", description="用途名（如「108 执行器」）；不参与任何判据")
@@ -536,10 +529,9 @@ class AgentCredentialRenameBody(BaseModel):
 class AgentCredentialDeleteBody(BaseModel):
     """硬删一把凭据的确认闸。
 
-    🔴 `confirm` 必须手输**这把的 cred_id 前 8 位**（与 revoke 手输 agent_id
+     `confirm` 必须手输**这把的 cred_id 前 8 位**（与 revoke 手输 agent_id
     前 8 位同档思路：确认值 = 被毁物的身份，逼操作者看着目标打字）。
-    delete 不可恢复（revoke 留痕可启用）—— 界面上这两个按钮必须分开摆位。
-    """
+    delete 不可恢复（revoke 留痕可启用）—— 界面上这两个按钮必须分开摆位。"""
 
     confirm: Any = False
 
@@ -555,15 +547,13 @@ class AgentActionBody(BaseModel):
     agent_id 前 8 位 —— 同一个字段承载三道闸，具体判据在各自端点里。
     `exclude` 只对 exclude 端点有意义（其余端点忽略它）。
 
-    🔴 `reissue` 也只对 approve 端点有意义：**已 approved 的行再 approve 默认
+     `reissue` 也只对 approve 端点有意义：**已 approved 的行再 approve 默认
     409**（不换发、不动凭据），只有显式 `reissue: true` 才换发那条新凭据
-    （旧的随即失效）。默认关 = 重复批准不会静默把线上代理的旧凭据顶掉。
-    """
+    （旧的随即失效）。默认关 = 重复批准不会静默把线上代理的旧凭据顶掉。"""
 
     confirm: Any = False
     exclude: bool = False
     reissue: bool = False
-    #: 只对 `reveal_credential` 有意义（2026-11-14 多凭据）：指名要取哪一把。
     #: 留空时**只在名下恰好一把在用**才回 —— 多把在用又不指名 ⇒ 409
     #: `ambiguous_credential`（挑错就是把另一把的钥匙递出去，宁拒不猜）。
     cred_id: str = Field("", description="只对这把这个编号生效（多把时必填）")
@@ -574,11 +564,9 @@ class AgentBackfillBody(BaseModel):
 
     `credential` = 操作者手上那条正在用的 `ksk_` 串：服务端只拿它算 sha256 与在册摘要
     比对，**对不上就一个字节都不改**；它不是新凭据、不会被签发。
-    `confirm` = 显式意图位 `true`（前端自动带，**不要求人打任何字** —— 2026-11-14 用户拍板）。
     防"给错的行登记钥匙"不靠打字：粘来的串必须与该行的在册 sha256 对上，对不上整体拒绝。
     `cred_id` 可选：多把并列时指名回填哪一把（留空 = 按哈希自己找对的那把）。
-    🔴 明文不进审计 / 日志 / 错误消息；比对失败也不回显粘来的内容。
-    """
+     明文不进审计 / 日志 / 错误消息；比对失败也不回显粘来的内容。"""
 
     credential: str = ""
     confirm: Any = False

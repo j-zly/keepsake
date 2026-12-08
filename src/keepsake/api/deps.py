@@ -46,7 +46,7 @@ def require_session(authorization: Optional[str] = Header(default=None)) -> Dict
         )
 
     legacy = config.console_token()
-    # 🔴 比对前先 encode 成 bytes：`hmac.compare_digest` 对非 ASCII 的 str 直接抛
+# 比对前先 encode 成 bytes：`hmac.compare_digest` 对非 ASCII 的 str 直接抛
     # TypeError，那会让「随便一个畸形 Authorization 头」变成 500 —— 信任边界上的输入
     # 校验不许把 401 降级成服务端错误。
     if legacy and hmac.compare_digest(got.encode("utf-8"), legacy.encode("utf-8")):
@@ -86,10 +86,9 @@ _STORAGE_LOCK = threading.Lock()
 def get_storage() -> Any:
     """返回进程级 keepsake 存储后端单例（走 `storage_from_config`，不自己拼连接）。
 
-    🔴 **只经存储层取数**：本控制台不自建 SQL、不绕过 `storage.*` 原语
+     **只经存储层取数**：本控制台不自建 SQL、不绕过 `storage.*` 原语
     （知识库那两条只读查询是唯一例外，见 routers/kb.py，且只读）。
-    构造失败直接抛 —— 由全局异常处理器转成 500，不吞成空列表。
-    """
+    构造失败直接抛 —— 由全局异常处理器转成 500，不吞成空列表。"""
     global _STORAGE
     if _STORAGE is None:
         with _STORAGE_LOCK:

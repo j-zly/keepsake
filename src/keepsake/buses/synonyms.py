@@ -36,7 +36,7 @@ def _summary(discover: Dict[str, Any], jieba: Dict[str, Any]) -> str:
     parts = [f"扫 {scanned} 条碎片，发现 {groups} 组同义词（词表 {terms} 条）",
              f"jieba 词典 {written} 条"]
     if degraded:
-        # 🔴 降级不许静默（存储层铁律）：摘要里点明条数，值班的人一眼看得见。
+# 降级不许静默（存储层铁律）：摘要里点明条数，值班的人一眼看得见。
         parts.append(f"降级 {len(degraded)} 条")
     return "；".join(parts)
 

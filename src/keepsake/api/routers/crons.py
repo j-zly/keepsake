@@ -1,11 +1,8 @@
 """记忆类定时任务接口（v2.2.0 起）：读本包 ``core.bus`` 的 APScheduler + PG 状态表。
 
-历史：2026-11 之前这里是「读 Hermes jobs.json + subprocess 调 hermes cron CLI」，
-班车的命挂在网关安装树上，升级事故实锤打断过（见 core/bus.py 头注）。方案 C 把
 调度真值源迁进 keepsake 自己的 PG 后，**对外契约逐字不变**：``/api/v1/crons`` 的
 字段形状、pause/resume/edit 的 confirm 纪律、非法输入的 400/503 口径全部保留。
 
-2026-11-16（scheduler_page_v2）：班车模型从「代码 BUS_JOBS 单源」升级为
 **数据驱动**（Quartz 式）—— PG jobstore 是运行期正源，``BUS_JOBS`` 退为首启种子。
 管理面因此**全量开放**（页面归机主本人使用，授权边界由人管）：
 
@@ -19,16 +16,15 @@
 负责翻译错误码，不自己拼 job）；读面纪律不变：调度器 / 状态表读不到 ⇒ 相应字段
 留空并把「为什么」放进 scheduler_status，**绝不把读失败装成「没有任务」**。
 
-2026-11-18（scheduler_cmd_mode_retire）：旧的 shell 执行形态（argv 列表 + 起子
-进程）**整体退役**（迭代决策：迭代了就不要留着旧的）—— 存量核实：PG jobstore
+旧的 shell 执行形态（argv 列表 + 起子进程）**整体退役**（迭代决策：迭代了就不要
+留着旧的）—— 存量核实：PG jobstore
 现役四条（ks-tiering / ks-synonyms / ks-maintenance / ks-distill）**全部 func
 形态，旧形态零使用** ⇒ 无迁移负担，直接拆：
 
 * 写面**显式拒收**旧形态（传了就 400 点名，**不收下也不静默忽略** —— 对齐
   AgentHub 代理节点参数退役的同口径）；
 * 读面不再回显旧形态字段；
-* 页面不再让用户选执行方式（只剩一种形态，选择框是摆设）。
-"""
+* 页面不再让用户选执行方式（只剩一种形态，选择框是摆设）。"""
 
 from __future__ import annotations
 
@@ -150,9 +146,8 @@ def _live_scheduler(action: str, status: int = 503):
 def _need_job(sch, job_id: str, action: str) -> Dict[str, Any]:
     """任务必须在**调度器 store 里**（PG jobstore 是运行期正源）；查不到 ⇒ 404。
 
-    🔴 旧口径查的是 ``BUS_JOBS`` 代码表 —— 数据驱动之后那是「种子」，
-    页面新建的任务不在表里，却实实在在在调度器里排着班。
-    """
+     旧口径查的是 ``BUS_JOBS`` 代码表 —— 数据驱动之后那是「种子」，
+    页面新建的任务不在表里，却实实在在在调度器里排着班。"""
     job = sch.get_job(job_id)
     if job is None:
         _reject(404, "unknown_job",
@@ -283,7 +278,7 @@ def create_cron(body: CronRegisterBody) -> Dict[str, Any]:
     try:
         bus.drop_tombstone(jid)
     except Exception as e:            # noqa: BLE001 —— 撤墓碑失败只是提醒，不影响本次新建
-        # 🔴 审计行只写异常**类型**（异常原文可能带连接串，审计不许落那种东西）
+# 审计行只写异常**类型**（异常原文可能带连接串，审计不许落那种东西）
         audit.record(act, jid, ok=True,
                      reason=f"撤销墓碑失败（不影响本次新建）: {type(e).__name__}")
     audit.record(act, jid, ok=True,
@@ -304,7 +299,7 @@ def delete_cron(job_id: str) -> Dict[str, Any]:
     act = "cron.delete"
     jid = _need_job_id(job_id, act)
     sch = _live_scheduler(act)
-    # 🔴 **先写墓碑再删 job**：墓碑写不成功 ⇒ 任务留在原地（宁可不删，
+# **先写墓碑再删 job**：墓碑写不成功 ⇒ 任务留在原地（宁可不删，
     # 也不删出一件「重启就复活」的事）。
     try:
         bus.add_tombstone(jid)

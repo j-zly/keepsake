@@ -4,12 +4,11 @@
 多代理时代每代理一份注入预算，控制台三页（看板 / 常驻层 / 记忆维护）
 共用它那一份口径，别处不重算一遍。
 
-失败语义（任务书硬约束 4）：**任一数据源异常不许吞成空数据装成功**。
 本接口的口径：
-  * `core` / `retrieval` 走存储层，异常直接抛 ⇒ 整接口 500 + 结构化 detail
+  * **任一数据源异常不许吞成空数据装成功**：`core` / `retrieval` 走存储层，
+    异常直接抛 ⇒ 整接口 500 + 结构化 detail
   * `kb` 走的是另一个数据源（PG），它不可用时该段**显式标** `{available:false, error:...}`
-    —— 是可见的报错，不是「空数组装成功」；而 `/api/v1/kb/*` 本身仍是 500。
-"""
+    —— 是可见的报错，不是「空数组装成功」；而 `/api/v1/kb/*` 本身仍是 500。"""
 
 from __future__ import annotations
 
@@ -34,9 +33,8 @@ DAILY_MAX_DAYS = 90
 def _daily(storage: Any, days: int) -> List[DailyCount]:
     """近 N 天的每日新增（**补齐没写入的那天**：折线图上它是 0，不是空白）。
 
-    🔴 补齐只在这一处做（PG 侧那条 `GROUP BY` 只给有数据的天）——
-    横轴的「连续 N 天」是图表口径，存储层不该管。
-    """
+     补齐只在这一处做（PG 侧那条 `GROUP BY` 只给有数据的天）——
+    横轴的「连续 N 天」是图表口径，存储层不该管。"""
     if days <= 0:
         return []
     counts = {str(r.get("date") or ""): int(r.get("count") or 0)
@@ -52,13 +50,12 @@ def _daily(storage: Any, days: int) -> List[DailyCount]:
 def _daily_by_agent(storage: Any, days: int) -> List[DailyAgentCount]:
     """近 N 天的每日新增**按代理分列**（`daily_by_agent` 段）。
 
-    🔴 **不补零、不补日**：这一段只给「有写入」的格子（`{d, agent, n}`）——
+     **不补零、不补日**：这一段只给「有写入」的格子（`{d, agent, n}`）——
     横轴（连续 N 天）是**图表口径**，由 `daily` 那一段负责（它补齐了每一天），
     前端拿 `daily` 铺横轴、拿这一段填格子。补零放两处就会漂。
 
-    🔴 **老字段不许动**：`daily` 段一字不改（老前端与既有测试都靠它），
-    按代理这一段是**新增**的 `daily_by_agent`。
-    """
+     **老字段不许动**：`daily` 段一字不改（老前端与既有测试都靠它），
+    按代理这一段是**新增**的 `daily_by_agent`。"""
     if days <= 0:
         return []
     rows = storage.daily_counts_by_agent(days) or []
@@ -76,9 +73,8 @@ def overview(days: int = Query(0, ge=0, le=DAILY_MAX_DAYS,
     `?days=N` 追加一段 `daily`（近 N 天每日新增条目数）—— 看板折线图用它。
     缺省 `days=0` ⇒ **不查这一段**（老调用方的开销一字不变）。
 
-    🆕 另加一段 `daily_by_agent`（近 N 天每日新增**按代理分列**）——
-    `daily` 一字不改（老前端与既有测试不许红），按代理是**新增**的一段。
-    """
+     另加一段 `daily_by_agent`（近 N 天每日新增**按代理分列**）——
+    `daily` 一字不改（老前端与既有测试不许红），按代理是**新增**的一段。"""
     core = core_stats(storage)
     _, keys = storage.scan_fragment_keys("", RETRIEVAL_SCAN_CAP)
     retrieval = {"count": len(keys), "truncated": len(keys) >= RETRIEVAL_SCAN_CAP}
@@ -96,7 +92,7 @@ def overview(days: int = Query(0, ge=0, le=DAILY_MAX_DAYS,
 def core_per_agent(storage: Any = Depends(get_storage)) -> Dict[str, Any]:
     """常驻层**按代理**分列：`{agent_id: {count, chars, budget_effective}}`。
 
-    🔴 **只读端点**：不写注册表、不改可见性、不碰写闸（与本页其余 stats 同一档）。
+     **只读端点**：不写注册表、不改可见性、不碰写闸（与本页其余 stats 同一档）。
 
     口径（三条都写在这里，别处只引用不重写）：
 
@@ -110,8 +106,7 @@ def core_per_agent(storage: Any = Depends(get_storage)) -> Dict[str, Any]:
 
     **无归属**的常驻条目（老库里没打 `agent:` 标签的那些）不属于任何代理，
     因此不进这个分列 —— 总量仍以 `GET /api/v1/core/stats` 的 `count`/`chars`
-    为准（页面上的占比行自己算差额）。
-    """
+    为准（页面上的占比行自己算差额）。"""
     from keepsake.govern.registry import Registry
     from keepsake.govern.visibility import fragment_owner
 

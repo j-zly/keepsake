@@ -25,7 +25,6 @@ class Fragment(TypedDict, total=False):
     `total=False`：字段随后端与写入路径不同而增减，缺字段是常态，
     调用方一律走 `.get()` + 默认值，不许直接下标。
     """
-
     key: str
     content: str
     tags: str
@@ -42,7 +41,7 @@ class Fragment(TypedDict, total=False):
 
 #: 一条推送事件的**摘要**（消费者交给宿主的形状）。
 #:
-#: 🔴 **没有正文**：帧里只有元数据（谁发来的 / 第几条 / 未读几条）——
+#: **没有正文**：帧里只有元数据（谁发来的 / 第几条 / 未读几条）——
 #: 私信正文永远走信箱本体（`message_inbox`），进推送层就等于进了日志。
 #:
 #: 用**函数式**写法而不是 class 体：`from` 是 Python 关键字，写不成注解。
@@ -62,7 +61,6 @@ class Hit(TypedDict, total=False):
     `_` 前缀字段是检索期算出来的**临时**信号（不入库），
     与 `storage_shared` 的重排函数输出一一对应。
     """
-
     key: str
     content: str
     tags: str
@@ -85,7 +83,6 @@ class Capabilities:
     `version` 是**契约版本**（"v1"），与 keepsake 包版本无关 ——
     升级契约要升它，升级实现不许动它。
     """
-
     core_tier: bool = False
     """是否有常驻核心层（core tag 每轮全量注入上下文）。"""
 

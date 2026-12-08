@@ -68,7 +68,7 @@ __all__ = ["build_server", "main", "AgentGate", "GATE_DENIED",
 
 logger = logging.getLogger("keepsake.mcp_server")
 
-#: 🔴 HTTP 传输只听回环地址。不给「--host 0.0.0.0」留口子：
+#:  HTTP 传输只听回环地址。不给「--host 0.0.0.0」留口子：
 #: 要暴露到外面走反向代理 + 控制台那套 Bearer 认证，那是另一条路的职责。
 DEFAULT_HTTP_HOST = "127.0.0.1"
 DEFAULT_HTTP_PORT = 8210
@@ -87,7 +87,7 @@ INSTRUCTIONS = (
 
 #: 知识库工具面的用法说明（**什么时候用知识库，而不是记忆**）。
 #:
-#: 🔴 三条语义要分清：知识库存的是**文档**（长的、可被人直接读的），
+#:  三条语义要分清：知识库存的是**文档**（长的、可被人直接读的），
 #: 记忆存的是**条目**（碎片、供检索召回）；两者归属与可见性同一把尺子。
 KB_HINT = (
     "知识库：kb_store 存一篇文档（归属自动按你的身份打），kb_search 检索（只看得见"
@@ -97,7 +97,7 @@ KB_HINT = (
 
 #: 代理互聊信箱的用法说明（**什么时候用信箱，而不是 memory_add**）。
 #:
-#: 🔴 两条路各有各的语义，混用会把「传话」变成「广播」：
+#:  两条路各有各的语义，混用会把「传话」变成「广播」：
 #:   * `memory_add` = 往**自己的记忆**里写一条（检索时能被自己召回）；
 #:   * `message_send` = 给**另一个代理**投一封信（对方收信箱里才看得到，
 #:     需要对方**即时响应**时才用；不需要即时响应就别投信箱，写进记忆更合适）。
@@ -110,7 +110,7 @@ MESSAGING_HINT = (
 
 #: 待办工具面的用法说明（**什么时候用待办，而不是 memory_add**）。
 #:
-#: 🔴 待办与记忆是**两件事**：记忆是「能检索回来的事实」，待办是「谁欠谁一件事」。
+#:  待办与记忆是**两件事**：记忆是「能检索回来的事实」，待办是「谁欠谁一件事」。
 #:   写进 `kind:pending` 条目的老做法没有状态机（做完没销、过期没人知）——
 #:   有截止日、有归属、要销账的事，一律走 todo_*。
 TODO_HINT = (
@@ -129,9 +129,7 @@ GOVERN_HINT = (
 
 
 # --------------------------------------------------------------------------
-# 代理闸门（2026-10 ks_agent_registry）
 #
-# 此前 MCP 是**无认证**的：任何能连上 stdio/http 的客户端都能读写主脑的记忆，
 # 且身份全凭它自己的 config 自报。本节把「能不能用」改成注册表说了算：
 # 新代理接入默认 pending，读写全拒，管理员在控制台批准并领取 `ksk_` 凭据后才放行。
 # --------------------------------------------------------------------------
@@ -139,8 +137,8 @@ GOVERN_HINT = (
 #: 写类工具（其余算读）：决定 `touch(read|write)` 的口径。
 #: `agent_*` 治理写口自然算写 —— 批准/吊销/改角色/改上下文开关都动注册表。
 #: `message_*` 三个信箱工具**也算写**：收信即消费（标已读）是状态变更，不是纯读。
-#: 🆕 `kb_store` / `kb_remove` 也算写（知识库文档的增删）。
-#: 🆕 `todo_add` / `todo_done` 也算写（待办的增 / 状态变更；`todo_list` 是纯读）。
+#:  `kb_store` / `kb_remove` 也算写（知识库文档的增删）。
+#:  `todo_add` / `todo_done` 也算写（待办的增 / 状态变更；`todo_list` 是纯读）。
 GATE_WRITE_TOOLS = frozenset({
     "memory_add", "memory_update", "memory_remove", "memory_merge", "memory_forget",
     "agent_approve", "agent_revoke", "agent_set_role", "agent_set_exclude",
@@ -150,16 +148,15 @@ GATE_WRITE_TOOLS = frozenset({
     "todo_add", "todo_done",
 })
 
-# ---- 功能授权（scope）与工具面的对应（2026-11-14 用户拍板）-----------------
 #: 用户的原话：「根据凭证授权是能使用记忆功能和知识库功能，只授权记忆的话知识库是
 #: 不能使用，只授权知识库的话记忆功能不能使用」⇒ 授权挂在**这把凭据**上。
 #:
-#: 🔴 判据按**前缀**派生，不写工具名单：以后新加 `memory_*` / `kb_*` 工具会**自动**
+#:  判据按**前缀**派生，不写工具名单：以后新加 `memory_*` / `kb_*` 工具会**自动**
 #:    落到对应授权里。列名单的写法迟早漏一条，而漏的那条是静默放行（最难查的那种）。
-#: 🔴 不在前缀内的工具（message_* / todo_* / agent_*）本轮**不受 scope 约束**，
+#:  不在前缀内的工具（message_* / todo_* / agent_*）本轮**不受 scope 约束**，
 #:    沿用各自的 role / 归属闸 —— 加档位是显式改动，不顺手扩面。
 
-#: 被授权档拒绝时的对外文案（🔴 只回"缺哪一档 / 现在有哪些"，不回任何凭据内容）。
+#: 被授权档拒绝时的对外文案（ 只回"缺哪一档 / 现在有哪些"，不回任何凭据内容）。
 GATE_DENIED_SCOPE = (
     "这把凭据未被授权使用{feature}（当前授权：{scopes}）—— "
     "请到控制台「代理登记 → 凭据清单 → 授权」勾选"
@@ -193,11 +190,10 @@ def _parse_scopes_text(raw: Any) -> list:
 #: stdio 的凭据复核周期（秒）。吊销 / 停用最多 60s 生效。
 GATE_RECHECK_S = 60.0
 
-#: 未批准 / 凭据不对时的**唯一**对外文案（🔴 不回显任何凭据内容）。
+#: 未批准 / 凭据不对时的**唯一**对外文案（ 不回显任何凭据内容）。
 GATE_DENIED = "代理 {agent_id} 未批准/已吊销，请到控制台审核通过后领取凭据"
 
 # --------------------------------------------------------------------------
-# 🔴 拒绝文案**三分法**（2026-10-20 用户本机误判两小时的根因）
 #
 # 此前三种情况都回显成「代理 {agent_id} 未批准」：没带凭据 / 凭据无效 / 代理未批准
 # —— 而「反查不到人时 agent_id 回退进程默认名 main-brain」，于是真因（客户端
@@ -221,7 +217,7 @@ GATE_DENIED_NOT_APPROVED = (
 GATE_DENIED_UNAVAILABLE = "服务端暂时读不到注册表（PG 抖动），请几十秒后重试"
 
 #: `verify_any` / `verify` 的 reason → 拒绝文案。
-#: 🔴 每一类各回各话：**不许**把「没带凭据」「凭据无效」「未批准」「服务端读不到」
+#:  每一类各回各话：**不许**把「没带凭据」「凭据无效」「未批准」「服务端读不到」
 #:   揉成同一句 —— 那正是让用户误判两小时的写法。
 GATE_DENIED_BY_REASON = {
     "no_credential": GATE_DENIED_NO_CREDENTIAL,
@@ -233,11 +229,10 @@ GATE_DENIED_BY_REASON = {
 
 
 def gate_denied_text(reason: str, agent_id: str = "", credential_hint: str = "") -> str:
-    """按 reason 生成拒绝文案（🔴 只回显 hint 级信息，绝不回显完整凭据）。
+    """按 reason 生成拒绝文案（ 只回显 hint 级信息，绝不回显完整凭据）。
 
     未在表里的 reason（`not_local` / `verify_error` / 空）⇒ 回落**通用**那句
-    （保持旧行为，不给陌生 reason 编新话）。
-    """
+    （保持旧行为，不给陌生 reason 编新话）。"""
     key = str(reason or "")
     if key == "not_approved":
         return GATE_DENIED_NOT_APPROVED.format(
@@ -259,12 +254,9 @@ class AgentGate:
     复核失败 ⇒ **全部工具降级为拒绝**（不退出进程 —— 宿主会反复重启刷屏，人话错误
     留在工具返回里比一个反复重启的进程有用）。
 
-    🟡 **stdio 没配凭据时的兜底**：退到 `verify_local()`（本机文件通道）——
-    即「与主脑同机同配置、且注册表里那行带 `meta.bootstrap=local`」。这条兜底的
+     **stdio 没配凭据时的兜底**：退到 `verify_local()`（本机文件通道）——
     边界写在 `tests/test_agent_registry.py` 与闸门文件里：它防的是**远端/陌生
-    客户端**，不是同机同配置（那种进程本来就能直连库，闸门对它只是仪式）。
-    `ponytail:` 要把本机也卡死，设 `KEEPSAKE_CREDENTIAL` 即可（配了就只认凭据）。
-    """
+    客户端**，不是同机同配置（那种进程本来就能直连库，闸门对它只是仪式）。"""
 
     def __init__(self, registry: Any, server: Any, *,
                  agent_id: str = "", credential: str = "") -> None:
@@ -306,7 +298,7 @@ class AgentGate:
             res = dict(self._stdio_verify() or {})
         except Exception as e:      # noqa: BLE001
             logger.warning("keepsake MCP: 凭据复核异常（按拒绝处理）: %s", type(e).__name__)
-            # 🔴 连接类异常（PG 抖动）**不与「查无此人」混同一句**：
+# 连接类异常（PG 抖动）**不与「查无此人」混同一句**：
             #   前者重试几十秒就好，后者要重新换发凭据 —— 混了就会把人引到错的方向。
             res = {"ok": False, "role": "", "status": "unknown",
                    "reason": ("registry_unavailable" if is_connection_error(e)
@@ -388,8 +380,7 @@ class AgentGate:
             # 自报的 agent_id，那正是这套治理要拔掉的东西。
             credential = self._bearer(headers)
             res = self._verify_any(credential)
-            # 🔴 反查不到人时**不回退**进程默认名（`main-brain`）——
-            #   2026-10-20 用户本机据此误判两小时（真因是请求没带 Authorization 头）。
+# 反查不到人时**不回退**进程默认名（`main-brain`）——
             if not res.get("agent_id"):
                 res["agent_id"] = ""
         else:
@@ -398,7 +389,7 @@ class AgentGate:
             res = dict(self._stdio_res)
             credential = self._credential
             res["agent_id"] = str(res.get("agent_id") or self.agent_id)
-        # 🔴 只带**前 8 位**（hint 级）：够人比对「我手上这条对不对」，
+# 只带**前 8 位**（hint 级）：够人比对「我手上这条对不对」，
         #   绝不足以当凭据用，也绝不回显完整凭据。
         res["credential_hint"] = str(credential or "")[:CREDENTIAL_HINT_LEN]
         return res
@@ -415,10 +406,8 @@ class AgentGate:
                         cred_id: str = "") -> None:
         """按工具口径打活动（`check` 与治理工具面共用的记账点）。
 
-        `cred_id`（2026-11-14 多凭据）：一并打到**那一把**上 ⇒ 控制台能看出
         「同一个代理的哪台机器在跑、哪台早就不动了」。传空（本机 bootstrap 通道、
-        或旧调用方）就只打代理维度，行为与改造前一致。
-        """
+        或旧调用方）就只打代理维度，行为与改造前一致。"""
         self._registry.touch(caller, "write" if tool_name in GATE_WRITE_TOOLS else "read",
                              cred_id)
 
@@ -428,9 +417,8 @@ class AgentGate:
         两道闸在这一处串起来：**先身份**（批准态 + 凭据有效）**再授权**（这把凭据
         能不能用这个功能）。顺序不许倒：身份没过就不要对外说"缺哪一档权限"，
         那等于向没有凭据的人透露这把钥匙的功能配置。
-        🔴 被授权档拒掉的调用**不打活动**（raise 在 `record_activity` 之前）：
-           否则一次被拒的越权尝试会给这把凭据刷上用量，监管面就成了噪声源。
-        """
+         被授权档拒掉的调用**不打活动**（raise 在 `record_activity` 之前）：
+           否则一次被拒的越权尝试会给这把凭据刷上用量，监管面就成了噪声源。"""
         res = self.identify(tool_name)
         if not res.get("ok"):
             raise ToolError(self.denied_text(res))
@@ -455,9 +443,7 @@ def _run_detached(call: Callable[[], Any]) -> Any:
       · 本线程已有事件循环 ⇒ 另起工作线程，在那个线程里跑自己的事件循环。
         跨线程是唯一真安全的隔离方式 —— 换成别的 run API 名字没区别。
 
-    `ponytail:` 工作线程每次枚举现开现关（枚举是探针/脚本路径，不是热路径）。
-    升级路径：真热路径可换成线程池复用，或让调用方直接 `await`（`__await__` 已在）。
-    """
+    升级路径：真热路径可换成线程池复用，或让调用方直接 `await`（`__await__` 已在）。"""
     async def _call() -> Any:
         return await call()
 
@@ -580,11 +566,10 @@ def build_server(provider: Optional[Any] = None, *, govern: bool = False) -> Any
     按 `KEEPSAKE_CONFIG` / `~/.config/keepsake/config.json` 连接）。
     传入自己的 `MemoryProvider` 实现即可让任意宿主复用同一套工具面。
 
-    🔴 `govern=True` 才挂 `agent_*` 六个治理工具（列代理/批准/吊销/改角色/exclude/共享，
+    `govern=True` 才挂 `agent_*` 六个治理工具（列代理/批准/吊销/改角色/exclude/共享，
     **只对注册表里 role=primary 的调用方放行**，见 `tools._govern_identity`）。
     默认关闭是**兼容性**决定：那 5 个工具是本文件对外承诺过的 8 工具契约之外的新面，
     对「把工具面枚举出来喂给模型的宿主」是可见的破坏性变更 —— 宿主若要治理面，
-    显式开一个参数即可。CLI 入口 `main()` 恒开（治理是主脑的日常动作）。
     没开 `govern` 时治理面**不存在**（而不是存在却默默全拒），免得调用方
     以为治理可用。
 
@@ -597,8 +582,7 @@ def build_server(provider: Optional[Any] = None, *, govern: bool = False) -> Any
     （协议层用），这里换成 `_LazyEnum` 视图（并把 resource 的 `uri` 落成 str），
     让探针、单测、脚本不必起事件循环就能看清单，**而 `await` 依然可用**
     ——宿主进程内（已经在事件循环里）调它不会炸。改的是**实例属性**：
-    SDK 在 `__init__` 里已经把原绑定方法注册给底层 server，协议行为一字不变。
-    """
+    SDK 在 `__init__` 里已经把原绑定方法注册给底层 server，协议行为一字不变。"""
     if provider is None:
         provider = default_provider()
     server = FastMCP(name=SERVER_NAME,
@@ -611,7 +595,6 @@ def build_server(provider: Optional[Any] = None, *, govern: bool = False) -> Any
     # 建流要过三道闸（凭据反查 → approved → push_enabled=1），见 `events.py`。
     register_events_route(server, gate)
     # 内部投递端点（`POST /internal/publish`）—— 控制台进程经它把 nudge 帧
-    # 送进**本进程**的总线（跨进程投递，2026-10 ks_nudge_xproc）。
     # 两道闸：回环来源 + 共享密钥头；未配共享密钥 ⇒ 一律 503。
     register_internal_route(server)
     # 闸门句柄挂在 server 上（探针 / 运维脚本看「现在放不放行」用；工具调用本身

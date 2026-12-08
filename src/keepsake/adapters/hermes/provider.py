@@ -1,18 +1,16 @@
-"""
-keepsake — Keepsake记忆系统 for Hermes Agent.
+"""keepsake — Keepsake记忆系统 for Hermes Agent.
 
 每次对话自动检索相关记忆注入上下文，支持：
-  - 🔍 向量搜索 — RediSearch KNN 语义检索
+  -  向量搜索 — RediSearch KNN 语义检索
   - ⏳ 时间衰减 — 新记忆权重高，旧记忆逐步降权
-  - 📝 自动写入 — memory(action='add') 操作自动存档完整内容
-  - 🏷️ 标签过滤 — 可选按标签范围搜索
+  -  自动写入 — memory(action='add') 操作自动存档完整内容
+  -  标签过滤 — 可选按标签范围搜索
 
 安装: pip install keepsake
 激活: config.yaml 中设置 memory.provider: keepsake
 
 配置优先级: 环境变量 > 配置文件 > 默认值
-配置文件: ~/.config/keepsake/config.json (或 KEEPSAKE_CONFIG 自定义路径)
-"""
+配置文件: ~/.config/keepsake/config.json (或 KEEPSAKE_CONFIG 自定义路径)"""
 
 from __future__ import annotations
 
@@ -30,9 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 # ---------------------------------------------------------------------------
-# 宿主符号导入（**拆分兜底**）—— 2026-11 provider_base_import_split
 #
-# 根因（主脑实证）：原先 `from agent.memory_provider import MemoryProvider` 与
 # `from tools.registry import tool_error` **同处一个 try** —— 后者因
 # tools.registry 内部依赖链抛 ImportError 时**连坐**前者，except 把官方基类
 # 降级成模块内假桩 ⇒ Hermes loader 的 `issubclass(官方 MemoryProvider)` 判
@@ -42,7 +38,7 @@ from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 #   * agent 行失败 ⇒ 只降级基类（provider 可能装不上，但日志会吭声）；
 #   * tools 行失败 ⇒ 只降级 tool_error（基类仍是官方版 ⇒ provider 照常装载）。
 #
-# 🔴 降级**必须吭声**：任一处走降级路径都记一条 error（静默 = 坏一天没人看见）。
+#  降级**必须吭声**：任一处走降级路径都记一条 error（静默 = 坏一天没人看见）。
 # ---------------------------------------------------------------------------
 
 #: 导入期兜底专用 logger（名字带适配器路径；模块主 logger 是 "keepsake"，
@@ -72,9 +68,8 @@ def _import_host_symbols():
         class MemoryProvider:
             """本地降级桩 —— 仅供独立测试环境。
 
-            ⚠️ Hermes 装载器按 `issubclass(官方 MemoryProvider)` 认 provider，
-            走这条路时装不上（这就是降级必须吭声的原因）。
-            """
+             Hermes 装载器按 `issubclass(官方 MemoryProvider)` 认 provider，
+            走这条路时装不上（这就是降级必须吭声的原因）。"""
 
             def __init__(self, *args, **kwargs):
                 pass
@@ -105,10 +100,9 @@ MemoryProvider, tool_error = _import_host_symbols()
 
 from ...core.embedder import create_embedder, resolve_embedder_api_key
 from ...core.base import BackendUnsupportedError, StorageBase
-# stale 标签机械排除闸的**唯一判据**（2026-11 ks_stale_gate；检索面同函数）。
 from ...core.shared import is_stale_flagged
 # F 形态热注入的聚合真身（ks_inject_f_wire）：纯函数、零 IO，bench F 臂移植件。
-# 🔴 禁止 import scripts/（bench 域，包边界）—— 语义已移植进 core.agg_session。
+#  禁止 import scripts/（bench 域，包边界）—— 语义已移植进 core.agg_session。
 from ...core.agg_session import SESSION_TAG_PREFIX, session_interleave
 
 #: 写侧 `sess:<id>` 标签的 id 上限（读侧 `agg_session._SESSION_ID_MAX` 同值，
@@ -129,13 +123,10 @@ def _session_tag_for(session_id: Any) -> str:
     return f"{SESSION_TAG_PREFIX}{sid}" if sid else ""
 from ...core.factory import DEFAULT_BM25_LIMIT, storage_from_config
 from ...core.ops.forgetter import Forgetter
-# 治理收口（2026-10 ks_agent_registry）：身份 / 角色 / 上下文的判定源。
 # `govern` 只依赖标准库，这里 import 它不会与 `core/*` 成环。
 from ...govern.registry import AGENT_TAG_PREFIX, Registry
 from ...govern.registry import ROLE_PRIMARY as REGISTRY_ROLE_PRIMARY
-# 代理互聊信箱（2026-10 ks_dm_hint）：未读私信提醒的**唯一口径**（同一个 storage）。
 from ...govern.messaging import Messaging
-# 记忆共享开关的可见性过滤器（2026-10 ks_share_memory）：**唯一**那份口径。
 from ...govern.visibility import (
     can_remove_fragment,
     fragment_owner,
@@ -214,7 +205,6 @@ logger = logging.getLogger("keepsake")
 _DEFAULT_CONFIG_PATH = "~/.config/keepsake/config.json"
 
 # ---------------------------------------------------------------------------
-# 常驻核心层（core tag）—— 2026-10 keepsake_core_tier_v1
 #
 # core 记忆条目 = `tags` 里含 `core` 的**普通记忆条目**（不新增表、不新增列，三后端共用）。
 # ---------------------------------------------------------------------------
@@ -223,9 +213,6 @@ _DEFAULT_CONFIG_PATH = "~/.config/keepsake/config.json"
 _CORE_TAG = "core"
 
 #: **非 primary 写 core 的降级目标**（多代理治理）：子代理对常驻层只读，
-#: 它写 `core` 只能落成候选（`core_candidate`）—— **带提名日戳**（2026-10
-#: ks_perm_scope：与主脑候选同一条审核/班车链），经审核后才由主脑转正。
-#: 同时是主脑检索出口 `retrieval.exclude_tags` 的缺省排除标签。
 CORE_CANDIDATE_TAG = "core_candidate"
 
 #: 核心层缓存 TTL（秒）。每轮都查库没有意义 —— core 层是低频变的常驻记忆。
@@ -254,11 +241,10 @@ _CORE_CACHE: Dict[str, Any] = {"ts": 0.0, "frags": None}
 _CORE_BUDGET_CACHE: Dict[str, Any] = {}
 
 # ---------------------------------------------------------------------------
-# 未读私信提醒（2026-10 ks_dm_hint）—— **寄生在检索上**（零定时器方案）
 #
 # 私信是拉取式的：接收方不主动拉就永远不知道有信。已否决 cron 哨兵
 # （定时任务太多不好管理），定案 = 每轮必然发生的检索顺路带回未读数，
-# 注入块末尾渲染成一行 📩 提醒。
+# 注入块末尾渲染成一行  提醒。
 # ---------------------------------------------------------------------------
 
 #: 提醒的**去重窗口**（秒）：同一水位在窗口内只提醒一次；水位一变立刻再提醒。
@@ -272,7 +258,6 @@ _DM_SENDER_LIMIT = 3
 _DM_HINT_CACHE: Dict[str, Any] = {"ts": 0.0, "key": None}
 
 # ---------------------------------------------------------------------------
-# 热注入装法 F（会话限槽聚合 + 放大池，2026-12 ks_inject_f_wire）
 #
 # 缺省**关死**：缺节 / enabled=false ⇒ prefetch 走既有原路（search 不带
 # limit、不聚合，代码路径字面同路）。开启后：search 带放大池 limit →
@@ -394,7 +379,6 @@ def invalidate_injection_cache() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 私信推送消费者（2026-10 ks_push_consumer）—— provider 侧挂流（最后一米）
 #
 # 服务端 `GET /events`（SSE）推的是**元数据帧**（seq / from / unread，无正文）。
 # 本模块是那一端的**消费者**：一条守护线程挂着流，收到帧做三件事：
@@ -412,7 +396,7 @@ def invalidate_injection_cache() -> None:
 #   * **克制，不吵宿主**：帧里只有元数据，日志一行，回调只给摘要；
 #   * **凭据不落配置**：凭据从环境变量 / secrets 文件读，config.json 只写来源。
 #
-# 🔴 **一条流是进程级的**：服务端每代理最多 2 条并发流（新的踢旧的），
+#  **一条流是进程级的**：服务端每代理最多 2 条并发流（新的踢旧的），
 # 而 Hermes 可能为多 session 造多个 provider 实例 —— 各挂一条只会互相踢。
 # 所以消费者与回调表都挂在**模块级**（同进程一个代理，够用）。
 # ---------------------------------------------------------------------------
@@ -428,11 +412,10 @@ _PUSH_CALLBACKS: List[Callable[[Dict[str, Any]], None]] = []
 
 
 # ---------------------------------------------------------------------------
-# 私信通知出口（2026-10 ks_notify_outlet）—— 空闲期把人叫醒
 #
 # 推送帧到达后只置水位 ⇒ 用户不冒泡，提醒就浮不出来（**空闲期盲区**）。
 # 消费者收到 dm / dm-nudge 帧时**旁路** POST 一个可配置的渠道 webhook
-#（例：飞书群机器人）—— 🔴 **只含元数据**（未读条数 / 发件人），**永不含正文**。
+#（例：飞书群机器人）——  **只含元数据**（未读条数 / 发件人），**永不含正文**。
 #
 # 三条纪律：
 #   * **fail-open**：通知失败只记 warning —— 绝不重试轰炸、绝不碰水位/主路径；
@@ -462,10 +445,9 @@ def _notify_payload(text: str, fmt: str) -> Dict[str, Any]:
 def _json_body(payload: Dict[str, Any]) -> bytes:
     """载荷 → **实发的原始字节**（签名必须签这个，不是签「等价」的字节）。
 
-    🔴 参数与 httpx 内部 `encode_json` **逐字一致**（`ensure_ascii=False` /
+     参数与 httpx 内部 `encode_json` **逐字一致**（`ensure_ascii=False` /
     `separators=(",", ":")` / `allow_nan=False`）—— 不一致的话，收方拿**收到的
-    字节**复算出来的签名对不上（签了等于没签）。
-    """
+    字节**复算出来的签名对不上（签了等于没签）。"""
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"),
                       allow_nan=False).encode("utf-8")
 
@@ -474,14 +456,12 @@ def _notify(url: str, payload: Dict[str, Any], secret: str = "",
             timeout: float = 5.0) -> None:
     """POST 通知载荷到渠道 webhook（`httpx.post(url, json=..., timeout=...)`）。
 
-    🔴 **有密钥才签名**（2026-10 ks_notify_hmac）：头
     `X-Hub-Signature-256: sha256=HMAC(secret, raw body)` —— 与唤醒出口 `_wake`
     **同款**（签名实现同源，见 `_wake_signature`）。**无密钥 ⇒ 裸 POST**
     （兼容钉钉类免签渠道，行为与上线前逐字相同）。
 
-    🔴 **不吞异常**：调用方据此判断「这一帧算不算已通知」—— 吞掉异常会把
-    失败的通知记成已送达。异常一律由调用方记 warning（fail-open）。
-    """
+     **不吞异常**：调用方据此判断「这一帧算不算已通知」—— 吞掉异常会把
+    失败的通知记成已送达。异常一律由调用方记 warning（fail-open）。"""
     import httpx                   # 延迟 import：没装 httpx 也不影响记忆功能
     headers = {"Content-Type": "application/json"}
     if secret:
@@ -490,13 +470,12 @@ def _notify(url: str, payload: Dict[str, Any], secret: str = "",
 
 
 # ---------------------------------------------------------------------------
-# 唤醒出口（2026-10 ks_wake_outlet）—— 叫醒**宿主会话**，代理自己读信
 #
 # 通知出口叫醒的是**人**；唤醒出口叫醒的是**宿主**（Hermes 网关的 webhook
 # 订阅，本机 127.0.0.1）：收到私信帧 ⇒ POST 一次 ⇒ 宿主直接起一轮代理会话去
 # `message_inbox` 读信处理 —— 「私信不需要人转告，代理自己读和处理」。
 #
-# 🔴 **通知不经过 LLM，唤醒才经过** —— 两条旁路并存、各司其职、各自可关
+#  **通知不经过 LLM，唤醒才经过** —— 两条旁路并存、各司其职、各自可关
 # （`notify_url` 空 ⇒ 无人叫醒；`wake_url` 空 ⇒ 无会话被叫醒）。
 #
 # 三条纪律：
@@ -514,9 +493,8 @@ _WAKE_LAST_SEQ = -1
 def _wake_payload(summary: Dict[str, Any]) -> Dict[str, Any]:
     """唤醒载荷 —— **三个平铺键**（订阅的 prompt 模板按 `{from}`/`{unread}`/`{seq}` 取值）。
 
-    🔴 **别再套一层**：模板取的是平铺字段，套一层就取不到了。
-    🔴 只含元数据（**永不含正文**）—— 正文永远走信箱本体 `message_inbox`。
-    """
+     **别再套一层**：模板取的是平铺字段，套一层就取不到了。
+     只含元数据（**永不含正文**）—— 正文永远走信箱本体 `message_inbox`。"""
     return {
         "from": str(summary.get("from") or ""),
         "unread": _as_int(summary.get("unread")),
@@ -539,9 +517,8 @@ def _wake(url: str, secret: str, payload: Dict[str, Any], timeout: float = 5.0) 
 
     头：`X-Hub-Signature-256: sha256=<hex>`（订阅密钥的 HMAC-SHA256 签名）。
 
-    🔴 **不吞异常**：非 2xx 一律抛给调用方记 warning（**失败不重试**）。
-    🔴 **不碰正文**：载荷只有 from / unread / seq 三个元数据键。
-    """
+     **不吞异常**：非 2xx 一律抛给调用方记 warning（**失败不重试**）。
+     **不碰正文**：载荷只有 from / unread / seq 三个元数据键。"""
     import httpx                   # 延迟 import：没装 httpx 也不影响记忆功能
     body = _json_body(payload)     # 与通知出口**同一份**序列化（签名同源）
     headers = {"Content-Type": "application/json"}
@@ -594,11 +571,10 @@ def _push_credential(settings: dict) -> str:
 def _dispatch_push_event(event: str, raw: str) -> Optional[Dict[str, Any]]:
     """处理一帧推送（进程级）：失效水位 → 记一行摘要 → 通知宿主回调。
 
-    🔴 **帧里只有元数据**（seq / from / unread）：私信正文永远走信箱本体。
+     **帧里只有元数据**（seq / from / unread）：私信正文永远走信箱本体。
     这里连日志都只记这几个字段 —— 正文进日志 = 私信进了日志。
 
-    返回**摘要 dict**（非 dm 帧 ⇒ `None`）：通知出口据此旁路发 webhook。
-    """
+    返回**摘要 dict**（非 dm 帧 ⇒ `None`）：通知出口据此旁路发 webhook。"""
     if event not in ("dm", "dm-nudge"):
         return None
     try:
@@ -684,11 +660,10 @@ class _PushConsumer:
         限频口径：**同水位**（未读条数不变）在 `notify_min_interval_s` 窗口内
         只喊一次；水位一变（升高）立刻再喊 —— 不让人干等窗口。
 
-        🔴 载荷**永不含正文**：只带未读条数与发件人（正文永远走信箱本体）。
-        🔴 **有密钥才签名**（`X-Hub-Signature-256`，与唤醒出口同款）：没配密钥
+         载荷**永不含正文**：只带未读条数与发件人（正文永远走信箱本体）。
+         **有密钥才签名**（`X-Hub-Signature-256`，与唤醒出口同款）：没配密钥
         ⇒ 裸 POST（兼容钉钉类免签渠道，行为与上线前逐字相同）。
-        🔴 失败只记 warning：既不重试轰炸，也不影响水位/主路径。
-        """
+         失败只记 warning：既不重试轰炸，也不影响水位/主路径。"""
         if not self._notify_url:
             return                                  # 缺省关 ⇒ 零外呼
         count = _as_int(summary.get("unread"))
@@ -715,15 +690,14 @@ class _PushConsumer:
     def _wake_unread(self, summary: Dict[str, Any]) -> None:
         """私信帧 ⇒ POST 宿主唤醒 webhook（唤起宿主一轮会话去读信处理）。fail-open。
 
-        🔴 **通知不经过 LLM，唤醒才经过** —— 通知叫醒的是人，唤醒叫醒的是
+         **通知不经过 LLM，唤醒才经过** —— 通知叫醒的是人，唤醒叫醒的是
         宿主会话；两条旁路并存、各自可关（`wake_url` 空 ⇒ 零外呼）。
-        🔴 **载荷只含元数据**（from / unread / seq），**永不含正文**。
-        🔴 **边沿触发（限频语义）**：只有**新**消息 seq 才唤醒；重连补报的
+         **载荷只含元数据**（from / unread / seq），**永不含正文**。
+         **边沿触发（限频语义）**：只有**新**消息 seq 才唤醒；重连补报的
         **追帧摘要**（seq 没前进 = 同一份状态的重报）**不再唤醒** ——
         断开/重连风暴不会把宿主反复叫醒（那才是风暴）；而断线期间真来的
         新信（seq 前进了）照常唤醒（那是新事件，不是补报）。
-        🔴 **失败只记 warning**：不重试、不碰水位/通知/主路径。
-        """
+         **失败只记 warning**：不重试、不碰水位/通知/主路径。"""
         global _WAKE_LAST_SEQ
         if not self._wake_url:
             return                                  # 缺省关 ⇒ 零外呼
@@ -815,10 +789,8 @@ def config_path() -> Path:
     控制台的预算设置端点写的就是这个文件 —— 读写两端必须同一条解析规则，
     各写一份 env 判断迟早变成「改了却不生效」。
 
-    🔴 2026-11-16（bus_inprocess_pure_code）：实现**委托给**
     ``core.factory.config_path()`` —— 班车（``keepsake.buses``）也走那一份，
-    两边各写一份 env 判断迟早分叉（写的是 A 文件、班车读的是 B 文件）。
-    """
+    两边各写一份 env 判断迟早分叉（写的是 A 文件、班车读的是 B 文件）。"""
     from ...core.factory import config_path as _factory_config_path
 
     return _factory_config_path()
@@ -830,15 +802,14 @@ def _core_budget() -> int:
     取 config.json 的 `retrieval.core_char_budget`；键缺失 / 非整数 / ≤0 ⇒ 回落
     `_CORE_MAX_CHARS` 并 warning（一次，每次配置变更至多一条）。
 
-    🔴 按文件指纹（mtime_ns, size）缓存而不是每次重读：注入路径每轮对话都走，
+     按文件指纹（mtime_ns, size）缓存而不是每次重读：注入路径每轮对话都走，
     而 config.json 大概率不变；无脑重读是每轮一次多余的 stat+parse。指纹变了
     自然 miss ⇒ 改完配置下一轮就生效。文件不存在也缓存住（fp=None），避免
     「配置永久缺失」时每轮都 stat 一次。
 
-    🔴 **同尺寸改值指纹可能不变**（20000→30000 在 mtime 粒度粗的文件系统上
+     **同尺寸改值指纹可能不变**（20000→30000 在 mtime 粒度粗的文件系统上
     mtime_ns 一字不改），所以写配置的一侧必须调 `invalidate_core_budget_cache()`；
-    光靠指纹在这一种情况下会「提示改成功了、注入预算还是老值」。
-    """
+    光靠指纹在这一种情况下会「提示改成功了、注入预算还是老值」。"""
     path = config_path()
     key = str(path)
     try:
@@ -899,10 +870,9 @@ def _nominate_backfill_hits() -> int:
     口径只有一份：缺省值与值域判据都在 `core.tiering`（`resolve_tiering`），
     这里**不另存一份常量、也不另写一份区间** —— 写闸与班车读的是同一个键。
 
-    🔴 缓存指纹是 (mtime_ns, size)：同尺寸改值在 mtime 粒度粗的文件系统上
+     缓存指纹是 (mtime_ns, size)：同尺寸改值在 mtime 粒度粗的文件系统上
     可能指纹不变 ⇒ **写配置的一侧必须调 `invalidate_tiering_cache()`**
-    （控制台 PUT /api/v1/settings/tiering 已调）。
-    """
+    （控制台 PUT /api/v1/settings/tiering 已调）。"""
     from ...core import tiering as tiering_mod
 
     path = config_path()
@@ -956,14 +926,11 @@ def _has_tag(tags: Any, tag: str) -> bool:
 
 
 def _owner_kwargs(store_fn: Any, caller_agent_id: str) -> Dict[str, Any]:
-    """存储层 `store()` 的**归属章覆盖值**（2026-10 ks_owner_stamp）。
-
-    🔴 `owner_agent_id` **不在通用契约里**（契约不该为某一个宿主的「远端写入」
+    """`owner_agent_id` **不在通用契约里**（契约不该为某一个宿主的「远端写入」
     开洞）—— 所以这里先看签名再决定带不带：别的存储实现没有这个参数 ⇒
     照常调（不猜、不用 try/except 吞异常，那会把写失败吞成「没写进去」）。
 
-    空 `caller_agent_id`（本机直写/提炼管线）⇒ **不带** ⇒ 存储层落进程默认身份。
-    """
+    空 `caller_agent_id`（本机直写/提炼管线）⇒ **不带** ⇒ 存储层落进程默认身份。"""
     owner = str(caller_agent_id or "").strip()
     if not owner:
         return {}
@@ -980,15 +947,12 @@ def _owner_kwargs(store_fn: Any, caller_agent_id: str) -> Dict[str, Any]:
 
 
 def _storage_supports_window(storage: Any) -> bool:
-    """存储层 `search()` 是否认 `since` / `until` 形参（2026-12 ks_read_temporal）。
-
-    🔴 时间窗**不在通用 MemoryProvider 契约里**（与 `owner_agent_id` 同款纪律）：
+    """时间窗**不在通用 MemoryProvider 契约里**（与 `owner_agent_id` 同款纪律）：
     keepsake 自家的 PG / SQLite 后端都有，但测试桩 / 第三方后端没有 —— 先看
     签名再决定带不带（签名取不到的内置/C 扩展按不支持处理），绝不猜、
     绝不 try/except 吞 TypeError（那会把「窗口没生效」吞成「全量返回」）。
     只有调用方真给了非空窗口时才会走到这里（调用点先判空再问签名）。
-    热注入路径不经本方法，零改动。
-    """
+    热注入路径不经本方法，零改动。"""
     try:
         params = inspect.signature(storage.search).parameters
     except (TypeError, ValueError):       # 签名取不到 ⇒ 按不支持处理
@@ -1066,7 +1030,6 @@ class KeepsakeProvider(MemoryProvider):
     _storage: Optional[StorageBase] = None
     _tag_filter: str = ""
     _is_primary: bool = False
-    #: 主脑检索出口要剔除的噪音标签（`retrieval.exclude_tags`，初始化时读入 +
     #: 治理收口后并入注册表里标了 `exclude_from_primary` 的代理标签）。
     #: 类属性兜底 = 未 initialize 的实例（如测试直接挂 storage）不排除任何东西。
     _exclude_tags: Tuple[str, ...] = ()
@@ -1076,7 +1039,6 @@ class KeepsakeProvider(MemoryProvider):
     #: 代理注册表（`keepsake.govern.registry.Registry`）：身份 / 角色 / 上下文的唯一真相源。
     #: **类属性兜底 None** = 没装配注册表（裸实例 / 单测），此时写闸回落到 config 自报。
     _registry: Optional[Any] = None
-    #: 信箱句柄（`govern.messaging.Messaging`）：**未读私信提醒**用（2026-10 ks_dm_hint）。
     #: 与注册表**同一个 storage** ⇒ 不另开连接、不另拼 DSN。
     _keepsake_messaging: Optional[Any] = None
     #: 本进程自己的 agent_id（注册表登记与角色查询用）
@@ -1133,13 +1095,11 @@ class KeepsakeProvider(MemoryProvider):
             # 空节/缺字段 = 无有效 LLM 通道 → pipeline 不启动 + 调用方走 v1 兜底
             # （不再硬编码回落付费模型——见 consolidator.resolve_llm_channel）
             "llm": {},
-            # 2026-11：retrieval.query_expansion 节随 Redis 后端移除 —— LLM 查询扩展
             # 的缓存挂在 Redis hash（`keepsake:qexp`）上，PG / SQLite 从未接线，
             # 生产口径下这个开关一直是死配置。要复活该功能需在 SQL 侧重建缓存表。
-            # 2026-10 ks_push_consumer：provider 侧挂 SSE 流（私信推送最后一米）。
-            # 🔴 **缺省关**（零线程零连接）；凭据**只从环境变量 / secrets 文件读**
+#  **缺省关**（零线程零连接）；凭据**只从环境变量 / secrets 文件读**
             # （`credential_env` / `credential_file`），config.json 不落真值。
-            # 🔴 **mtime 热生效不强求**：这一节是**进程启动时**读的（线程随网关
+#  **mtime 热生效不强求**：这一节是**进程启动时**读的（线程随网关
             #    重启装载）；改了 config.json 要重启网关才生效（如实写在这里，
             #    别让人以为改完就通）。
             "push_consumer": {
@@ -1147,7 +1107,7 @@ class KeepsakeProvider(MemoryProvider):
                 "base_url": "",          # SSE 服务端根地址（消费者自己拼 /events）
                 "credential_env": "KEEPSAKE_PUSH_CREDENTIAL",
                 # 通知出口（空闲期把人叫醒）：notify_url 为空 = 功能关（零外呼）。
-                # 🔴 同水位限频（缺省 120s）：未读数不变则窗口内不重复喊，
+#  同水位限频（缺省 120s）：未读数不变则窗口内不重复喊，
                 #    水位升高立刻再喊。notify_format 决定载荷形状
                 #    （generic / feishu）—— 渠道适配写死在 adapter 一处。
                 "notify_url": "",
@@ -1191,8 +1151,6 @@ class KeepsakeProvider(MemoryProvider):
             is_primary = is_primary.lower() in ("true", "1", "yes", "on")
         cfg["is_primary"] = bool(is_primary)
 
-        # 6.1 解析 `retrieval.exclude_tags`（主脑检索出口的噪音排除，逗号分隔标签串）
-        # 缺省 = CORE_CANDIDATE_TAG（子代理写 core 降级出来的候选层不进主脑检索）；
         # 显式空串 = 不排除。None（键存在但没值）按缺省处理，容错写法照抄 is_primary。
         raw_exclude = cfg.get("retrieval", {}).get("exclude_tags", CORE_CANDIDATE_TAG)
         if raw_exclude is None:
@@ -1251,7 +1209,6 @@ class KeepsakeProvider(MemoryProvider):
         return "keepsake"
 
     def is_available(self) -> bool:
-        # 2026-11：Redis 后端移除后本接口不再依赖 redis-py；
         # 后端可用性由 initialize() 的 health_check() 判定，不在这里猜。
         return True
 
@@ -1270,7 +1227,6 @@ class KeepsakeProvider(MemoryProvider):
         # （测试里 monkeypatch inline 后再 resolve 会得到新 dict，本属性不变）
         self._resolved_config = copy.deepcopy(cfg)
 
-        # 2026-10 ks_push_consumer：推送消费者（可选）。**放在存储装配之前** ——
         # SSE 是服务端的能力，跟本地存储通不通无关；存储还没就绪时更该早点挂上。
         # fail-open：起不来只记日志，**绝不让 provider 初始化失败**。
         self._init_push_consumer(cfg)
@@ -1282,7 +1238,6 @@ class KeepsakeProvider(MemoryProvider):
         top_k = int(cfg.get("top_k", 5))
         candidate_k = int(cfg.get("candidate_k", 10))
         self._tag_filter = cfg.get("tag_filter", "")
-        # 多代理治理：非 primary 写 core 的降级闸；主脑检索出口的噪音排除
         self._is_primary = bool(cfg.get("is_primary", False))
         self._exclude_tags = tuple(cfg.get("exclude_tags", (CORE_CANDIDATE_TAG,)))
 
@@ -1308,7 +1263,6 @@ class KeepsakeProvider(MemoryProvider):
             embed_dim = 1536
             logger.info("keepsake: BM25-only mode (no embedder configured)")
 
-        # 2026-11：后端由 `storage.backend` 决定（必须显式 postgres / sqlite，
         # 缺失/非法/写 redis 一律 ValueError —— 无默认后端，见 core/factory.py）。
         self._storage = storage_from_config(
             config=cfg,
@@ -1316,7 +1270,6 @@ class KeepsakeProvider(MemoryProvider):
             candidate_count=candidate_k,
             final_limit=top_k,
             embed_dim=embed_dim,
-            # 🔴 2026-10 ks_recall_v1：候选池默认值与三个后端的 DEFAULT_BM25_LIMIT
             # 同源（此前这里写死 10，storage.py 侧写死 20，两处默认值本身就不一致）。
             # 旧配置键 `bm25_limit` 不变，配了就以配置为准。
             bm25_limit=int(cfg.get("bm25_limit", DEFAULT_BM25_LIMIT)),
@@ -1345,7 +1298,6 @@ class KeepsakeProvider(MemoryProvider):
 
         # 自动创建/验证 index
         if not self._storage.ensure_index():
-            # 2026-10 ks_pg_b1：探活改走后端中立的 health_check()，
             # 消息保持后端中立（后端由 storage.backend 决定）
             logger.warning(
                 "keepsake: 存储后端 %s 未就绪（health_check=%s）",
@@ -1359,7 +1311,6 @@ class KeepsakeProvider(MemoryProvider):
             session_id, top_k, self._tag_filter or "(none)",
         )
 
-        # 治理收口（2026-10 ks_agent_registry）：自登记 + 角色归注册表 + 迁移退役键
         self._init_governance(cfg)
 
         # 初始化 skip patterns 配置
@@ -1412,14 +1363,13 @@ class KeepsakeProvider(MemoryProvider):
         return "\n".join(parts)
 
     # ------------------------------------------------------------------
-    # 常驻核心层（core tag）—— 2026-10 keepsake_core_tier_v1
     #
     # 两套记忆并存的根因：Hermes 本体每轮全量注入 MEMORY.md/USER.md（约 8 万字符），
     # keepsake 只做按查询召回的「相关记忆」段落。本层把常驻记忆收进记忆库，
     # 让 keepsake 成为**单一记忆系统**：core 记忆条目每轮原文全量注入，
     # 其余记忆条目仍走 prefetch 检索。
     #
-    # 🔴 **本层绝不抛异常、绝不阻塞对话**（fail-open）：
+#  **本层绝不抛异常、绝不阻塞对话**（fail-open）：
     #   * 读库异常 / 耗时超预算 → 只返回静态文案 + logger.warning
     #   * 截断时必须留一行可见的截断说明，不许静默丢条目
     # 理由：`system_prompt_block` 在 Hermes 每轮组装 system prompt 的关键路径上，
@@ -1433,10 +1383,7 @@ class KeepsakeProvider(MemoryProvider):
         缓存是进程级而非实例级：core 层在一次对话里只应查一次库，而 Hermes
         可能为多 session 构造 provider 实例。
 
-        🔴 **缓存里存的是原始行，可见性过滤在缓存之后做**（2026-10 ks_share_memory）：
-        否则「先给子代理看一遍、再给主脑看一遍」的进程级缓存会把上一个调用方的
-        可见范围漏给下一个（主脑于是看不到自己该看的那部分）。
-        """
+        注意：缓存存放原始行，可见性过滤须在缓存之后进行；否则进程级缓存会向后续调用方泄漏前一次调用的可见范围。"""
         import time as _time
 
         now = _time.time()
@@ -1457,7 +1404,6 @@ class KeepsakeProvider(MemoryProvider):
                 return []
             _CORE_CACHE["ts"] = now
             _CORE_CACHE["frags"] = frags
-        # 第〇道（2026-11 ks_stale_gate）：常驻注入面与检索面同一把尺子——
         # 被声明作废（stale 标签族）的行**永不注入**，即便它占着 core 标签。
         # 判据单点 is_stale_flagged（storage_shared），与 apply_v2_filters 共用。
         frags = [f for f in frags if not is_stale_flagged(f.get("tags"))]
@@ -1473,14 +1419,13 @@ class KeepsakeProvider(MemoryProvider):
 
         * `caller_agent_id` 非空 ⇒ **MCP 远端调用方**（身份由闸门按凭据反查）
           ⇒ 取注册表里**它那一行**的 `core_budget_chars`；
-        * `caller_agent_id` 为空 ⇒ **本进程自己**（主脑进程；它的 agent_id 就是
+        * `caller_agent_id` 为空 ⇒ **本进程自己**（它的 agent_id 就是
           `main-brain`）⇒ 取注册表里**本进程那一行**的值。
 
-        🔴 **不缓存**：改完预算必须**立刻生效**（照 `share_memory` 那条纪律）——
+        **不缓存**：改完预算必须**立刻生效**（照 `share_memory` 那条纪律）——
         代理数是个位数，一次小查询足够；缓存一加就有「改了没生效」的窗口。
-        🔴 那一行没有预算（NULL）/ 注册表不可用 ⇒ 回退全局 `_core_budget()`
-        （老库补列落 NULL ⇒ 存量行一个都没被改过）。
-        """
+        那一行没有预算（NULL）/ 注册表不可用 ⇒ 回退全局 `_core_budget()`
+        （老库补列落 NULL ⇒ 存量行一个都没被改过）。"""
         registry = getattr(self, "_registry", None)
         aid = str(caller_agent_id or getattr(self, "_agent_id", "") or "").strip()
         if registry is not None and aid:
@@ -1499,9 +1444,8 @@ class KeepsakeProvider(MemoryProvider):
     def _core_block(self, caller_agent_id: str = "", caller_role: str = "") -> str:
         """渲染 `<keepsake-core>…</keepsake-core>` 块；无内容时返回空串（不留空行）。
 
-        🔴 预算按**本次读取方代理**取（`core_budget_for`）：该代理自己配了
-        `core_budget_chars` 就用它的，没配才回退全局。
-        """
+         预算按**本次读取方代理**取（`core_budget_for`）：该代理自己配了
+        `core_budget_chars` 就用它的，没配才回退全局。"""
         if not self._storage:
             return ""
         frags = self._core_fragments(caller_agent_id, caller_role)
@@ -1520,7 +1464,6 @@ class KeepsakeProvider(MemoryProvider):
         return "\n".join(["<keepsake-core>", *lines, "</keepsake-core>"])
 
     # ------------------------------------------------------------------
-    # 未读私信提醒（2026-10 ks_dm_hint）—— 寄生在本轮检索上
     #
     # 私信是**拉取式**的：接收方不主动拉就永远不知道有信。已否决 cron 哨兵
     # （定时任务太多不好管理）⇒ 定案：把提醒寄生在每轮必然发生的检索上，
@@ -1528,15 +1471,14 @@ class KeepsakeProvider(MemoryProvider):
     # ------------------------------------------------------------------
 
     def _dm_hint_line(self) -> str:
-        """未读私信提醒行（📩 …）—— **没有未读就返回空串**（静默是默认态）。
+        """未读私信提醒行（ …）—— **没有未读就返回空串**（静默是默认态）。
 
         三条纪律：
 
         * **fail-open**：信箱读失败（PG 抖动 / schema 未就绪）⇒ 不提醒，
           绝不把异常抛进对话关键路径（与本文件其余注入路径同款）；
         * **不塞正文**：只取条数与发件人，正文等 `message_inbox` 拉（省 token）；
-        * **防刷屏**：同一水位在 60s 窗口内只提醒一次；水位一变立刻再提醒。
-        """
+        * **防刷屏**：同一水位在 60s 窗口内只提醒一次；水位一变立刻再提醒。"""
         box = self._keepsake_messaging
         agent_id = (self._agent_id or "").strip()
         if box is None or not agent_id:
@@ -1565,7 +1507,6 @@ class KeepsakeProvider(MemoryProvider):
         return f"📩 你有 {count} 条未读私信{src}。请调用 message_inbox 处理。"
 
     # ------------------------------------------------------------------
-    # 推送消费者（2026-10 ks_push_consumer）—— **可选**扩展
     #
     # 契约在 `adapters/generic/protocol.py` 的 `PushEventConsumer`（可选契约，
     # 不在基础契约里 —— 宿主不实现也不影响任何既有行为）。
@@ -1575,13 +1516,12 @@ class KeepsakeProvider(MemoryProvider):
         """注册推送事件回调（**可选**能力；不注册也不影响任何行为）。
 
         回调收到的是一个**摘要 dict**：`{"event", "seq", "from", "unread"}`
-        —— 🔴 **没有正文**（私信正文永远走信箱本体 `message_inbox`；
+        ——  **没有正文**（私信正文永远走信箱本体 `message_inbox`；
         正文进推送层 = 正文进了日志与代理内存）。
 
-        🔴 回调在**消费者线程**里被调用 ⇒ 它必须快、必须自己吞异常
+         回调在**消费者线程**里被调用 ⇒ 它必须快、必须自己吞异常
         （本实现已经替它兜了一层：抛异常只记 warning，不影响其余回调、
-        不影响主路径）。同一个回调重复注册只算一次。
-        """
+        不影响主路径）。同一个回调重复注册只算一次。"""
         if not callable(fn):
             raise TypeError("on_push_event 需要一个可调用对象")
         with _PUSH_LOCK:
@@ -1605,9 +1545,8 @@ class KeepsakeProvider(MemoryProvider):
           * `wake_secret_env` / `wake_secret_file` —— 订阅密钥来源
             （**不落真值**；读不到 ⇒ 不唤醒）。
 
-        🔴 进程级**一条流**：多个 provider 实例（Hermes 多 session）各挂一条
-        只会互相踢（服务端每代理最多 2 条并发流，新的踢旧的）。
-        """
+         进程级**一条流**：多个 provider 实例（Hermes 多 session）各挂一条
+        只会互相踢（服务端每代理最多 2 条并发流，新的踢旧的）。"""
         global _PUSH_CONSUMER
         try:
             settings = (cfg or {}).get("push_consumer") or {}
@@ -1687,11 +1626,10 @@ class KeepsakeProvider(MemoryProvider):
             logger.debug("keepsake: workflow lock probe failed, proceeding: %s", e)
 
         start = _time.time()
-        # 可见范围与 `search()` 同一份口径（2026-10 ks_share_memory）：
         # 本进程是 primary 时不过滤（现状逐字不变），是子代理时按共享集收窄。
         scope = self._visibility_scope()
         # F 形态热注入开关（ks_inject_f_wire）：config.json `injection.enabled`，
-        # mtime 热生效。🔴 缺省/关死 ⇒ 下面的 search 调用**逐字保持原样**
+# mtime 热生效。 缺省/关死 ⇒ 下面的 search 调用**逐字保持原样**
         # （不带 limit kw、不聚合 —— 老代码块不重构不搬移），代码路径与基线
         # 字面同路；只有 enabled=true 才走 `_fetch_injection_pool` 放大池分支。
         inject_cfg = load_injection_cfg()
@@ -1705,7 +1643,6 @@ class KeepsakeProvider(MemoryProvider):
                 **self._scope_kwargs(scope),
             )
         elapsed = _time.time() - start
-        # 活动计数：🔴 主脑每轮注入走的是 prefetch 而不是 self.search()
         # （判完 skip 就直调存储层），只挂 search()/get() 时 reads 恒为 0。
         # 挂点放在**真正发起检索之后**：被 skip 掉的问题没检索过，不记。
         self._touch("read")
@@ -1713,8 +1650,6 @@ class KeepsakeProvider(MemoryProvider):
         # core 记忆条目由 system_prompt_block 无条件全量注入，这里必须排除 ——
         # 否则同一条记忆每轮出现两次（一次全量、一次检索），且两份可能不同版本。
         fragments = [f for f in fragments if not _has_tag(f.get("tags", ""), _CORE_TAG)]
-        # 排除闸只对**主脑侧**生效（ks_exclscope，#133）：本进程不是主脑时
-        # 不替主脑剔噪音（主脑自己的上下文由主脑那条出口管）。
         fragments = self._filter_excluded(fragments, is_primary=scope.is_primary)
 
         # F 形态聚合（ks_inject_f_wire）：**先剔 core/excluded 再聚合截断**。
@@ -1816,7 +1751,7 @@ class KeepsakeProvider(MemoryProvider):
             if self._storage.fragment_exists(frag_key):
                 existing_meta = {"key": frag_key}
         except Exception as e:
-            # ⚠️ 不再静默：探测异常会让 R6 去重失效（同一内容会被当新记忆条目再存一次）。
+#  不再静默：探测异常会让 R6 去重失效（同一内容会被当新记忆条目再存一次）。
             #   降级本身可接受（fail-open），但必须留痕，否则读日志看不出「去重没跑」。
             logger.warning("keepsake: 既有记忆条目探测失败，R6 去重本次跳过 (%s)", e)
         return decide(text, category, existing_meta, getattr(self, "_gate_cfg", None)), existing_meta
@@ -1826,12 +1761,11 @@ class KeepsakeProvider(MemoryProvider):
         """decide() 之后直存（含 update_state 闭环；v1 与 v2 兜底共享）。
 
         R7 接线：store 路径入库前先 scrub_secrets（仅 store 路径；
-        update_state 路径只刷时间戳，按任务书约定不 scrub）。
+        update_state 路径只刷时间戳，不做 scrub）。
 
         `session_id`（ks_inject_f_wire）非空 ⇒ 该轮产出条目的 tags 追加
         `sess:<session_id>`（写侧打会话章，读侧聚合按它归组；id 截 64 字符防
-        失控）。空 ⇒ 不加，tags 与基线逐字一致（本机/无会话路径零变化）。
-        """
+        失控）。空 ⇒ 不加，tags 与基线逐字一致（本机/无会话路径零变化）。"""
         from ...core.ingest_gate import scrub_secrets, update_state_only
         if decision.action == "update_state":
             update_state_only(self._storage, existing_meta)
@@ -2008,7 +1942,6 @@ class KeepsakeProvider(MemoryProvider):
                 pipeline.stop(drain=True, timeout=5.0)
             except Exception as e:
                 logger.warning("keepsake: pipeline stop failed: %s", e)
-        # 2026-10 ks_push_consumer：停掉推送线程（幂等；它是 daemon，停不掉
         # 也不影响进程退出 —— 留着只会白连一个不存在的服务端）。
         try:
             _stop_push_consumer()
@@ -2027,21 +1960,18 @@ class KeepsakeProvider(MemoryProvider):
     ) -> None:
         """Hermes 常驻记忆（MEMORY.md / USER.md）写入时，**原文**存为 core 记忆条目。
 
-        2026-10 keepsake_core_tier_v1：这是把常驻记忆收进 keepsake 的唯一入口 ——
         与本方法原先的「直接 return」（2026-09 ingest_gate R5 关闭双份入库）相反，
         现在两侧合并成同一套：常驻记忆存进记忆库并打上 `core` 标签，
         `system_prompt_block` 每轮原文全量注入，检索层不再重复召回。
 
-        🔴 2026-11 keepsake_core_gate：**代理写入的条目不再直接进常驻层** ——
         落 `core_candidate`（带提名日戳）待审，常驻层唯一入口 = 审核页人工 promote。
 
-        🔴 **原文逐字入库，绝不经 LLM 提炼 / 摘要改写**：常驻记忆是 agent 行为的
+         **原文逐字入库，绝不经 LLM 提炼 / 摘要改写**：常驻记忆是 agent 行为的
         硬约束（「端口是 8091」被改写成「用户偏好某端口」就是记忆损坏）。
         仍走 `scrub_secrets` 打码 —— 那是安全闸（R7），不是内容改写。
 
-        🔴 **任何异常都吞掉 + warning，绝不影响 Hermes 主流程**：本方法由 Hermes
-        在 memory 工具的成功路径上同步调用，抛出去会让用户的记忆写入失败。
-        """
+         **任何异常都吞掉 + warning，绝不影响 Hermes 主流程**：本方法由 Hermes
+        在 memory 工具的成功路径上同步调用，抛出去会让用户的记忆写入失败。"""
         try:
             self._core_write(action, target, content, metadata or {})
         except Exception as e:
@@ -2063,15 +1993,12 @@ class KeepsakeProvider(MemoryProvider):
           * `remove`                → 删掉 metadata 指的那条
         识别不了的 action 一律 warning + 跳过，绝不猜。
 
-        🔴 2026-11 keepsake_core_gate：本路径写入的**最高只到候选**
         （`core_candidate` + 提名日戳）—— 常驻层（`core`）的唯一入口 =
-        审核页人工 promote。
-        """
+        审核页人工 promote。"""
         if not self._storage:
             return
         action = (action or "").strip().lower()
         # remove 不需要新内容：Hermes 对 remove 传的 content 是空串，在这里早退会让
-        # memory(action=remove) 变成完全无效的操作（2026-10-12 实测：删除从未生效）。
         if action != "remove" and (not content or not content.strip()):
             return
 
@@ -2088,7 +2015,6 @@ class KeepsakeProvider(MemoryProvider):
 
         tags = f"{_CORE_TAG},{target or 'memory'}"
 
-        # 🔴 2026-11 keepsake_core_gate：Hermes 内置 memory 工具的桥接路径
         # （本方法）写入的**最高只到候选** —— 落 `core_candidate` + 提名日戳，
         # 常驻层的唯一入口 = 审核页人工 promote。
         # 转换逻辑复用 `core.tiering.candidate_tags`（**不另发明一份**）：
@@ -2114,7 +2040,6 @@ class KeepsakeProvider(MemoryProvider):
             logger.warning("keepsake: on_memory_write action=%r 无法识别，跳过", action)
             return
 
-        # 提名即带基数（2026-11 keepsake_core_gate）：刚落的候选补上召回基数，
         # 让它「看起来够热」（补失败不影响这次写入 —— 回填自身 fail-open）。
         if nominated and key:
             tiering_mod.backfill_nominate_hits(self._storage, key, _nominate_backfill_hits())
@@ -2158,7 +2083,6 @@ class KeepsakeProvider(MemoryProvider):
     def _core_match_fragments(self) -> List[Dict[str, Any]]:
         """**匹配面** = core ∪ core_candidate 的并集（幂等查重 / 删除定位用）。
 
-        🔴 2026-11 keepsake_core_gate：代理写入的条目落在候选面 ⇒ 匹配面若只看
         `core`，幂等查重看不见候选（replace 退化成重复新增）、删除定位不到候选
         （remove 静默失效）。
 
@@ -2166,10 +2090,8 @@ class KeepsakeProvider(MemoryProvider):
         子串 grep**：`core` 是 `core_candidate` 的前缀，子串 grep 会把候选误认成常驻。
         候选面同样过可见性（与常驻面同一把尺子）：别的代理的候选不许删。
 
-        🔴 2026-11 keepsake_core_gate_stale：候选面**也过 stale 闸**
         （`is_stale_flagged`，判据单点同常驻面）—— 带 stale 标签族的候选不进匹配面。
-        否则同文重写会被 stale 候选的幂等查重静默吞掉（store 0 次、无日志）。
-        """
+        否则同文重写会被 stale 候选的幂等查重静默吞掉（store 0 次、无日志）。"""
         frags = list(self._core_fragments())
         try:
             cands = list(self._storage.list_by_tag(CORE_CANDIDATE_TAG) or [])
@@ -2183,7 +2105,6 @@ class KeepsakeProvider(MemoryProvider):
         for f in cands:
             if not _has_tag(f.get("tags", ""), CORE_CANDIDATE_TAG):
                 continue
-            # 🔴 2026-11 keepsake_core_gate_stale：候选面与常驻面**同一把尺子**——
             # 被声明作废（stale 标签族）的候选**不进匹配面**（判据单点
             # is_stale_flagged，与 `_core_fragments` 的常驻注入面共用）。
             #
@@ -2212,14 +2133,12 @@ class KeepsakeProvider(MemoryProvider):
           2. `metadata["previous_content"]` —— 镜像带过来的**旧条目全文**，精确匹配；
           3. `old_text` / fallback —— 先精确全文，再**唯一子串**匹配。
 
-        🔴 第 3 步的子串匹配是必需的：Hermes memory 工具规定 `old_text` 是「一段能唯一定位
+         第 3 步的子串匹配是必需的：Hermes memory 工具规定 `old_text` 是「一段能唯一定位
         条目的短子串」而不是全文。只做全文相等 ⇒ replace/remove 时旧条目删不掉、新条目另存
-        一条，同一事实库里两份（2026-10-12 实测 core 里已有这样一对）。
 
         命中多条时**不猜**：记 warning 并跳过 —— 宁可不删，也不能删错记忆。
         完全没命中时同样只 warning：replace 会退化成新增（既有语义），remove 则等于没删，
-        由 Hermes 那侧决定重试。
-        """
+        由 Hermes 那侧决定重试。"""
         key = metadata.get("key")
         if not key:
             candidates = [t.strip() for t in (metadata.get("previous_content"),
@@ -2262,7 +2181,6 @@ class KeepsakeProvider(MemoryProvider):
         return None
 
     # ------------------------------------------------------------------
-    # 通用记忆契约（adapters/generic/protocol.py）—— 2026-10 keepsake_p0_layout_v1
     #
     # 下面这组方法**不参与 Hermes 的每轮对话路径**：Hermes 走的是
     # system_prompt_block / prefetch / sync_turn / on_memory_write。
@@ -2291,10 +2209,9 @@ class KeepsakeProvider(MemoryProvider):
 
         两个后端的 `store()` 用的是同一套算法（SQLite 内联，
         PG 抽成了 `PgStorage._fragment_key_for`），这里为了让 `add()` 能把
-        key 交回给调用方而复刻一行。⚠️ 改任一后端的算法必须同步改这里 ——
+        key 交回给调用方而复刻一行。 改任一后端的算法必须同步改这里 ——
         `tests/contract/test_provider_protocol.py` 用真 SqliteStorage
-        跑 add→get 做交叉校验，改歪了会红。
-        """
+        跑 add→get 做交叉校验，改歪了会红。"""
         return f"memory:frag:{hashlib.sha256(text.encode()).hexdigest()[:12]}"
 
     # ---- 检索层（显式抛错）----
@@ -2303,22 +2220,17 @@ class KeepsakeProvider(MemoryProvider):
                          is_primary: bool = True) -> List[Dict[str, Any]]:
         """剔除带 `retrieval.exclude_tags` 噪音标签的命中（多代理治理的第三条规则）。
 
-        🔴 **排除范围 = 主脑上下文，不是检索全局**（2026-10-31 ks_exclscope，#133 真根因）：
-        这道闸管的是「这些条目**要不要进主脑上下文**」，**不是**「这些条目谁都搜不到」——
         **代理永远能检索自己名下条目**（`exclude_from_primary` 与检索无关）。
         修前本闸**不分调用方**全局应用 ⇒ 开了开关的代理连**自己**的条目都搜不到
         （#133 现象：get 能取、search 零召回）。
 
-        判据：**只有主脑侧才剔**（`is_primary=True`）——
-        * 主脑（本进程=self._is_primary / 远端 caller_role=primary）⇒ 照旧剔除；
         * 非 primary 的远端代理 ⇒ **不剔**（它的可见性本来就由 `govern.visibility`
           的 share/owner 口径管，与 `exclude_from_primary` 无关）。
 
         `search()` / `prefetch()` 两个检索出口统一走这里 —— 命中形态是
         `{"content":…, "tags": "逗号串", …}`，标签判据复用 `_has_tag`
         （逗号边界的完整标签相等，与存储层 SQL/Python 判据同口径）。
-        排除发生在截断**之前**：不让噪音挤掉本该进上下文的名额。
-        """
+        排除发生在截断**之前**：不让噪音挤掉本该进上下文的名额。"""
         tags = self._exclude_tags
         if not tags or not is_primary:
             return hits
@@ -2329,7 +2241,7 @@ class KeepsakeProvider(MemoryProvider):
                               pool: int) -> List[Dict[str, Any]]:
         """F 形态放大池取数（三腿探针，fail-open 降级）—— 只在开关开启时被调。
 
-        🔴 `limit` 不在通用存储契约里（``StorageBase.search`` / 自家 PG、SQLite
+         `limit` 不在通用存储契约里（``StorageBase.search`` / 自家 PG、SQLite
         的 search 都没有这个形参），所以**先看签名再决定怎么放大**：
 
           1. 实例 ``search`` 有 ``limit`` 形参（假存储/F 测试桩自己加的）
@@ -2343,10 +2255,9 @@ class KeepsakeProvider(MemoryProvider):
         与 `_owner_kwargs` / `_storage_supports_window` 同一条纪律：签名说了算，
         绝不 try/except 吞 TypeError。
 
-        🔴 第 2 腿的 `_final_limit` 临时改值有并发窗口：prefetch 可能被多线程
+         第 2 腿的 `_final_limit` 临时改值有并发窗口：prefetch 可能被多线程
         同时调（web/API 并发轮）。锁内改-取-还原（try/finally 异常也还原），
-        与存储层自身的锁纪律同款；真库 search 内部另有自己的锁，不叠加新锁。
-        """
+        与存储层自身的锁纪律同款；真库 search 内部另有自己的锁，不叠加新锁。"""
         storage = self._storage
         try:
             params = inspect.signature(storage.search).parameters
@@ -2373,24 +2284,19 @@ class KeepsakeProvider(MemoryProvider):
                since: str = "", until: str = "") -> List[Dict[str, Any]]:
         """按查询检索，返回最多 `limit` 条命中。
 
-        🔴 显式抛错：后端不可达 / 查询非法都让异常往外走，**绝不返回 []** ——
+         显式抛错：后端不可达 / 查询非法都让异常往外走，**绝不返回 []** ——
         空列表在契约里只有一个含义「确实没有匹配」。
 
-        `caller_agent_id` / `caller_role`（2026-10 ks_share_memory）：**MCP 远端
-        调用方**的身份（凭据反查得出）。缺省 = 本进程自己（主脑直连存储），
         此时可见范围与开关上线前逐字一致。
 
-        `since` / `until`（2026-12 ks_read_temporal）：可选时间窗，
         语义与格式见存储层 `search()`（`created >= since AND created < until`，
         闭开区间；`YYYY-MM-DD` / `YYYY-MM-DD HH:MM:SS`；非法格式抛 ValueError）。
-        🔴 **签名支持才透传**：老存储替身（测试桩 / 第三方后端）没有这两个形参，
+         **签名支持才透传**：老存储替身（测试桩 / 第三方后端）没有这两个形参，
         带了会 TypeError —— 用 `inspect.signature` 判定，缺省（空串）与不支持时
         都不带 ⇒ 本方法对旧调用方逐字节不变。热注入路径（每轮上下文注入）
-        不走这里，零改动。
-        """
+        不走这里，零改动。"""
         storage = self._require_storage()
         scope = self._visibility_scope(caller_agent_id, caller_role)
-        # 排除闸只对**主脑侧**生效（ks_exclscope，#133）：远端非 primary 调用方
         # 不被剔除（它搜自己名下条目必须搜得到）。
         kwargs: Dict[str, Any] = dict(self._scope_kwargs(scope))
         if (since or until) and _storage_supports_window(storage):
@@ -2399,17 +2305,15 @@ class KeepsakeProvider(MemoryProvider):
         hits = self._filter_excluded(
             list(storage.search(query.strip(), tag_filter=self._tag_filter, **kwargs)),
             is_primary=scope.is_primary)
-        self._touch("read")      # 活动计数：主脑每轮都在检索，这条路径必须记
+        self._touch("read")
         return hits[:limit]
 
     def get(self, key: str, *, caller_agent_id: str = "",
             caller_role: str = "") -> Optional[Dict[str, Any]]:
         """按 key 取单条记忆条目；**确实不存在**返回 None，后端故障抛错。
 
-        🔴 **归属校验**（2026-10 ks_share_memory）：非 primary 取到「未共享代理」
         的条目 ⇒ 返回 **not-found 语义**（None）—— 存在性本身也不许泄露。
-        无归属的条目（老数据 / 共享层）人人可见。
-        """
+        无归属的条目（老数据 / 共享层）人人可见。"""
         storage = self._require_storage()
         row = storage.get_fragment(key)
         self._touch("read")
@@ -2422,16 +2326,13 @@ class KeepsakeProvider(MemoryProvider):
                 return None
         return row
 
-    # ---- 删除墓碑（2026-11 ks_tombstone）------------------------------
 
     @property
     def supports_tombstone(self) -> bool:
         """本 provider 的存储后端**是否留删除墓碑**。
 
         PG / SQLite = True（删一条 ⇒ 同事务留一行：删过、何时删、当时第几版）；
-        （历史：Redis = False，该后端删除不留痕；2026-11 已随之后端移除，
-        **绝不假装「删了可查证」**）。
-        """
+        其余后端 = False（删除不留痕），**绝不假装「删了可查证」**。"""
         storage = getattr(self, "_storage", None)
         if storage is None:
             return False
@@ -2441,7 +2342,7 @@ class KeepsakeProvider(MemoryProvider):
                          caller_role: str = "") -> Optional[Dict[str, str]]:
         """查这个 key 的**删除墓碑**（命中 ⇒ 载荷；未命中 / 不可见 ⇒ None）。
 
-        🔴 **口径与 `get()` 同一把尺子**（`govern.visibility`）—— **归属不可见
+         **口径与 `get()` 同一把尺子**（`govern.visibility`）—— **归属不可见
            ⇒ 按「不存在」回**（不泄露别人删过什么）：
 
           * 墓碑**无归属**（老条目）⇒ 人人可见；
@@ -2452,8 +2353,7 @@ class KeepsakeProvider(MemoryProvider):
         （历史：Redis 后端不留痕 ⇒ 回 None；2.0.0 起两后端都留痕）
            不抛错 —— 读路径不该因为一张附属表把「取不到条目」变成硬失败；
            「这个后端做不了」由**能力声明**（`tombstone=false`）与存储层的
-           `backend_unsupported` 显式说清楚。
-        """
+           `backend_unsupported` 显式说清楚。"""
         storage = self._require_storage()
         fn = getattr(storage, "tombstone_lookup", None)
         if not callable(fn):
@@ -2471,20 +2371,17 @@ class KeepsakeProvider(MemoryProvider):
             return None            # 别人的墓碑 ⇒ 不可见（不泄露）
         return row
 
-    # ---- 可见性（2026-10 ks_share_memory）------------------------------
 
     def _visibility_scope(self, caller_agent_id: str = "",
                           caller_role: str = "") -> _ReadScope:
         """这次读取**看得见什么** —— 唯一口径入口（判据全在 `govern.visibility`）。
 
-        * `caller_agent_id` 空 ⇒ **本进程自己**（provider 路径：主脑直连存储）。
           角色沿用既有来源（config 的 `is_primary`）—— 读路径的 primary 判定
           **逐字不变**（primary 全量可见是硬回归线）。
         * `caller_agent_id` 非空 ⇒ **MCP 远端调用方**（身份由闸门按凭据反查），
           角色以闸门给的为准（谁是 primary 由注册表说了算）。
         * 注册表不可用 ⇒ 读路径照旧（不过滤）：治理面挂掉不该让记忆读不出来
-          （写闸那边是 fail-closed，方向相反：写要保守，读要照旧）。
-        """
+          （写闸那边是 fail-closed，方向相反：写要保守，读要照旧）。"""
         registry = self._registry
         if caller_agent_id:
             aid = str(caller_agent_id).strip()
@@ -2509,10 +2406,9 @@ class KeepsakeProvider(MemoryProvider):
     def _scope_kwargs(scope: _ReadScope) -> Dict[str, Any]:
         """把可见范围翻译成存储层的调用参数。
 
-        🔴 **只在真需要时才带新参数**：`visible_agents` 为空就不传 ——
+         **只在真需要时才带新参数**：`visible_agents` 为空就不传 ——
         既有替身（测试里的假存储）没有这个形参，传了会 TypeError；
-        语义上也正好是「集合为空 ⇒ 与开关上线前逐字相同」。
-        """
+        语义上也正好是「集合为空 ⇒ 与开关上线前逐字相同」。"""
         kwargs: Dict[str, Any] = {}
         if scope.explicit:
             # 调用方是**别人**（MCP 远端凭据）：身份与角色按它传，不能沿用存储自己的
@@ -2527,7 +2423,6 @@ class KeepsakeProvider(MemoryProvider):
     # ---- 写层（fail-closed）----
 
     # ------------------------------------------------------------------
-    # 治理收口（2026-10 ks_agent_registry）
     # ------------------------------------------------------------------
 
     def _init_governance(self, cfg: dict) -> None:
@@ -2538,13 +2433,12 @@ class KeepsakeProvider(MemoryProvider):
         （见 `_registry_is_primary`）—— 记忆写入降级，人还能用。
         """
         # 本进程自己的身份（注册表登记 / 未读私信提醒都要用）。
-        # 🔴 放在最前面：注册表不可用时身份仍然成立（提醒是附加值，不该被注册表带崩）。
+#  放在最前面：注册表不可用时身份仍然成立（提醒是附加值，不该被注册表带崩）。
         self._agent_id = str(cfg.get("agent_id") or self._agent_id or "")
-        # 信箱句柄（未读私信提醒用，2026-10 ks_dm_hint）：与注册表**同一个
         # storage** ⇒ 不另开连接、不另拼 DSN。装配失败也不拦对话（提醒是附加值）。
         try:
             self._keepsake_messaging = Messaging(self._storage)
-            # 🔴 建表 DDL 放在**启动**这一步（不放在检索热路径上）：
+#  建表 DDL 放在**启动**这一步（不放在检索热路径上）：
             # 检索每轮都跑，DDL 不该混在里面（PG 上建索引会拿锁）。
             if not self._keepsake_messaging.ensure_schema():
                 logger.warning("keepsake: 信箱 schema 未就绪（未读私信提醒可能不可用）")
@@ -2555,15 +2449,13 @@ class KeepsakeProvider(MemoryProvider):
             if not registry.ensure_schema():
                 logger.warning("keepsake: 注册表 schema 未就绪，写闸将按 sub 处理（fail-closed）")
                 return
-            # 本机文件通道：批准自己；`is_primary` 为真且库里还没有主脑时才上位。
-            # 🔴 这一行的 `is_primary` 只是**首次引导**的种子，之后角色一律由注册表
+#  这一行的 `is_primary` 只是**首次引导**的种子，之后角色一律由注册表
             #    说了算（控制台改一次即生效，写闸 5s 内收敛）。
             registry.bootstrap_local(self._agent_id, self._agent_id,
                                      as_primary=bool(cfg.get("is_primary", False)))
             registry.migrate_exclude_tags(cfg)
             self._registry = registry
             self._role_cache = None
-            # 「是否进主脑上下文」现在是每个代理身上的开关：被排除的代理，
             # 它的 `agent:<id>` 标签进检索排除表（配置键退役后的新家）。
             extra = tuple(
                 f"{AGENT_TAG_PREFIX}{a['agent_id']}"
@@ -2577,13 +2469,10 @@ class KeepsakeProvider(MemoryProvider):
                            type(e).__name__, e)
 
     def _registry_is_primary(self) -> bool:
-        """**我是不是主脑** —— 判定源是注册表角色（5s 缓存），不是 config 自报。
-
-        🔴 三条 fail-closed 纪律：
+        """三条 fail-closed 纪律：
           * 没装配注册表（裸实例 / 单测）⇒ 回落 `_is_primary`（保持既有装配行为）；
           * 注册表里查不到 / 不是 primary ⇒ sub；
-          * **注册表抛异常 ⇒ sub**（宁可多拦一个 core 写入，也不放进一个假 primary）。
-        """
+          * **注册表抛异常 ⇒ sub**（宁可多拦一个 core 写入，也不放进一个假 primary）。"""
         registry = self._registry
         if registry is None:
             return bool(self._is_primary)
@@ -2605,17 +2494,16 @@ class KeepsakeProvider(MemoryProvider):
     def _touch(self, kind: str) -> None:
         """打活动计数（`reads` / `writes`）—— **本机 provider 侧的记账点**。
 
-        🔴 为什么主脑路径必须自己打（2026-10 计数排查）：`Registry.touch()`
+        为什么主进程路径必须自己打：`Registry.touch()`
         原先只有一个调用点 —— MCP 闸门 `server.py:237` 的 `record_activity`。
-        那是**子代理**经 MCP 连上来时的路径；主脑是同进程直接调 provider 的
+        那是**子代理**经 MCP 连上来时的路径；主进程是同进程直接调 provider 的
         `search()` / `add()`，**从不经过 MCP 闸门**，于是它的 reads/writes 恒为 0
         （面板上「主代理 0/0」的由来）。挂点补在这里，语义与 MCP 那侧逐字一致。
 
         三条 fail-open 纪律（与本文件其余注入路径同款）：
           * 没装配注册表（裸实例 / 单测）⇒ 直接返回；
           * `touch()` 抛异常 ⇒ 吞掉记日志，**绝不让计数把记忆读写带崩**；
-          * 限频 60s 在 `Registry.touch()` 内部，这里不重复实现。
-        """
+          * 限频 60s 在 `Registry.touch()` 内部，这里不重复实现。"""
         registry = self._registry
         if registry is None or not self._agent_id:
             return
@@ -2627,16 +2515,13 @@ class KeepsakeProvider(MemoryProvider):
     def _apply_write_gate(self, tags: str, *, core_direct: bool = False,
                           caller_role: Optional[str] = None
                           ) -> Tuple[str, bool]:
-        """写闸：写 `core` 一律**不直通**常驻层（多代理治理第二条 + 2026-10 常驻层入口改革）。
+        """写闸：写 `core` 一律**不直通**常驻层。判定源是 **registry 的角色**
+        （`self._registry_is_primary()`，5s 缓存；注册表不可达时 fail-closed
+        按 sub —— 见那处的三条纪律）。
 
-        🔴 2026-10 ks_agent_registry：判定源已从 config 自报的 `_is_primary`
-        切到 **registry 的角色**（`self._registry_is_primary()`，5s 缓存；
-        注册表不可达时 fail-closed 按 sub —— 见那处的三条纪律）。
-
-        🔴 **谁在写**（2026-10 ks_share_tighten 收紧）：`caller_role` 是 **MCP 远端
-        调用方的角色**（凭据反查得出）。它是**权威**的 —— 远端调用方的身份不能
-        由「托管这个进程的进程」替它回答（否则一个外部代理拿着 core 标签就能
-        借主脑的进程身份绕审核进常驻）：
+        **谁在写**：`caller_role` 是 **MCP 远端调用方的角色**（凭据反查得出）。
+        它是**权威**的 —— 远端调用方的身份不能由「托管这个进程的进程」替它
+        回答（否则一个外部代理拿着 core 标签就能借托管进程的身份绕审核进常驻）：
 
         * `None` ⇒ 本进程自己（Hermes 同进程直连）⇒ 按 `_registry_is_primary()` 判
           （既有行为逐字不变）；
@@ -2647,20 +2532,18 @@ class KeepsakeProvider(MemoryProvider):
         `core_x` / `xcore` 不算命中；其余标签原样保留、顺序不变）：
 
         * **非 primary** 写 `core` ⇒ 降级为 `core_candidate` **+ 提名日戳**
-          （2026-10 ks_perm_scope：**子代理自荐常驻 = 与主脑同流程** —— 此前
-          「降级但不打戳」等于**死候选**，班车永远不审它；打上提名戳后与主脑
-          候选**同一条审核/班车链**：人工批准、热度自动过，一视同仁）；
+          （子代理自荐常驻与主代理同流程：此前「降级但不打戳」等于**死候选**，
+          班车永远不审它；打上提名戳后候选走**同一条审核/班车链**：人工批准、
+          热度自动过，一视同仁）；
         * **primary** 写 `core` ⇒ **不再直通**：落 `core_candidate` + 提名日戳
-          （2026-10 常驻层入口改革：常驻层从此只有「审核页人工批准」与
-          「候选满观察期自动通过」两个入口）；
+          （常驻层从此只有「审核页人工批准」与「候选满观察期自动通过」两个入口）；
         * **人工显式直写**（`core_direct=True`，MCP `memory_add` 显式 core）
           ⇒ **只对 primary 生效**：primary 原样放行 —— 那是「人在批」的等价动作
           （控制台 promote / CoreView 新增同理，都不走这里）；非 primary 带这个
           标志**不生效**（照常降级成候选 —— 显式直写不能绕过治理）。
 
         返回 `(改写后的 tags, 是否提名)`：第二个值为 True 时，这条是**新提名的
-        候选**（⇒ 写闸负责补召回基数，见 `core.tiering.backfill_nominate_hits`）。
-        """
+        候选**（⇒ 写闸负责补召回基数，见 `core.tiering.backfill_nominate_hits`）。"""
         if not _has_tag(tags, _CORE_TAG):
             return tags, False
         from ...core import tiering as tiering_mod
@@ -2676,7 +2559,6 @@ class KeepsakeProvider(MemoryProvider):
                 "keepsake: primary 写 core 不再直通常驻层，落候选（tags: %r → %r）",
                 tags, new_tags)
             return new_tags, True
-        # 非 primary：候选 + **提名日戳照打**（与主脑候选同一条链）
         new_tags = tiering_mod.candidate_tags(tags, datetime.now(timezone.utc))
         logger.warning(
             "keepsake: 非 primary 写 core 降级为 %s（提名日戳照打，"
@@ -2699,20 +2581,16 @@ class KeepsakeProvider(MemoryProvider):
         `meta` 目前只承载 `source` / `category` / `fragment_type` 三个字段 ——
         它是契约里预留的扩展位，不认识的键直接忽略，不报错。
 
-        🔴 `core_direct=True` = **人工显式直写**（MCP `memory_add` 显式写 core）：
+         `core_direct=True` = **人工显式直写**（MCP `memory_add` 显式写 core）：
         这是「人在批」的等价动作，**只对 primary 生效**（primary 写 `core` 时仍
         直通常驻层）。自动管线与通用协议路径**不传**这个标志 ⇒ 写 core 一律落候选
-        （2026-10 常驻层入口改革，判据见 `_apply_write_gate`）。
 
-        🔴 `caller_role` = **谁在写**（2026-10 ks_share_tighten 收紧）：MCP 远端
         调用方的角色（凭据反查得出）。`None` ⇒ 本进程自己（按本进程的身份判，
         既有行为逐字不变）；给了值就以它为准（判不出角色 ⇒ 按 sub，fail-closed）。
 
-        🔴 `caller_agent_id` = **归属章盖谁的**（2026-10 ks_owner_stamp）：MCP 远端
         调用方的 agent_id（凭据反查得出）。非空 ⇒ 落库时归属打 `agent:<它>`
         （它自报的 `agent:xxx` 一律被剥掉 —— **不许自报归属**）；空 ⇒ 落
-        **进程默认身份**（本机直写/提炼管线路径逐字不变）。
-        """
+        **进程默认身份**（本机直写/提炼管线路径逐字不变）。"""
         meta = meta or {}
         try:
             storage = self._require_storage()
@@ -2745,26 +2623,24 @@ class KeepsakeProvider(MemoryProvider):
             return ""
         self._touch("write")     # 落库成功才记：写失败的尝试不是写入活动
         if nominated and not duplicated:
-            # 提名即带基数（2026-10 常驻层入口改革）：这条刚进了候选队列 ⇒
             # 补上召回基数，让它「看起来够热」（补失败不影响这次写入）。
             from ...core import tiering as tiering_mod
 
             tiering_mod.backfill_nominate_hits(storage, key, _nominate_backfill_hits())
         return key
 
-    # ---- 幂等键（2026-10 ks_idem）--------------------------------------
     #
     # 薄方法：MCP 层**只经这三个方法**碰幂等表，**不直捅 storage**
     # （分层纪律：provider 才是「拿存储」的那一层，走它内部的 `_require_storage`）。
     #
     # （历史：Redis 后端不支持幂等 ⇒ `BackendUnsupportedError`；2.0.0 起移除）
     # —— **原样上抛**，由 MCP 层转成人话 ToolError（绝不静默降级成「照写不误」：
-    # 调用方以为重试安全、其实重试会落第二条，正是本单要治的病）。
+    # 调用方以为重试安全、其实重试会落第二条，正是要治的病）。
 
     def idem_owner(self, caller_agent_id: str = "") -> str:
         """幂等作用域的 owner = **本次实际打标的归属代理**。
 
-        🔴 口径必须与 `store()` 的归属章**同一把尺**：
+         口径必须与 `store()` 的归属章**同一把尺**：
           * `caller_agent_id` 非空（凭据反查出的 MCP 远端调用方）⇒ 就是它
             （落库时 `agent:<它>`，自报的 `agent:xxx` 被剥掉）；
           * 空 ⇒ **进程默认身份** `self._agent_id`（本机直写 / 提炼管线）。
@@ -2772,11 +2648,10 @@ class KeepsakeProvider(MemoryProvider):
         写成「owner 一律等于实际打标的那个 agent id」⇒ 幂等作用域天然
         按代理隔离：A 代理的键**命中不了** B 代理的条目。
 
-        🔴 进程默认身份取**存储层那个**（`storage.default_agent_id`）——
+         进程默认身份取**存储层那个**（`storage.default_agent_id`）——
            落库打标就是用它（`store()` 的 `owner_agent_id or self._agent_id`），
            取 provider 自己那个会在两边不一致时**对不上**（幂等作用域与
-           实际打标分家 ⇒ 同一个代理的两次写被判成两个作用域）。
-        """
+           实际打标分家 ⇒ 同一个代理的两次写被判成两个作用域）。"""
         caller = str(caller_agent_id or "").strip()
         if caller:
             return caller
@@ -2808,9 +2683,7 @@ class KeepsakeProvider(MemoryProvider):
         caller_agent_id: str = "",
         caller_role: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """**乐观并发（CAS）改写**一条记忆（2026-10 ks_memory_rev_cas）。
-
-        🔴 **为什么不是「原地改」**：记忆条目的 key 是**内容哈希** —— 改正文
+        """**为什么不是「原地改」**：记忆条目的 key 是**内容哈希** —— 改正文
         就意味着换 key（存储层的 `cas_update` 会建新条目 + 把旧条转链身，
         演化链完整可回溯）。这里负责的是**这一层之下的治理**：
 
@@ -2830,8 +2703,7 @@ class KeepsakeProvider(MemoryProvider):
           * 不存在 `{"error": "not_found"}`
           * 链身断链 `{"error": "orphan"}`（**演化链的历史链身**且**链头已被
             删除** ⇒ 不可改写；行还在，**不是** not_found）
-          * 不归我 `{"error": "not_owner"}`
-        """
+          * 不归我 `{"error": "not_owner"}`"""
         meta = meta or {}
         if not key:
             return {"error": "not_found"}
@@ -2842,7 +2714,7 @@ class KeepsakeProvider(MemoryProvider):
         except Exception as e:
             logger.warning("keepsake: update(%s) 失败（fail-closed）: %s", key, e)
             return {"error": "error", "message": str(e)}
-        # 🔴 **后端不支持 CAS ⇒ 立刻显式失败**（不先读一遍再报 not_found）：
+#  **后端不支持 CAS ⇒ 立刻显式失败**（不先读一遍再报 not_found）：
         #    那会把「这个后端做不了」说成「这条不存在」—— 调用方会一直往错的方向
         #    重试。生产 = PG / SQLite（2.0.0：Redis 兜底档已移除）。
         if not getattr(storage, "supports_rev_cas", False):
@@ -2873,7 +2745,7 @@ class KeepsakeProvider(MemoryProvider):
         try:
             status, payload = storage.cas_update(key, fields, expected_rev)
         except Exception as e:      # noqa: BLE001
-            # 🔴 `backend_unsupported` **原样上抛**：那不是「失败」，
+#  `backend_unsupported` **原样上抛**：那不是「失败」，
             #    是「这个后端做不了」—— 调用方必须显式知道，不许被吞成假成功。
             logger.warning("keepsake: update(%s) CAS 失败: %s: %s", key, type(e).__name__, e)
             raise
@@ -2896,7 +2768,6 @@ class KeepsakeProvider(MemoryProvider):
                 "updated_at": payload.get("updated_at", ""),
             }
         if status == "orphan":
-            # 🔴 **orphan**（2026-11 ks_err_tiers）：目标行是**演化链的历史链身**
             #    且**链头已被删除** ⇒ 链断裂 ⇒ 不可改写。
             #    行**还在**（`get` 得到）⇒ 这**不是** not_found。
             #    **不回显任何正文**（载荷恒空）。
@@ -2908,14 +2779,12 @@ class KeepsakeProvider(MemoryProvider):
                             caller_role: Optional[str]) -> bool:
         """这个调用方**能不能改**这条（归属尺子 = `can_remove_fragment`，唯一一份）。
 
-        🔴 为什么复用删除那把尺子：「看得见」≠「能改」。非 primary 只能改
+         为什么复用删除那把尺子：「看得见」≠「能改」。非 primary 只能改
         **自己的**条目与**无归属的老条目**；别人的条目 —— **含已共享代理的** ——
         一律不许（与 `memory_remove` 的归属闸逐条同款）。
 
-        `caller_agent_id` 空 ⇒ **本进程自己**（主脑直连存储）⇒ 归属方 = 本进程
         身份 `self._agent_id`，primary 判定沿用 config 的 `self._is_primary`
-        （与读路径 `_visibility_scope` 逐条同款，既有行为不变）。
-        """
+        （与读路径 `_visibility_scope` 逐条同款，既有行为不变）。"""
         if not caller_agent_id:
             caller = str(self._agent_id or "")
             is_primary = bool(self._is_primary)
@@ -2935,18 +2804,16 @@ class KeepsakeProvider(MemoryProvider):
           **链身断链**（历史链身 + 链头已被删除）⇒ `{"error": "orphan"}`
           （行还在，**不是** not_found）。
 
-        🔴 **删除不留痕 ⇒ 显式拒**（2026-11 ks_tombstone）：后端**不留墓碑**
            （历史：Redis）时删除会**彻底查不到「删过」** ⇒ 显式拒绝
            （`backend_unsupported`）—— **宁可删不掉，不可删无痕**。
-           PG / SQLite 有墓碑 ⇒ 照常删（删与留碑**同事务**）。
-        """
+           PG / SQLite 有墓碑 ⇒ 照常删（删与留碑**同事务**）。"""
         try:
             storage = self._require_storage()
         except Exception as e:
             logger.warning("keepsake: remove(%s) 失败（fail-closed，返回 False）: %s", target, e)
             return False
         if not expected_rev:
-            # 🔴 该后端删除**不留痕** ⇒ 显式拒（不静默删出一个查不到的历史）
+#  该后端删除**不留痕** ⇒ 显式拒（不静默删出一个查不到的历史）
             if not getattr(storage, "supports_tombstone", False):
                 raise BackendUnsupportedError(
                     "backend_unsupported: 该存储后端不留删除墓碑（tombstone）—— 删除将"
@@ -2982,7 +2849,6 @@ class KeepsakeProvider(MemoryProvider):
                 "updated_at": payload.get("updated_at", ""),
             }
         if status == "orphan":
-            # 🔴 **orphan**（2026-11 ks_err_tiers）：目标行是**演化链的历史链身**
             #    且**链头已被删除** ⇒ 链断裂 ⇒ 不可删除。
             #    行**还在** ⇒ 这**不是** not_found。**不回显任何正文**。
             return {"error": "orphan"}
@@ -3018,10 +2884,8 @@ class KeepsakeProvider(MemoryProvider):
         （只含元数据，无正文）—— 是否真的发由 `push_consumer.notify_url`
         决定（缺省空 ⇒ 零外呼）。
 
-        `idempotent_write` **按存储后端探测**（2026-10 ks_idem）：PG / SQLite
         有幂等登记表 ⇒ True（2.0.0：两后端都有；历史 Redis ⇒ False，调用方据此知道
-        「带幂等键重试」在当前后端不被支持，**不会**静默降级）。
-        """
+        「带幂等键重试」在当前后端不被支持，**不会**静默降级）。"""
         storage = self._storage
         idempotent = bool(getattr(storage, "supports_idempotency", False)) \
             if storage is not None else False

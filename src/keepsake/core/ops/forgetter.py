@@ -65,10 +65,8 @@ class Forgetter:
         返回:
             操作统计
 
-        2026-10 ks_pmn：改为**只通过 StorageBase 的维护原语**访问存储
         （`scan_fragment_keys` / `get_fragments_batch` / `delete_fragments_batch`），
-        PG / SQLite 两个后端语义等价，不再有 unsupported。
-        """
+        PG / SQLite 两个后端语义等价，不再有 unsupported。"""
         stats = {
             "scanned": 0,
             "candidates": 0,
@@ -182,7 +180,7 @@ class Forgetter:
                             if attn_w and attn_w > 1.1:
                                 continue  # 高关注度话题，保留
                         except Exception as e:
-                            # 🔴 attention-failclosed（查询失败=保留，不=放行遗忘）
+# attention-failclosed（查询失败=保留，不=放行遗忘）
                             logger.warning(
                                 "keepsake_forget: 注意力查询失败，按 fail-closed 保留该条: %s", e)
                             continue
@@ -212,15 +210,14 @@ class Forgetter:
     ) -> List[str]:
         """扫描完整记忆（memory:full:*），只按年龄判断是否可遗忘。
 
-        🔴 2026-10 ks_pmn 取证结论：`memory:full:*` 是 2026-06-27（commit fab4c82
-        "store full entries only"）就已删除写方的**遗留旁路** —— 现在
+        `memory:full:*` 是很早以前（"store full entries only" 改造时）就已删除
+        写方的**遗留旁路** —— 现在
         `grep -rn memory:full src/` 只剩本函数。也就是说 Redis 侧这个 keyspace
         **恒为空**，本循环是个空转。
 
         PG 侧 `ks_fragment.content` 存的就是**未截断正文**（store() 直接写传入全文），
         与该旁路语义等价但无独立数据模型 ⇒ `scan_fragment_keys(prefix="memory:full:")`
-        天然返回空，与 Redis 空 keyspace **行为等价**，不需要建表/加列。
-        """
+        天然返回空，与 Redis 空 keyspace **行为等价**，不需要建表/加列。"""
         now = datetime.now(timezone.utc)
         cutoff_ts = now.timestamp() - self._full_max_age_days * 86400
         forgettable_keys: List[str] = []

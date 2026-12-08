@@ -14,10 +14,9 @@
    进程内计数（不引第三方库）：单进程 uvicorn 部署够用；
    多进程部署请把 `_FAILS` 换成共享存储计数 —— 升级路径就这一处。
 
-🔴 **路径全部可用环境变量改**（`KEEPSAKE_CONSOLE_ADMIN_FILE` /
+**路径全部可用环境变量改**（`KEEPSAKE_CONSOLE_ADMIN_FILE` /
 `KEEPSAKE_CONSOLE_SESSION_FILE` / `KEEPSAKE_CONSOLE_SESSION_TTL`），
-测试与非 root 环境一律指到临时目录，绝不碰 `/root/.hermes/secrets/`。
-"""
+测试与非 root 环境一律指到临时目录，绝不碰 `/root/.hermes/secrets/`。"""
 
 from __future__ import annotations
 
@@ -34,10 +33,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import config
 
-#: PBKDF2 轮数（任务书要求 ≥100000；200000 是当前 OWASP 对 sha256 的口径）
 PBKDF2_ITERS = 200_000
 
-#: 口令最短长度（任务书：<8 位 ⇒ 400）
 MIN_PASSWORD_LEN = 8
 
 #: 口令最长长度（防 PBKDF2 被超长输入拖住；也避免 1MB 口令进内存）
@@ -121,11 +118,10 @@ def admin_exists() -> bool:
 def _atomic_json(path, payload: Any) -> None:
     """把 payload 原子写进 path，权限 0600 —— **本文件所有凭据/会话落盘的唯一入口**。
 
-    🔴 顺序是刻意的：`chmod` 打在临时文件上、`os.replace` 之前 ——
+     顺序是刻意的：`chmod` 打在临时文件上、`os.replace` 之前 ——
     落地的瞬间就是 0600，中间不存在「文件已可见但还是 644」那半秒
     （凭据文件可读窗口 = 别的账号把 PBKDF2 拿去离线爆破）。
-    tmp 与目标同目录 ⇒ `os.replace` 是同分区的原子改名，不存在写坏一半的中间态。
-    """
+    tmp 与目标同目录 ⇒ `os.replace` 是同分区的原子改名，不存在写坏一半的中间态。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
     try:
@@ -142,11 +138,10 @@ def _atomic_json(path, payload: Any) -> None:
 def create_admin(username: str, password: str) -> Dict[str, Any]:
     """建管理员并落盘（0600）。
 
-    🔴 **一次性，靠 link 的原子性保证**：先写同目录临时文件（内容完整 + 0600），
+     **一次性，靠 link 的原子性保证**：先写同目录临时文件（内容完整 + 0600），
     再 `os.link` 到最终路径 —— 目标已存在时 link 直接失败（FileExistsError），
     两个并发 setup 只可能有一个成功，不存在「后写的覆盖先写的」这条抢注路径。
-    （直接 open(O_EXCL) 也原子，但中途崩会留下半截 JSON ⇒ 永远登不进。）
-    """
+    （直接 open(O_EXCL) 也原子，但中途崩会留下半截 JSON ⇒ 永远登不进。）"""
     salt = secrets.token_bytes(16)
     rec = {
         "username": username,
@@ -174,10 +169,9 @@ def create_admin(username: str, password: str) -> Dict[str, Any]:
 def check_password(username: str, password: str) -> bool:
     """校验账号口令。
 
-    🔴 **用户名不存在与口令错误返回同一个 False**：调用方只能报统一 401 文案，
+     **用户名不存在与口令错误返回同一个 False**：调用方只能报统一 401 文案，
     否则「用户名存在」就成了枚举预言机（用一半时间戳做用户名爆破）。
-    用户名不存在时也照跑一遍 PBKDF2，让两条分支耗时同量级。
-    """
+    用户名不存在时也照跑一遍 PBKDF2，让两条分支耗时同量级。"""
     rec = load_admin()
     if rec is None:
         hash_password(password, b"\x00" * 16, PBKDF2_ITERS)
@@ -200,12 +194,11 @@ def check_password(username: str, password: str) -> bool:
 def set_password(username: str, password: str) -> Dict[str, Any]:
     """改口令：换新 salt 重算哈希，原子写回 0600（username / created 原样保留）。
 
-    🔴 **调用方必须先 `check_password` 通过** —— 本函数不校验旧口令，
+     **调用方必须先 `check_password` 通过** —— 本函数不校验旧口令，
     它是「校验」与「落盘」之间的那道纯写入闸。放在这层是为了让「改密」只有
     一条落盘路径，不会出现 setup 与改密两套写文件的口径。
-    🔴 落盘前**必须先备份旧文件**（`audit.backup_json`）—— 口令哈希丢了，
-    管理员就再也登不进了，而这不是任何一条撤销操作能救回来的。
-    """
+     落盘前**必须先备份旧文件**（`audit.backup_json`）—— 口令哈希丢了，
+    管理员就再也登不进了，而这不是任何一条撤销操作能救回来的。"""
     with _FILE_LOCK:
         rec = load_admin()
         if rec is None:

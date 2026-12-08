@@ -17,14 +17,11 @@ logger = logging.getLogger("keepsake.splitter")
 # 自定义领域词典路径（由 discover_synonyms 自动生成）
 _DOMAIN_DICT = Path.home() / '.config' / 'keepsake' / 'jieba_dict.txt'
 
-#: 🔴 **测试钩子**：注入「主脑式」用户词典（含英文词条）的路径环境变量。
 #:
 #: 为什么需要它：本仓（88）默认**没有**用户词典 ⇒ jieba 切英文时走 finalseg 的
 #: `re_skip` 分支，英文整词原样保留 ⇒ `tests/test_english_stemming.py` 全绿。
 #: 那是**同态自证**：两个后端在「同一份词典」下同生共死，看不见「词典里有英文
-#: 词条」这一档（主脑树那份 3026 行词典就踩在这档上）。
 #: 带 `KEEPSAKE_TEST_USERDICT=tests/fixtures/mini_userdict.txt` 跑第二遍，
-#: 才真的踩到主脑那条路。
 #:
 #: 只在**测试**里用：生产环境永远是 `~/.config/keepsake/jieba_dict.txt` 那一份。
 TEST_USERDICT_ENV = "KEEPSAKE_TEST_USERDICT"
@@ -82,21 +79,21 @@ NEWLINE = "\n"
 # 英文词干化（Porter2）—— 索引侧与查询侧共用的**唯一**归一函数
 # ---------------------------------------------------------------------------
 #
-# 🔴 **对称铁律**（本节存在的全部理由）：词干化必须是**同一个函数**在
+# **对称铁律**（本节存在的全部理由）：词干化必须是**同一个函数**在
 #    **索引侧（content_tsv 生成）**与**查询侧（tsquery / FTS MATCH 构造）**
 #    各调一次。只在一侧词干化 = 召回全废（索引侧存 'run'、查询侧查 'runs'
 #    ⇒ 恒 0 命中），而且**不报错、不告警**，只是静默地搜不到。
 #    ⇒ 归一逻辑单点在本模块（domain 层，跨后端共用），三个后端的分词入口
 #    都调它，谁都不许自己写一份。
 #
-# 🔴 **为什么只对「纯 ASCII 字母词」词干化**：
+# **为什么只对「纯 ASCII 字母词」词干化**：
 #    * 中文词元（"回测"）—— Porter 是英文算法，碰了就是噪声；
 #    * 含数字/符号的**标识符**（"StrategyCompare01"、"v2"）—— 它们是精确名，
 #      词干化会把 "strategycompare01" 砍成 "strategycompare"，于是「按名字找」
 #      反而找不到了；这类词原样进索引（子串兜底档负责它们，见 PG 的 trgm 档）；
 #    * 长度 < 3 的短词 —— 词干化收益为负（"is"/"as" 这类虚词本就不该变）。
 #
-# 🔴 **豁免：标签前缀与系统保留字**（"agent" / "tier" / "core" / "shared" …）。
+# **豁免：标签前缀与系统保留字**（"agent" / "tier" / "core" / "shared" …）。
 #    标签是**精确逗号边界**判据（`storage_shared.tag_match_sql`），一旦被词干化
 #    （"shared" → "share"）就会与标签列对不上 ⇒ 写闸与可见性判据失效。
 #    标签那一路的词元另走 `tsv_lexemes(..., stem=False)`（见 core/shared.py）。
@@ -138,11 +135,10 @@ def _get_stemmer():
 def stem_english(word: str) -> str:
     """纯 ASCII 英文词 → Porter2 词干；其余词原样返回。
 
-    🔴 **幂等**（对词干再词干化仍是同一个词干）：Porter2 **不是**幂等的
+     **幂等**（对词干再词干化仍是同一个词干）：Porter2 **不是**幂等的
     （"achilles" → "achill" → "achil"），所以这里迭代到**不动点**为止。
     幂等是必须的：同义词表按词干存储、查询侧再词干化一次，两次不一致
-    ⇒ 映射双轨错位（扩出来的同义词对不上索引里的词干）。
-    """
+    ⇒ 映射双轨错位（扩出来的同义词对不上索引里的词干）。"""
     if not word:
         return word
     if len(word) < 3:
@@ -176,7 +172,6 @@ def stem_english_tokens(tokens: Iterable[str]) -> List[str]:
 # 分词管道：**ASCII 词先行摘出**，其余段才进 jieba
 # ---------------------------------------------------------------------------
 #
-# 🔴 **为什么英文不能喂 jieba**（2026-10 ks_stem_fix 的根因）：
 #    jieba 的 DAG / HMM 是**按中文语料训练**的。用户词典里一旦出现英文条目
 #    —— 哪怕只是 "it" / "ie" / "ed" 这种两字碎片（旧口径的
 #    `generate_jieba_dict` 恰恰会把它们收进去）—— jieba 就会拿词典里的碎片
@@ -187,19 +182,19 @@ def stem_english_tokens(tokens: Iterable[str]) -> List[str]:
 #      （doclen 变长、tf 变噪），检索名次被垃圾 token 带偏。
 #    这类失败**不报错、不告警**，只是静默搜不到 —— 最难查的一类。
 #
-# 🔴 **口径**（对外函数签名不变，只改内部顺序）：
+# **口径**（对外函数签名不变，只改内部顺序）：
 #    1. 正则先摘 **ASCII 词**（`[A-Za-z][A-Za-z0-9_\-']*`，含驼峰 / 带连字符词）；
 #    2. 剩下的段（中文 / 数字 / 标点）才进 jieba 切；
 #    3. 两段按**原文位置序**合并（BM25 不吃顺序，保序只为 token 流可读可比对）。
 #
-# 🔴 **纯数字不进 ASCII 词正则**（"2026" 以数字开头）⇒ 它留在「其余段」里
+# **纯数字不进 ASCII 词正则**（"2026" 以数字开头）⇒ 它留在「其余段」里
 #    由 jieba 原样吐出，不会被丢；"XG-Alpha" 这类**驼峰/连字符**整词则由正则
 #    整块摘出，再按词元口径切成 "XG" / "Alpha"（与 PG `to_tsvector('simple')`
 #    和 SQLite `unicode61` 同口径，doclen 计数才对得上）。
 
 #: **ASCII 词**（英文 / 驼峰 / 带连字符）：`[A-Za-z][A-Za-z0-9_\-']*`
 #:
-#: 🔴 前置断言 `(?<![A-Za-z0-9])`：**不许从字母数字串的中间切**。
+#:  前置断言 `(?<![A-Za-z0-9])`：**不许从字母数字串的中间切**。
 #:    "3f9a2b1c"（uuid 前 8 位、版本号…）以数字开头 ⇒ 字母 'f' 处**不是**词首；
 #:    若在这里切开，"3f9a2b1c" 就被劈成 "3" + "f9a2b1c" ⇒ 索引侧少了整块
 #:    ⇒ 查询侧发整块、命中恒 0（改前的 jieba 是整块保留的）。整块留给 jieba，
@@ -213,7 +208,7 @@ _WORD_RE = re.compile(r"\w+", re.UNICODE)
 
 #: **ASCII 词**的词元口径 = 词字符（不含下划线）或下划线串。
 #:
-#: 🔴 为什么单独一份：`\w+` 把下划线算作词字符 ⇒ "claude_user" 会是一个词元；
+#:  为什么单独一份：`\w+` 把下划线算作词字符 ⇒ "claude_user" 会是一个词元；
 #:    但**查询侧** `_sanitize_terms` 按 `/-_.` 拆子词（"claude" + "user"），
 #:    索引侧不拆 ⇒ 两侧口径对不齐 ⇒ 查 "claude_user" 恒 0 命中。
 #:    这里跟 jieba 自己的切法一致（`jieba.lcut("claude_user")` = claude / _ / user），
@@ -231,10 +226,9 @@ def _jieba_lexemes(chunk: str) -> List[str]:
 def iter_ascii_parts(text: str):
     """文本 → 按**原文位置序**的 `(片段, 是不是 ASCII 词)` 序列。
 
-    🔴 这是「英文不进 jieba」那条规则的**唯一**切分实现：索引侧词元
+     这是「英文不进 jieba」那条规则的**唯一**切分实现：索引侧词元
     （`segment_lexemes`）与实体抽取（`extract_entities`）都走它 ⇒ 两侧口径
-    不会漂（各写一份切分器就会漂，漂了就是索引/实体两路词元对不齐）。
-    """
+    不会漂（各写一份切分器就会漂，漂了就是索引/实体两路词元对不齐）。"""
     pos = 0
     for m in ASCII_WORD_RE.finditer(text or ""):
         if m.start() > pos:
@@ -248,14 +242,13 @@ def iter_ascii_parts(text: str):
 def segment_lexemes(text: str, stem: bool = True) -> List[str]:
     """文本 → 词元列表（**ASCII 先行摘出** + 非 ASCII 段才进 jieba）。
 
-    🔴 这是索引侧（`content_tsv`）与查询侧共用的**唯一**分词管道；
+     这是索引侧（`content_tsv`）与查询侧共用的**唯一**分词管道；
     英文词**永远不经过 jieba** ⇒ 用户词典里有没有英文条目都不影响切分
     （治的正是「同态自证」：两侧在有没有词典两种环境下都得全绿）。
 
     `stem=True` 时对词元追加 Porter2 词干化（`stem_english`）：中文词元与
     含数字的标识符原样返回（见 `stem_english` 的 docstring）。
-    `stem=False` 用于**标签流**（标签是精确逗号边界判据，词干化会破坏它）。
-    """
+    `stem=False` 用于**标签流**（标签是精确逗号边界判据，词干化会破坏它）。"""
     if not text:
         return []
     lexemes: List[str] = []
@@ -411,7 +404,7 @@ def analyze_sentiment(text: str) -> Tuple[float, str]:
     return round(score, 4), label
 
 
-def extract_keywords(text: str, max_keywords: int = 5) -> List[str]:  # G2 证据：CJK u4e00 门槛
+def extract_keywords(text: str, max_keywords: int = 5) -> List[str]:  # CJK u4e00 门槛
     """从文本中提取关键词（基于 jieba 分词）。
 
     使用 jieba 进行中文分词 + 词频统计，过滤停用词后返回
@@ -435,7 +428,7 @@ def extract_keywords(text: str, max_keywords: int = 5) -> List[str]:  # G2 证�
         and not w.isdigit()
         and len(set(w)) > 1  # 过滤 "哈哈" "AA" 类重复词
         # CJK 字符门槛：纯 ASCII 碎渣不进
-        and re.search(r"[一-鿿]", w)  # CJK 字符门槛（G2 证据：源里 u4e00 字样）
+        and re.search(r"[一-鿿]", w)  # CJK 字符门槛（源里 u4e00 字样）
     ]
     candidates.extend(chinese_words)
 
@@ -636,7 +629,7 @@ def segment_query(query: str) -> list[str]:
         return [t for t in query.split() if t.strip()]
 
     # 中文：jieba 只切**非 ASCII 词段** —— 英文整词先摘出来。
-    # 🔴 为什么不能把整句喂 jieba：用户词典里的英文条目/碎片会把整句英文切碎
+# 为什么不能把整句喂 jieba：用户词典里的英文条目/碎片会把整句英文切碎
     #    （"visited" → "vis" + "it" + "ed"）⇒ 查询侧跟着碎，与索引侧（整词）
     #    口径不一致 ⇒ 假召回。理由与 `segment_lexemes` 同一份，见那里的说明。
     words: List[str] = []
@@ -682,7 +675,6 @@ def extract_entities(text: str) -> list[str]:
 
     # 1. 实体提取：**英文整词走正则，其余段才进 jieba posseg**
     #
-    # 🔴 2026-10 ks_stem_fix：英文**永不经过 jieba**。用户词典里有英文条目时，
     #    posseg 会把整句英文按词典碎片切开（"deployment" → "deploy" + "ment"）
     #    ⇒ 碎片被当"实体"收进索引（实体流与正文流**都**进 content_tsv）
     #    ⇒ 垃圾 token 进索引、污染 BM25 词频，还造出一堆垃圾实体。

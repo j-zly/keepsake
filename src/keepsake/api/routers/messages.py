@@ -1,6 +1,5 @@
 """消息中心（代理互聊信箱的控制台面）+ 代理私信开关。
 
-2026-10 ks_messages_console。信箱的存储层与 MCP 工具由前序单
 （`task_ks_agent_messaging`）交付 —— 本文件只做**治理面**：
 
 * `GET /api/v1/messages` —— 所有代理往来消息**全量可查**（用户铁律：
@@ -11,23 +10,21 @@
   推一帧 `dm-nudge` 事件（SSE 快车道）。只推**元数据**（未读数 + 最近发件人），
   **没有正文**；没挂着流就如实回报 `delivered=false`（提醒**不补发**）。
 
-🔴 **nudge 是跨进程投递**（2026-10 ks_nudge_xproc）：SSE 流挂在 **MCP 进程**
 （8210）的内存总线上，而控制台是**另一个进程**（8200）⇒ 控制台自己那台总线
 永远没有订阅者。所以投递动作**不做在本进程**，而是 POST 到 MCP 进程的内部
 端点 `POST /internal/publish`（回环 + 共享密钥两道闸），由**挂着流的那台
 进程**去推。端点不可达 ⇒ 如实回报 `publish_endpoint_unavailable`，不谎报。
 
-🔴 **只读治理面**：这些端点都不回显任何凭据字段（明文 / 哈希都不出现）。
+**只读治理面**：这些端点都不回显任何凭据字段（明文 / 哈希都不出现）。
 消息正文按原样返回 —— 那是治理面要看的东西，不是秘密。
 
-🔴 **列表端点一个字段都不改**（尤其不动 `read_at`）：控制台里「看一眼历史」
+**列表端点一个字段都不改**（尤其不动 `read_at`）：控制台里「看一眼历史」
 不许把对方的信标成已读（收信即消费是收件人的动作，不是旁观者的）。
 口令在 `govern/messaging.py` 的 `list_messages` 里同款纪律。
 
 写端点（dm 开关、nudge）与 `agents.py` 其余写端点**同一套样板**：
 `require_session` + `write_guard` + 改前备份 + 一次审计（含被拒绝的写）。
-nudge **不改任何数据**（只是推一帧事件）⇒ 没有「改前快照」可备份，只留审计。
-"""
+nudge **不改任何数据**（只是推一帧事件）⇒ 没有「改前快照」可备份，只留审计。"""
 
 from __future__ import annotations
 
@@ -69,10 +66,9 @@ REASON_PUBLISH_UNAVAILABLE = "publish_endpoint_unavailable"
 class AgentDmBody(BaseModel):
     """`POST /api/v1/agents/{agent_id}/dm` 的请求体：私信开关 + 显式二次确认。
 
-    🔴 `enabled` 是**投递偏好**（收不收私信），不是治理动作 ——
+     `enabled` 是**投递偏好**（收不收私信），不是治理动作 ——
     它不碰 `status` / `role` / 已发的凭据（后端 `Registry.set_dm_enabled` 同纪律）。
-    `confirm` 要 `true`（与 `agents.py` 其余写端点同一道闸）。
-    """
+    `confirm` 要 `true`（与 `agents.py` 其余写端点同一道闸）。"""
 
     enabled: bool = Field(..., description="true = 接收私信；false = 不收（别人投不进来）")
     confirm: Any = False
@@ -81,11 +77,10 @@ class AgentDmBody(BaseModel):
 class NudgeBody(BaseModel):
     """`POST /api/v1/messages/nudge` 的请求体：点名要提醒的收件代理。
 
-    🔴 `agents` 是**收件代理 id 列表**（1~NUDGE_MAX_AGENTS 个，**去重后**计）。
+     `agents` 是**收件代理 id 列表**（1~NUDGE_MAX_AGENTS 个，**去重后**计）。
     不带 `confirm`：本端点**不改任何数据**（只是推一帧事件）⇒ 没有「改坏
     什么」可回滚，也就没有二次确认这道闸；确认放在**界面**上（弹框 + 显示
-    目标当前未读数）。
-    """
+    目标当前未读数）。"""
 
     agents: List[str] = Field(default_factory=list, description="要提醒的收件代理 id（1~50 个）")
 
@@ -141,9 +136,8 @@ def _publish_via_internal(endpoint: str, token: str,
 def _item(row: Dict[str, Any]) -> Dict[str, Any]:
     """一条消息的对外形状。
 
-    🔴 `read_at`（时刻）在这一层压成 `read`（布尔）：控制台只要知道
-    「读没读」，要查时刻去存储层 —— 治理面不堆用不上的字段。
-    """
+     `read_at`（时刻）在这一层压成 `read`（布尔）：控制台只要知道
+    「读没读」，要查时刻去存储层 —— 治理面不堆用不上的字段。"""
     return {
         "seq": int(row.get("seq") or 0),
         "from_id": str(row.get("from_id") or ""),
@@ -169,14 +163,13 @@ def list_messages(
     `total` 是**过滤后**的总数（前端 PagerBar 拿它算页数，不另算）。
     筛不掉任何东西时 `items` 为空数组（不是报错）。
 
-    🔴 只读：本端点**不改任何字段**（含 `read_at`）—— 看历史不吃信。
-    """
+     只读：本端点**不改任何字段**（含 `read_at`）—— 看历史不吃信。"""
     box = Messaging(storage)
     data = box.list_messages(agent=agent, thread=thread, q=q, page=page, size=size)
     return {"items": [_item(r) for r in data.get("items") or []],
             "total": int(data.get("total") or 0),
             # 每个收件人的**未读条数**（`{agent_id: count}`）—— 前端「按收件代理
-            # 分组」那栏的未读数就来自这里（🔴 计数只由后端给，前端不自己数）。
+# 分组」那栏的未读数就来自这里（ 计数只由后端给，前端不自己数）。
             "unread": box.unread_by_agent()}
 
 
@@ -189,11 +182,10 @@ def set_agent_dm(agent_id: str, body: AgentDmBody,
     关掉之后，别人往它信箱里投的消息一律拒投（投递闸门在后端，
     与 MCP 的 `message_send` 同一条规矩）；它自己发出去的照旧。
 
-    🔴 它**不是**治理动作：`status` / `role` / 已发的凭据 / 记忆归属
+     它**不是**治理动作：`status` / `role` / 已发的凭据 / 记忆归属
     一个都不碰（`Registry.set_dm_enabled` 同纪律）。
-    🔴 主代理也给这个开关：关了自己也收不到私信 —— 合法（用户明确要过）。
-    未知代理 ⇒ 404。
-    """
+     主代理也给这个开关：关了自己也收不到私信 —— 合法（用户明确要过）。
+    未知代理 ⇒ 404。"""
     action = "agents.dm"
     registry = _registry(storage)
     row = _need_agent(registry, agent_id, action)
@@ -218,19 +210,17 @@ def nudge_messages(body: NudgeBody,
     * `delivered=false` ＝ 没挂着流（`reason=no_stream`）／该代理关了推送
       （`reason=push_disabled`）／代理不存在（`reason=unknown_agent`）／
       **投递端点不可用**（`reason=publish_endpoint_unavailable`）。
-      🔴 **提醒不补发**：没连着就没有快车道，寄生层（对话轮提醒）与
+       **提醒不补发**：没连着就没有快车道，寄生层（对话轮提醒）与
       `unread_dm` 水位仍在 —— 这里**如实**说没送到，不谎报送达。
     * 帧里**只有元数据**（未读数 + 最近发件人），**没有正文**。
 
-    🔴 **跨进程投递**（2026-10 ks_nudge_xproc）：帧推给**挂着流的 MCP 进程**
     （不是本进程 —— 本进程那台总线没有订阅者）。投递走内部端点
     `POST /internal/publish`（回环来源 + 共享密钥两道闸；未配共享密钥 ⇒
     端点 503 ⇒ 这里如实回报不可用）。端点地址 = 配置项 `nudge.publish_endpoint`
     （缺省 `http://127.0.0.1:8210/internal/publish`）。
 
-    🔴 本端点**不改任何数据**（只是推一帧事件）⇒ 没有「改前快照」可备份，
-    只留一行审计（控制台写操作纪律的另一半）。
-    """
+     本端点**不改任何数据**（只是推一帧事件）⇒ 没有「改前快照」可备份，
+    只留一行审计（控制台写操作纪律的另一半）。"""
     action = "messages.nudge"
     ids = _dedupe_agents(list(body.agents or []))
     if not ids:

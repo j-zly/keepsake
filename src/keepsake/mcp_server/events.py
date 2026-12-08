@@ -1,6 +1,5 @@
 """SSE 事件端点（`GET /events`）—— 私信实时推送的**快车道**。
 
-2026-10 ks_dm_sse。参照**飞书 WebSocket 长连**模型：连接方向永远
 **客户端 → 服务端**（NAT / 家宽免疫，客户端零端口）。这里用 **SSE** 而不是
 WebSocket：浏览器与 Python 客户端都能零依赖读（`curl -N` 就够），而 MCP 的
 http 传输本来就只听回环地址。
@@ -26,9 +25,8 @@ http 传输本来就只听回环地址。
    30 分钟，到点**服务端主动断**（客户端自会重连）。每个心跳**复核一次**建流
    资格 ⇒ **吊销 / 关推送的生效边界 = 一个心跳间隔（≤25s）**。
 
-🔴 **单代理最多 2 条并发流**（新的踢旧的，见 `govern/events.py`）——
-挂太多流等于把一台机器的资源摊给一个代理。
-"""
+**单代理最多 2 条并发流**（新的踢旧的，见 `govern/events.py`）——
+挂太多流等于把一台机器的资源摊给一个代理。"""
 
 from __future__ import annotations
 
@@ -78,7 +76,7 @@ def _bearer(raw: Any) -> str:
 
 
 def _denied(status: int, error: str, message: str) -> JSONResponse:
-    """拒绝建流（🔴 不回显任何凭据内容）。"""
+    """拒绝建流（ 不回显任何凭据内容）。"""
     return JSONResponse(status_code=status,
                         content={"detail": {"error": error, "message": message}})
 
@@ -95,10 +93,9 @@ def _snapshot(registry: Any, agent_id: str) -> Dict[str, Any]:
 def _still_allowed(registry: Any, agent_id: str, credential: str) -> bool:
     """这条流**还该不该活着**（每个心跳复核一次）。
 
-    🔴 **吊销生效边界 = 一个心跳间隔（25s）**：凭据被吊销 / `push_enabled`
+     **吊销生效边界 = 一个心跳间隔（25s）**：凭据被吊销 / `push_enabled`
     被关之后，已挂着的那条流**最多再活 25s** —— 不复核的话，吊销要等到
-    30 分钟的挂起上限才生效，那不叫吊销。
-    """
+    30 分钟的挂起上限才生效，那不叫吊销。"""
     try:
         res = dict(registry.verify_any(credential))
         if not res.get("ok") or str(res.get("agent_id") or "") != agent_id:
@@ -118,7 +115,7 @@ async def _event_stream(registry: Any, agent_id: str, credential: str) -> AsyncI
     deadline = time.monotonic() + max_stream
     try:
         # ---- 重连追帧：建流成功立刻补一帧当前未读摘要 ----
-        # 🔴 客户端带不带 last_seq 都推这一帧 —— 有未读就让宿主立刻知道
+# 客户端带不带 last_seq 都推这一帧 —— 有未读就让宿主立刻知道
         #   （漏掉它 = 宿主要等到下一条私信才知道自己错过了多少）。
         snap = _snapshot(registry, agent_id)
         if int(snap.get("count") or 0) > 0:
@@ -190,7 +187,7 @@ def register_events_route(server: Any, gate: Any) -> None:
             _event_stream(registry, agent_id, credential),
             media_type="text/event-stream",
             headers={
-                # 🔴 `no-cache` + `X-Accel-Buffering: no`：反代（Nginx）默认会
+# `no-cache` + `X-Accel-Buffering: no`：反代（Nginx）默认会
                 #   缓冲响应 ⇒ 帧会卡在反代里直到缓冲满 —— 那就不是长连接了。
                 "Cache-Control": "no-cache",
                 "Connection": "keep-alive",

@@ -29,8 +29,6 @@ superseded_by/superseded_at 时间窗，检索默认只出当前有效。
               VOID：旧条逻辑删（supersede_reason='voided'），不写新事实
               旧提示词输出的 DELETE **按 VOID 处理**（映射 + 一行日志，向后兼容）
 
-# 调和协议移植（2026-10 keepsake_reconcile_v2，Hy-Memory 批 2）
-
 四选一（实为五选一）的判据来自 Hy-Memory 被 few-shot 校准过的调和协议
 （`hy_memory/agent/reconciler.py:489-592`、`prompts_zh.py:779-869`）。我们自己的
 痛账：同一事实在 core 层同日沉淀两条不同措辞（本周一手动去重 4 对）、旧事实被
@@ -45,8 +43,6 @@ superseded_by/superseded_at 时间窗，检索默认只出当前有效。
      `subject`，服务端在 SUPERSEDE/UPDATE 前过一道 normalize 等值闸
      （折叠空白 + 小写，Hy-Memory `coding/fact_reconciler.py:152-166` 同款）。
   4. **同一事件类型的另一次发生 = 独立 ADD**（复发不写次数长句）。
-
-# 🔴 常驻层的否决权在人手里（治理拍板）
 
 更新相的候选是 `search_bm25` 全库 top-K，**不排除 `core`** —— 于是「LLM 说这条
 常驻过时了」本来会直接把它 `supersede_fragment` 掉：常驻层是每轮都注入 prompt
@@ -69,8 +65,7 @@ superseded_by/superseded_at 时间窗，检索默认只出当前有效。
 
   * 不 import redis —— 存储操作全走注入的 storage 对象（带 mock 测试便利）
   * _call_llm 通过参数注入 —— 测试可 monkeypatch，不连真实 LLM
-  * 启动/排空由 KeepsakeProvider 显式调用，不与 Hermes runtime 隐式耦合
-"""
+  * 启动/排空由 KeepsakeProvider 显式调用，不与 Hermes runtime 隐式耦合"""
 
 from __future__ import annotations
 
@@ -304,10 +299,9 @@ class Verdict(NamedTuple):
     用 NamedTuple 而不是普通 dataclass：既有断言改写成 `Verdict("ADD")` 后，
     读起来仍与老写法一一对应，且多出的两个字段带着默认值 = 少写两处的构造噪音。
 
-    ⚠️ 注意它**不是**二元组了：与 `("ADD", None)` 的相等比较会因长度不等而 False
+     注意它**不是**二元组了：与 `("ADD", None)` 的相等比较会因长度不等而 False
     （元组相等比的是逐元素**且等长**）。既有的 `== ("ADD", None)` 断言已改成
-    `== Verdict("ADD")` —— 这正是加字段该有的样子：改断言，别改判据。
-    """
+    `== Verdict("ADD")` —— 这正是加字段该有的样子：改断言，别改判据。"""
     action: str
     target_key: Optional[str] = None
     subject: str = ""
@@ -647,10 +641,9 @@ class Pipeline:
         target_key 必须过 _sane_target 双校验（白名单 + exists）才返回；幻觉 key
         一律打 warning + 退回 None，让执行函数走 _find_supersede_target。
 
-        🔴 **主体闸在这里**（`_subject_gate_ok`）：裁决声明的 subject 必须同时命中
+         **主体闸在这里**（`_subject_gate_ok`）：裁决声明的 subject 必须同时命中
         新正文与目标旧正文，否则 SUPERSEDE/UPDATE 一律**降级为 ADD** + 一行日志 ——
-        「主体不同永不合并」是提示词教不会的那条，必须服务端兜底。
-        """
+        「主体不同永不合并」是提示词教不会的那条，必须服务端兜底。"""
         # 取 top-K 相似旧碎片（search_bm25 已经自然排除 consumed/superseded）
         candidates: List[Dict[str, Any]] = []
         try:
@@ -698,7 +691,7 @@ class Pipeline:
                 )
                 verdict = verdict._replace(target_key=None)
 
-        # 🔴 主体闸：主体不同不许合并 → 降级 ADD（只对「LLM 明确点了目标」的路径
+# 主体闸：主体不同不许合并 → 降级 ADD（只对「LLM 明确点了目标」的路径
         # 生效：target_key 被拒或走 _find 兜底时手里没有旧正文可比，见闸的注释）。
         if verdict.action in ("UPDATE", "SUPERSEDE") and verdict.target_key:
             old_row = next((c for c in candidates
@@ -723,15 +716,13 @@ class Pipeline:
         相近、旧条照样被打上链身、损失是静默的。提示词里教了主体不许合并，但
         few-shot 校准压不住每一次，所以服务端再判一道。
 
-        ponytail: 判据是「声明的 subject 双边命中正文」而不是「旧条主体 == 新条主体
         逐字相等」—— 旧条的主体**没有落库**（契约 v2 四列里没有 subject 列，加列
-        要动三后端迁移，超出本单范围），只能反查正文。因此它的精度挂在提取相
+        要动三后端迁移，超出本模块范围），只能反查正文。因此它的精度挂在提取相
         「content 以主体开头」那条提示词上（`EXTRACT_USER_TEMPLATE` 第 7 条）。
         误伤有两种：声明了抽象主体（如"工作地点"）、或新条省略了主语 ⇒ 一次本该
         SUPERSEDE 的裁决被降级成 ADD。**方向是安全的**（多留一条 + 一行日志，
         绝不错顶别人的记忆），这也是刻意选它的原因。升级路径：契约补 `subject`
-        列后改成两值逐字相等，误伤随之归零。
-        """
+        列后改成两值逐字相等，误伤随之归零。"""
         s = normalize_subject(subject)
         if not s:
             return True   # 没声明主体 = 老式输出，不拦（拦了会把线上 UPDATE 全打成 ADD）
@@ -842,11 +833,9 @@ class Pipeline:
         为什么不是「直接拒绝」：LLM 说「这条常驻与新事实冲突」是**最难得的一手
         信号** —— 管线自己找到了矛盾。直接丢掉等于把最有价值的证据扔进垃圾桶。
         转成提名 + 证据标（EVID_PREFIX:<新事实 key>）交到审核队列，批不批仍然是人的事
-        （「常驻层只由人与审核决定」这条治理拍板一个字没让）。
 
         幂等：已在退居队列的**不重复打标**（只 warning）—— 一天里同一场对话触发
-        多次也只提一次，队列里也不会堆出 N 条同义建议。
-        """
+        多次也只提一次，队列里也不会堆出 N 条同义建议。"""
         try:
             row = self._storage.get_fragment(core_key) or {}
         except Exception as e:
@@ -880,11 +869,10 @@ class Pipeline:
         R7 接线：新碎片写库前 scrub_secrets（见 `_store_fact`）；supersedes 链路仍用
         scrubbed 后的内容计算 key（否则新 key 与原 key 不一致，封边断裂）。
 
-        🔴 目标是常驻条目时**不封边**，改走退居提名（`_nominate_core_conflict`）。
+         目标是常驻条目时**不封边**，改走退居提名（`_nominate_core_conflict`）。
 
         reason 恒为空串（UPDATE = 同一条记忆的下一版，没有「旧的不再成立」可言）
-        ⇒ 落库值与批 1 逐字一致，本方法体就是 SUPERSEDE 的 `reason=""` 特例。
-        """
+        ⇒ 落库值与批 1 逐字一致，本方法体就是 SUPERSEDE 的 `reason=""` 特例。"""
         self._seal_with_new(fact, target_key, reason="", action="UPDATE")
 
     def _do_supersede(self, fact: Fact, target_key: Optional[str] = None,
@@ -921,7 +909,7 @@ class Pipeline:
         new_key = self._store_fact(fact)
         if not new_key:
             return
-        # 🔴 常驻否决：目标是 core ⇒ **不封边**，把「新事实 vs 这条常驻」的冲突
+# 常驻否决：目标是 core ⇒ **不封边**，把「新事实 vs 这条常驻」的冲突
         # 转成退居提名（新事实已入库，正好当证据）。放在 store 之后、supersede
         # 之前 —— 两个动作互斥且顺序固定（先有证据实体，再提名）。
         if self._is_core(old_key):
@@ -949,10 +937,9 @@ class Pipeline:
         与封边分支同函数不同分支，所以**不必拆函数**；差别体现在 reason 这个新参数上
         —— 封边传裁决给的 reason，逻辑删恒传 `VOID_REASON`。
 
-        🔴 目标是 core 时**例外**：不封边，改走退居提名（见 `_nominate_core_conflict`）；
+         目标是 core 时**例外**：不封边，改走退居提名（见 `_nominate_core_conflict`）；
         这条路径要把触发性新事实**先落库**（VOID 原语义不写库），否则证据 key
-        指向一个不存在的条目。
-        """
+        指向一个不存在的条目。"""
         old_key = target_key or self._find_supersede_target(fact.content)
         if not old_key:
             return

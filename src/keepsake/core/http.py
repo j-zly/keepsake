@@ -1,6 +1,4 @@
-"""共享 HTTP 栈 —— httpx 连接池 + tenacity 重试（2026-10 ks_perf_stdlib）。
-
-**为什么多这一层**：改造前 embedder 与 LLM 通道各写一套 `urllib.request`
+"""**为什么多这一层**：改造前 embedder 与 LLM 通道各写一套 `urllib.request`
 （各自新建连接、各自一套超时/重试口径）。本模块把两件事收成**单一真值源**：
 
   * `get_client(base_url, timeout)` —— **模块级 httpx.Client 复用**：同一 base_url
@@ -14,8 +12,7 @@
 纪律：
   * 只依赖 httpx + tenacity（都已是运行时依赖），不引入第三个 HTTP 库；
   * 重试耗尽 ⇒ **原异常原样上抛**（`reraise=True`），不包成 `RetryError` ——
-    上游（embedder / consolidator）原有的降级分支因此一字不用改。
-"""
+    上游（embedder / consolidator）原有的降级分支因此一字不用改。"""
 
 from __future__ import annotations
 
@@ -51,9 +48,8 @@ def get_client(base_url: str, timeout: float = 30.0) -> httpx.Client:
     同一 `(base_url, timeout)` 永远拿到同一个 client ⇒ 连接/TLS 握手只付一次；
     base_url 变了自然换新 client（旧的不再复用）。
 
-    🔴 client **不带默认 Authorization 头** —— 凭据逐请求带（同一 base_url 下
-    不同调用方的 key 可以不同，共用 client 不会串号）。
-    """
+     client **不带默认 Authorization 头** —— 凭据逐请求带（同一 base_url 下
+    不同调用方的 key 可以不同，共用 client 不会串号）。"""
     key = (str(base_url), float(timeout))
     with _CLIENT_LOCK:
         client = _CLIENTS.get(key)

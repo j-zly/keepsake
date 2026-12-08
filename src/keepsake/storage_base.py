@@ -7,8 +7,7 @@ module 对象**，所以模块级私有名（`_SNAPSHOTS` / `_expand_terms` 之�
 monkeypatch 落点都还在原处；`import *` 会拷一份快照，patch 就会打空 ——
 那才是真正的行为变化。
 
-⚠️ 只搬文件、零行为变化：本文件不含任何实现代码。
-"""
+ 只搬文件、零行为变化：本文件不含任何实现代码。"""
 
 from __future__ import annotations
 

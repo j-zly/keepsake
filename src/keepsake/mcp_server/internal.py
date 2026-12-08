@@ -1,6 +1,5 @@
 """内部投递端点（`POST /internal/publish`）—— 控制台 → MCP 的**跨进程**投递。
 
-2026-10 ks_nudge_xproc。SSE 流挂在 **MCP 进程**的内存总线上，而控制台
 （keepsake-console，8200）是**另一个进程** ⇒ 控制台点「触发提醒」时，
 它自己那台总线**永远没有订阅者** ⇒ 提醒恒 `delivered=false`（对用户就是坏功能）。
 
@@ -14,11 +13,10 @@
 1. **只接受回环来源**：`request.client.host ∈ {127.0.0.1, ::1}`。
    Nginx 不转发本路径 ⇒ 公网不可达；即便有人把端口暴露出去，外网来源也进不来。
 2. **共享密钥头** `X-Internal-Token`（值从 env `KEEPSAKE_INTERNAL_TOKEN` 读）。
-   🔴 **未配置该 env ⇒ 端点一律 503**（fail-closed）：宁可不投递，也不裸奔。
+    **未配置该 env ⇒ 端点一律 503**（fail-closed）：宁可不投递，也不裸奔。
 
 推的仍然是**只有元数据的帧**（`seq` / `from` / `unread`）—— 正文永远走信箱本体，
-与进程内 `publish_nudge` 逐字同款。
-"""
+与进程内 `publish_nudge` 逐字同款。"""
 
 from __future__ import annotations
 
@@ -63,8 +61,7 @@ def publish_core(host: str, token_header: str,
     返回 `(status_code, payload)`：
 
     * **200** → `{"delivered": bool}`（BUS 真实有无订阅者的答案）；
-    * **4xx/5xx** → `{"detail": {"error": ..., "message": ...}}`（🔴 不回显密钥）。
-    """
+    * **4xx/5xx** → `{"detail": {"error": ..., "message": ...}}`（ 不回显密钥）。"""
     # ---- 闸 ①：共享密钥没配 ⇒ 端点一律 503（fail-closed）----
     expected = internal_token()
     if not expected:
@@ -89,7 +86,7 @@ def publish_core(host: str, token_header: str,
         return 400, {"detail": {"error": "no_agent", "message": "缺 agent_id"}}
     kind = str(body.get("kind") or EVENT_DM_NUDGE).strip()
     if kind not in (EVENT_DM, EVENT_DM_NUDGE):
-        # 🔴 kind 是**帧的 event 名**：不许调用方注入任意事件名
+# kind 是**帧的 event 名**：不许调用方注入任意事件名
         return 400, {"detail": {"error": "bad_kind",
                                 "message": "kind 只允许 dm / dm-nudge"}}
     data: Dict[str, Any] = {

@@ -95,10 +95,9 @@ class OpenAIReranker(Reranker):
     同一份栈）；**warned-once**：进程内只警告第一次失败（检索是高频路径，
     每次都 WARN 会把日志刷成瀑布 —— 与 kb.ingest 的 warned-once 同款纪律）。
 
-    🔴 **零端点/模型字面量**（本单硬规）：base_url / model 只从 config
+     **零端点/模型字面量**（硬规）：base_url / model 只从 config
     `reranker` 节进来，代码不兜底默认值 —— 没配 = 没有重排层（取用口
-    返 None），绝不悄悄连某个缺省端点。
-    """
+    返 None），绝不悄悄连某个缺省端点。"""
 
     def __init__(self, api_key: str = "", base_url: str = "",
                  model: str = ""):
@@ -192,9 +191,8 @@ def create_reranker(provider: str = "", api_key: str = "", base_url: str = "",
 
     provider 只认显式来源（config.json 的 `reranker.provider`，缺省
     `openai` 协议 —— 协议缺省，不是影子开关）；无环境变量兜底。
-    🔴 base_url / model **不兜底缺省端点/模型**（零字面量硬规）：没配就是
-    没配，实例构造出来也是 `_registered=False`（rerank 恒 None）。
-    """
+     base_url / model **不兜底缺省端点/模型**（零字面量硬规）：没配就是
+    没配，实例构造出来也是 `_registered=False`（rerank 恒 None）。"""
     provider = (provider or "openai").strip().lower()
     cls = _RERANKER_PROVIDERS.get(provider, OpenAIReranker)
     return cls(api_key=api_key, base_url=base_url, model=model)
@@ -207,11 +205,10 @@ def reranker_from_config(cfg: Optional[dict]) -> Optional[Reranker]:
     ⇒ None ⇒ 只影响重排不影响检索。**不读盘**：cfg 由调用方传入
     （load_config 的既有单源），本函数只做节形状判定与构造。
 
-    🆕 与 embedder 的差别：构造成功但模型未登记时**不返 None**——返回
+     与 embedder 的差别：构造成功但模型未登记时**不返 None**——返回
     `_registered=False` 的实例（rerank 恒 None），与 embedder 的
     「未知维度 → 实例在但 get_embedding 恒 None」同一形状，让
-    「配置写错」与「没有这层」在日志里可区分。
-    """
+    「配置写错」与「没有这层」在日志里可区分。"""
     if not isinstance(cfg, dict):
         return None
     node = cfg.get("reranker")

@@ -1,6 +1,4 @@
-"""待办（`ks_todo`）的控制台面 —— 2026-10 ks_todo 一等公民。
-
-待办此前一直用 `kind:pending` 记忆条目凑合 —— 盘点 12 条里 9 条烂账
+"""待办此前一直用 `kind:pending` 记忆条目凑合 —— 盘点 12 条里 9 条烂账
 （做完没销、过期没人知）。这页给它一个正经的去处：状态机 + 归属 + 到期日。
 
 ## 四条口径
@@ -8,19 +6,18 @@
 1. **状态三态**：开放 / 已完成 / 已废弃 —— 「已废弃」与「已完成」分开摆
    （一个是干完了，一个是这条作废了）。
 2. **到期两态**：3 天内到期 = 橙（`--warn`）、已过期 = 红（`--danger`）。
-   🔴 判据在**后端**（`govern.todo.due_state`），控制台只按它上色 ——
+    判据在**后端**（`govern.todo.due_state`），控制台只按它上色 ——
    两边各算一次必然漂（时区一差就是「页面红了、后端口径里没红」）。
 3. **归属必在册**：owner 必须是**在册且已批准**的代理；未批准 ⇒ 404
    （不是 400 —— 在治理面眼里「查无这个代理」就是查无）。
 4. **写面纪律**：新增 / 改状态 / 真删都要显式二次确认；改前备份；一次审计
    （被拒绝的写也记一行）。
 
-## 🔴 「建议废弃」只提名不改状态
+##  「建议废弃」只提名不改状态
 
 维护页那份清单是**提名**：到期日过了 7 天还开着的待办列出来，让人决定
 要不要标废弃 —— 自动改状态等于替人做决定，而「这条到底还有没有人管」
-只有人知道。**本模块没有任何端点会自动改状态。**
-"""
+只有人知道。**本模块没有任何端点会自动改状态。**"""
 
 from __future__ import annotations
 
@@ -56,10 +53,8 @@ logger = logging.getLogger("keepsake.api.todos")
 class TodoCreateBody(BaseModel):
     """`POST /api/v1/todos` 的请求体。
 
-    * `owner` 缺省 = **主代理**（控制台里加一条待办，多半是给主脑派活）；
     * `due` 是 ISO 日期（`YYYY-MM-DD`），留空 = 不限期；
-    * `confirm` 恒为 true —— 控制台的写面统一要这道二次确认。
-    """
+    * `confirm` 恒为 true —— 控制台的写面统一要这道二次确认。"""
 
     title: str = Field(..., description="待办标题（≤200 字）")
     detail: str = Field("", description="正文（可空，≤4000 字）")
@@ -78,9 +73,8 @@ class TodoStatusBody(BaseModel):
 class TodoDeleteBody(BaseModel):
     """`DELETE /api/v1/todos/{id}` 的请求体：确认串 = **待办标题全文**。
 
-    🔴 比 `confirm=true` 高一档：删一条待办是「删掉一件还没干完的事」，
-    打错一个字就不该生效 —— 所以要人**手输一遍标题**。
-    """
+     比 `confirm=true` 高一档：删一条待办是「删掉一件还没干完的事」，
+    打错一个字就不该生效 —— 所以要人**手输一遍标题**。"""
 
     confirm: str = Field("", description="待办标题全文（手输，防手滑）")
 
@@ -88,9 +82,7 @@ class TodoDeleteBody(BaseModel):
 def _store(storage: Any) -> TodoStore:
     """按控制台的存储后端装配待办存储（并确保表在）。
 
-    与 `_registry` 同款口径：控制台进程与主脑进程各自构造、各自 ensure，
-    不另开连接、不另配 DSN。
-    """
+    不另开连接、不另配 DSN。"""
     store = TodoStore(storage)
     store.ensure_schema()
     return store
@@ -99,9 +91,8 @@ def _store(storage: Any) -> TodoStore:
 def _primary_agent(registry: Any) -> str:
     """当前主代理 id（注册表里 role=primary 的那位；查不到 ⇒ 空串）。
 
-    🔴 查不到就**不猜**：owner 缺省时没有主代理 ⇒ 400（明确报「没有主代理」），
-    而不是悄悄挂到一个错的 owner 名下。
-    """
+     查不到就**不猜**：owner 缺省时没有主代理 ⇒ 400（明确报「没有主代理」），
+    而不是悄悄挂到一个错的 owner 名下。"""
     for row in registry.list_agents() or []:
         if row.get("role") == ROLE_PRIMARY:
             return str(row.get("agent_id") or "")
@@ -144,14 +135,13 @@ UNATTRIBUTED_BUCKET = "-"
 def _by_agent(rows: List[Dict[str, Any]], registry: Any) -> List[TodoAgentSummary]:
     """按代理分列的待办计数（`by_agent` 段）。
 
-    🔴 **归属名只认注册表**（`ks_agent`）：`owner` 那一列存的是 agent_id，
+     **归属名只认注册表**（`ks_agent`）：`owner` 那一列存的是 agent_id，
     显示名（`name`）由注册表说了算 —— 待办行自己不带名字，另存一份必然漂。
 
-    🔴 **查不到注册表的合并进「未标注」桶 `-`**（owner 为空 / 代理已删）：
+     **查不到注册表的合并进「未标注」桶 `-`**（owner 为空 / 代理已删）：
     宁可说「不知道是谁的」，也不把活摊到一个不在册的代理名下。
 
-    排序：完成率降序 → 条数降序 → 名字（稳定，前端不必再排一遍）。
-    """
+    排序：完成率降序 → 条数降序 → 名字（稳定，前端不必再排一遍）。"""
     names: Dict[str, str] = {}
     for row in registry.list_agents() or []:
         aid = str(row.get("agent_id") or "")
@@ -193,11 +183,10 @@ def list_todos(
 ) -> Dict[str, Any]:
     """待办列表（服务端分页，按 id 倒序：新的在前）。
 
-    🔴 **控制台是治理面 ⇒ 全量可查**（与「消息中心」同款：绝不被背着开小会）。
+     **控制台是治理面 ⇒ 全量可查**（与「消息中心」同款：绝不被背着开小会）。
     代理侧的可见性（owner ∪ creator）由 MCP 工具面守，不在这条读端点上收窄。
 
-    `status`（精确三态）优先于 `scope`（快捷档）。
-    """
+    `status`（精确三态）优先于 `scope`（快捷档）。"""
     store = _store(storage)
     try:
         rows, total = store.list_rows(owner=owner, status=status, scope=scope,
@@ -215,15 +204,14 @@ def todo_summary(owner: str = Query("", description="按归属代理筛（空 = 
                  storage: Any = Depends(get_storage)) -> TodoSummary:
     """待办计数：`{open, done, obsolete, total, overdue}` **+ `by_agent` 段**。
 
-    🔴 `overdue` = **开放且已过期**的条数（销掉的不算 —— 过期是活儿没干完）。
+     `overdue` = **开放且已过期**的条数（销掉的不算 —— 过期是活儿没干完）。
     看板那枚「待办」小节与待办页顶部的计数条**共用这一份**（前端不自己数）。
 
-    🆕 `by_agent`：**按代理**分列的同一份计数（看板「完成率按代理看」用）。
+     `by_agent`：**按代理**分列的同一份计数（看板「完成率按代理看」用）。
     口径：一条 `GROUP BY owner, status`（只读聚合，**不动写路径**）；
     **归属名来自注册表**（`ks_agent`）—— `owner` 是 agent_id，**查不到注册表的
     归「未标注」桶 `-`**（不假装它属于某个代理，与 `stats.daily_by_agent` 的
-    `-` 桶同一口径）。
-    """
+    `-` 桶同一口径）。"""
     store = _store(storage)
     base = store.summary(owner=owner)
     by_agent = _by_agent(store.summary_by_owner(owner=owner), _registry(storage))
@@ -254,9 +242,7 @@ def todo_obsolete_suggestions(
 def create_todo(body: TodoCreateBody, storage: Any = Depends(get_storage)) -> Dict[str, Any]:
     """新增一条待办。
 
-    🔴 `owner` 缺省 = **主代理**（控制台里加一条，多半是给主脑派活）；
-    owner 不在册 / 未批准 ⇒ 404。`confirm` 必须是 true。
-    """
+    owner 不在册 / 未批准 ⇒ 404。`confirm` 必须是 true。"""
     action = "todos.create"
     _need_flag(body.confirm, action, str(body.title or "")[:40],
                '必须显式传 {"confirm": true} 才新增待办')
@@ -284,9 +270,8 @@ def set_todo_status(todo_id: int, body: TodoStatusBody,
                     storage: Any = Depends(get_storage)) -> Dict[str, Any]:
     """改一条待办的状态（`open` / `done` / `obsolete`）。
 
-    🔴 `confirm` 必须是 true；状态非法 ⇒ 400；待办不存在 ⇒ 404。
-    改前备份一份（人工复原的依据）。
-    """
+     `confirm` 必须是 true；状态非法 ⇒ 400；待办不存在 ⇒ 404。
+    改前备份一份（人工复原的依据）。"""
     action = "todos.status"
     _need_flag(body.confirm, action, str(todo_id),
                '必须显式传 {"confirm": true} 才改待办状态')
@@ -314,9 +299,8 @@ def delete_todo(todo_id: int, body: TodoDeleteBody,
                 storage: Any = Depends(get_storage)) -> Dict[str, Any]:
     """**真删**一条待办。
 
-    🔴 确认串 = **待办标题全文**（手输）：删一件还没干完的事，打错一个字
-    就不该生效 —— 比 `confirm=true` 高一档。删前备份一份（人工复原的依据）。
-    """
+     确认串 = **待办标题全文**（手输）：删一件还没干完的事，打错一个字
+    就不该生效 —— 比 `confirm=true` 高一档。删前备份一份（人工复原的依据）。"""
     action = "todos.delete"
     store = _store(storage)
     row = store.get(todo_id)

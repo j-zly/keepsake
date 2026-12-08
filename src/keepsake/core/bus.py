@@ -1,7 +1,5 @@
 """记忆班车调度器（v2.2.0，方案 C）：APScheduler + PG jobstore，嵌在 console 进程里。
 
-背景（2026-11-16 复盘）：班车原来挂在 Hermes 网关的 cron 上，网关重启 / 安装树整树
-替换 / worker 解释器漂移三次实锤把班车打断过（升级事故 + 维护班车两连红）。本模块
 把**调度真值源**迁到 keepsake 自己的 PG：
 
 - 任务定义与持久化状态（下次运行 / 暂停态）= PG 里的 APScheduler jobstore 表；
@@ -12,9 +10,8 @@
 三条铁律：
 1. **执行体只调现成的运行手册，绝不内联重写业务逻辑**——班车是被反复打磨过的
    运行手册（tiering 的红报、distill 的窗口语义），调度器只管「何时跑、成没成」。
-   2026-11-16（bus_inprocess_pure_code）：运行手册的本体收编进仓
    （``keepsake.buses.*``），调度器**同进程**调它的 ``run()``。
-2. **执行方式只有一种**（2026-11-18 scheduler_cmd_mode_retire）：旧的 shell 形态
+2. **执行方式只有一种**：旧的 shell 形态
    （argv 列表 + 起子进程）**整体退役**（迭代决策：迭代了就不要留着旧的）——
    写面显式拒收、注册面拒注册、执行面 fail-closed、页面不再让用户选。
    调度器**不再起子进程**（也就没有解释器路径可漂移了）。
@@ -24,7 +21,6 @@
 misfire 口径：``coalesce=True`` + 宽限期 1 小时 —— console 重启错过几个 tick 只补跑
 一次（提炼 / 维护都是幂等窗口语义，多烧没有意义）。
 
-2026-11-16 追加（scheduler_page_v2）：班车模型从「代码 BUS_JOBS 单源」升级为
 **数据驱动**（Quartz 式）：
 
 - **PG jobstore 是运行期正源**（增 / 删 / 改都落它，重启后还在）；
@@ -32,8 +28,7 @@ misfire 口径：``coalesce=True`` + 宽限期 1 小时 —— console 重启错
 - **删除必须永久生效**：删掉的 id 写进 ``ks_bus_tombstone`` 墓碑表，
   种子同步时看见墓碑就不补（重启不复活）；
 - 任务的**字段形状校验与落地**收口在 ``reconcile_register()`` 一处
-  （API 层只管翻译错误码，不自己拼 job）。
-"""
+  （API 层只管翻译错误码，不自己拼 job）。"""
 
 from __future__ import annotations
 
@@ -53,18 +48,14 @@ logger = logging.getLogger("keepsake.bus")
 #: 与 Hermes 时代逐字对齐的班车表（schedule 用五段 cron，Asia/Shanghai 口径）。
 #: id 是本包的稳定主键：改名 = 重建任务（暂停态会丢），只增不改。
 #:
-#: 2026-11-16 追加（scheduler_page_ui_fix）：四条班车的 **name** 统一成中文
 #: （页面可见文案；旧名 memory-maintenance / synonym-discovery-daily 是英文代号，
 #: 摆在定时任务页上认不出是哪条车）。
-#: 🔴 **id / schedule / timeout 逐字不动** —— 动 id 等于换一条车（墓碑都拦不住）。
+#:  **id / schedule / timeout 逐字不动** —— 动 id 等于换一条车（墓碑都拦不住）。
 #:
-#: 2026-11-16 追加（bus_inprocess_pure_code）：**执行方式从壳脚本换成函数注册**
 #: （Quartz 的 JobType 式）：argv 列表 + 起子进程换成 ``func``
 #: （``"模块:可调用"``，**同进程**调用）。壳脚本是 Hermes cron 时代的补丁
 #: （当时解释器环境不可控），现在调度器住 console 进程内，那个理由已消失。
-#: 四条班车的业务本体因此收编进仓（``keepsake.buses.*``）。
 #:
-#: 2026-11-18 追加（scheduler_cmd_mode_retire）：旧的 shell 形态**整体退役**
 #: （迭代决策：迭代了就不要留着旧的）—— 存量核实：PG jobstore 现役四条
 #: （ks-tiering / ks-synonyms / ks-maintenance / ks-distill）**全部 func 形态，
 #: 旧形态零使用** ⇒ 无迁移负担，直接拆（写面拒收 / 注册面拒注册 / 执行面
@@ -102,7 +93,6 @@ BUS_JOBS: List[Dict[str, Any]] = [
 
 #: 调度器构造的单点口径（生产 get_scheduler 与测试夹具共用同一份 —— 防止
 #: 「store 里躺着 grace=1 的陈旧形状 job 而默认值写在生产代码里」再复发一次，
-#: 2026-11-16 实踩：16:00 班被 dead socket 拖晚 10 秒、旧 grace=1 直接丢班）。
 SCHED_DEFAULTS = {"coalesce": True, "misfire_grace_time": 3600}
 
 #: timeout 的**单点默认值**（秒）：读面补默认（存量 job 没有 timeout 字段时）
@@ -238,7 +228,6 @@ def valid_schedule(s: str) -> bool:
 def _pg_conf() -> Dict[str, Any]:
     """config.json 的 storage.postgres 节（与主存储同源，不设第二套账）。
 
-    🔴 单源纪律（2026-11-18 ks_degradation_robustness_r1）：路径走
     ``core.factory.config_path()``（= 环境变量 ``KEEPSAKE_CONFIG`` > 缺省
     ``~/.config/keepsake/config.json``，与 provider / 控制台 / 各班车的
     ``load_config()`` **同一份文件**），绝不静默回退到写死的默认路径 ——
@@ -246,8 +235,7 @@ def _pg_conf() -> Dict[str, Any]:
 
     文件缺失 / 读不了 / 坏 JSON / 缺 ``storage.postgres`` 节 ⇒ 抛
     ``ValueError`` 带人话，**绝不猜**（班车没有 PG jobstore 就没有状态表，
-    静默当「没配」= 状态永远不落库）。
-    """
+    静默当「没配」= 状态永远不落库）。"""
     from .factory import config_path, load_config
 
     path = config_path()
@@ -317,9 +305,7 @@ def _run_func(job_def: Dict[str, Any]) -> Tuple[bool, str, Optional[int]]:
 
     超时口径：函数跑在**独立线程**里、主线程 ``join(timeout)`` —— 超时记
     ok=False + rc=124。
-    ponytail: 线程**杀不掉**（Python 没有安全的强杀），超时后那个线程仍会
-    跑完 ⇒ 班车本体必须幂等（提炼 / 分级 / 同义都是幂等窗口语义）。
-    """
+    跑完 ⇒ 班车本体必须幂等（提炼 / 分级 / 同义都是幂等窗口语义）。"""
     timeout = int(job_def.get("timeout", DEFAULT_TIMEOUT))
     fn = _resolve_func(job_def.get("func", ""))
     box: Dict[str, Any] = {}
@@ -353,7 +339,6 @@ def _run_func(job_def: Dict[str, Any]) -> Tuple[bool, str, Optional[int]]:
 def _execute(job_def: Dict[str, Any]) -> None:
     """跑一条班车，结果落 ks_bus_state。
 
-    **只受理 func 形态**（2026-11-18 scheduler_cmd_mode_retire）：旧的 shell
     形态（argv 列表 + 起子进程）**已退役** —— 调度器**不再起子进程**。
     规格里没有 ``func`` ⇒ fail-closed：落 ok=False + 末行摘要点名退役，
     **绝不猜**（也不静默当「跑成功但啥也没干」）。
@@ -362,8 +347,7 @@ def _execute(job_def: Dict[str, Any]) -> None:
     ok=False + 末行摘要，页面与排查看一张表就够。
 
     两张表各写一行：``ks_bus_state`` 是「每任务最近一行」（upsert，读面要的是
-    「上次跑成没有」），``ks_bus_run`` 是 append-only 的流水（近 10 次执行记录）。
-    """
+    「上次跑成没有」），``ks_bus_run`` 是 append-only 的流水（近 10 次执行记录）。"""
     rc: Optional[int] = None
     ok = False
     detail = ""
@@ -378,7 +362,7 @@ def _execute(job_def: Dict[str, Any]) -> None:
         detail = f"跑失败：{e.__class__.__name__}: {e}"[:500]
     if not ok:
         logger.error("bus: %s 跑红 rc=%s detail=%s", job_def.get("id"), rc, detail[:200])
-    # 🔴 两张表**分开两个事务写**：history 建表/写入要是失败（权限不够、老库没这表），
+# 两张表**分开两个事务写**：history 建表/写入要是失败（权限不够、老库没这表），
     # 不许把「上次跑成没有」那一行也赔进去（PG 里一个事务出错会整笔回滚）。
     try:
         with psycopg.connect(_conninfo()) as conn:
@@ -424,7 +408,6 @@ def get_scheduler():
             from sqlalchemy import create_engine
             # pool_pre_ping：PG 侧 keepsake 角色挂着 idle_session_timeout（11-14 泄漏止血），
             # jobstore 的长空闲连接会被服务端掐 —— 不预探测就会在发班时刻报 dead socket、
-            # 拖到下一轮才成功（2026-11-16 实踩：16:00 班因此晚 10s，被旧 grace=1 判 misfire 丢班）。
             engine = create_engine(_jobstore_url(), pool_pre_ping=True)
             sch = BackgroundScheduler(
                 jobstores={"default": SQLAlchemyJobStore(engine=engine)},
@@ -475,12 +458,11 @@ def _sync_jobs(sch) -> None:
     """BUS_JOBS（**首次种子**）里缺的补建；已存在的一律不覆盖（保住页面上的暂停态
     与改过的调度）；**墓碑里的绝不补**（删过的任务重启不许复活）。
 
-    🔴 墓碑读不出来 ⇒ **本轮一个都不补**（fail-closed）：宁可少建（页面少一行），
+     墓碑读不出来 ⇒ **本轮一个都不补**（fail-closed）：宁可少建（页面少一行），
     也不把用户明确删掉的任务复活 —— 「删除必须永久生效」是产品红线。
 
-    🔴 存量里若有旧 shell 形态 ⇒ **拒执行 + ERROR 点名**（防复活闸，见
-    ``_refuse_retired_cmd_jobs``）：那不是本包写进去的形状，不猜、不迁移。
-    """
+     存量里若有旧 shell 形态 ⇒ **拒执行 + ERROR 点名**（防复活闸，见
+    ``_refuse_retired_cmd_jobs``）：那不是本包写进去的形状，不猜、不迁移。"""
     from apscheduler.triggers.cron import CronTrigger
     try:
         dead = tombstone_ids()
@@ -508,16 +490,15 @@ def reconcile_register(sch, spec: Dict[str, Any]) -> Dict[str, Any]:
       id       —— ``ks-`` 前缀形状（JOB_ID_RE，与 API 层同一把尺子）
       name     —— 非空（空则退回 id）
       schedule —— 五段 cron（valid_schedule 校验 + _to_aps_expr 归一）
-      执行方式 —— **只有 func 一种**（2026-11-18 scheduler_cmd_mode_retire：
-                   旧的 shell 形态已退役）：``func`` = ``"模块:可调用"`` 字符串，
+      执行方式 —— **只有 func 一种**（旧的 shell 形态已退役）：
+                   ``func`` = ``"模块:可调用"`` 字符串，
                    **必须可 import 且 callable**（注册时就验 —— 存一条跑不起来的
                    任务等于骗人）。规格里若还带着旧形态字段 ⇒ 拒注册（点名退役）。
       timeout  —— 正整数秒
     misfire_grace / coalesce 一律取 ``SCHED_DEFAULTS``（单点口径：构造口径不许分叉）。
 
     已存在的任务是**改**（modify_job）：改调度时**保住暂停态**（暂停着的任务改完
-    仍是暂停的 —— 改表达式不该顺手把它复活）。
-    """
+    仍是暂停的 —— 改表达式不该顺手把它复活）。"""
     jid = str(spec.get("id") or "").strip().lower()
     if not JOB_ID_RE.match(jid):
         raise JobSpecError("bad_job_id", f"job_id 形状不合法（须形如 ks-xxx）：{jid[:64]}")
@@ -532,7 +513,7 @@ def reconcile_register(sch, spec: Dict[str, Any]) -> Dict[str, Any]:
     except ValueError as e:
         raise JobSpecError("bad_schedule", f"{e}（例：30 4 * * *）") from e
     if spec.get("cmd"):
-        # 🔴 旧 shell 形态**已退役**（迭代决策）：拒注册（fail-closed），点名。
+# 旧 shell 形态**已退役**（迭代决策）：拒注册（fail-closed），点名。
         raise JobSpecError("cmd_retired", RETIRED_CMD_MSG)
     func = spec.get("func")
     func_ref = func.strip() if isinstance(func, str) else ""
@@ -542,7 +523,7 @@ def reconcile_register(sch, spec: Dict[str, Any]) -> Dict[str, Any]:
     timeout = spec.get("timeout")
     if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
         raise JobSpecError("bad_job_spec", "timeout 必须是正整数秒")
-    # 🔴 func 必须**当场验**：能 import 且 callable —— 存一条跑不起来的
+# func 必须**当场验**：能 import 且 callable —— 存一条跑不起来的
     # 任务等于骗人（页面上看着有班车，到点一声不吭）。
     try:
         _resolve_func(func_ref)
@@ -591,7 +572,7 @@ def job_spec(job) -> Dict[str, Any]:
     if not isinstance(spec.get("func"), str):
         spec["func"] = ""
     if not isinstance(spec.get("timeout"), int):
-        # 🔴 存量 job（老 jobstore 里的形状）没有 timeout 字段 ⇒ 补**执行路径同款**
+# 存量 job（老 jobstore 里的形状）没有 timeout 字段 ⇒ 补**执行路径同款**
         # 默认值（DEFAULT_TIMEOUT），不是 0：编辑校验要求正整数，补 0 会让这类
         # job 一编辑就 400，编辑框也会显示 0。
         spec["timeout"] = DEFAULT_TIMEOUT
