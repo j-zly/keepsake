@@ -435,6 +435,20 @@ class StorageBase(ABC):
     ) -> List[Dict[str, Any]]:
         """KNN 向量搜索（since/until 见 `search`，2 ks_read_temporal）."""
 
+    def fetch_dedup_pairs(self, keys: Iterable[str], threshold: float, *,
+                          limit: int = 20, chunk: int = 500,
+                          tag_filter: str = "", agent_id: str = "",
+                          is_primary: Optional[bool] = None,
+                          visible_agents: Optional[Iterable[str]] = None,
+                          include_suspect: bool = False
+                          ) -> List[tuple]:
+        """班车 dedup 的批量近邻对（key → 近邻 key, sim）；默认后端无向量面 ⇒ 抛错。
+
+        有实现的后端（PostgreSQL）返回 `[(qkey, nkey, sim), …]`；调用方
+        （`tiering._rule_dedup`）把它当性能闸用，异常时回退逐条 search_knn。"""
+        raise NotImplementedError(
+            "fetch_dedup_pairs 需要向量面后端（当前仅 PostgreSQL 支持）")
+
     # ------------------------------------------------------------------
     # 加权信号（检索排序用）
     # ------------------------------------------------------------------

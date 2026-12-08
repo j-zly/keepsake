@@ -352,6 +352,41 @@ def test_dedup_dry_run_只列簇不合并(storage, cfg_path):
         assert row.get("content"), "dry 不删行"
 
 
+def test_dedup_批量近邻对_不逐条search_knn(storage, cfg_path):
+    """dedup 走批量近邻对（`fetch_dedup_pairs`，服务端自连接、一次往返一个块）。
+
+    `search_knn`（逐条、每条两条往返 + 水合）一旦被调即失败 —— 生产 7616 条
+    逐条实测 ≈ 14 分钟，远超班车 600s 总窗；批量面半分钟级。
+    这条是性能闸的红相锚：回退成逐条 search_knn ⇒ 本用例真红。"""
+    a = "用户常驻上海张江高科技园区，办公地点在博云路二号"
+    b = "用户常驻上海张江高科技园区，办公地点在博云路2号"
+    assert storage.store(a, tags="fact") is True
+    assert storage.store(b, tags="fact") is True
+    from keepsake.core.shared import fragment_key_for
+    ka, kb = fragment_key_for(a), fragment_key_for(b)
+    calls = {"pairs": 0}
+
+    def fake_pairs(keys, threshold, **kwargs):
+        calls["pairs"] += 1
+        keyset = set(keys)
+        if ka in keyset and kb in keyset:
+            return [(ka, kb, 0.95), (kb, ka, 0.95)]
+        return []
+
+    def forbidden_search_knn(*args, **kwargs):
+        raise AssertionError("dedup 不应逐条 search_knn（批量近邻对已就位）")
+
+    storage.fetch_dedup_pairs = fake_pairs          # type: ignore[method-assign]
+    storage.search_knn = forbidden_search_knn      # type: ignore[method-assign]
+
+    stats = run_tiering(storage, _tiering_cfg(), dry_run=True,
+                        now=__import__("datetime").datetime(2026, 12, 8, tzinfo=None))
+    dedup = stats["dedup"]
+    assert dedup["clusters"]["count"] == 1
+    assert set(dedup["clusters"]["groups"][0]["members"]) == {ka, kb}
+    assert calls["pairs"] == 1, "应走一次批量近邻对（全量一次成对）"
+
+
 def test_dedup_实跑_簇内留最新其余打链标(storage, cfg_path):
     a = "用户常驻上海张江高科技园区，办公地点在博云路二号"
     b = "用户常驻上海张江高科技园区，办公地点在博云路2号"
@@ -360,6 +395,10 @@ def test_dedup_实跑_簇内留最新其余打链标(storage, cfg_path):
     from keepsake.core.shared import fragment_key_for
     ka, kb = fragment_key_for(a), fragment_key_for(b)
     storage.update_fragment_fields(ka, {"tags": "fact,agent:x"})
+    # 实合并开关（默认关）显式打开 —— 开关是唯一入口，不靠任务名区分。
+    cfg_path.write_text(json.dumps({"quality_gate": {"dedup_apply": True}},
+                                   ensure_ascii=False), encoding="utf-8")
+    invalidate_quality_gate_cache()
 
     def fake_knn(query: str, tag_filter: str = "", **kwargs: Any) -> List[Dict[str, Any]]:
         out = []

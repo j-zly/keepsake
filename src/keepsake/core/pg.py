@@ -2371,6 +2371,59 @@ class PgStorage(StorageBase):
                                                   visible_agents, since, until,
                                                   include_suspect=include_suspect))
 
+    def fetch_dedup_pairs(self, keys: Iterable[str], threshold: float, *,
+                          limit: int = 20, chunk: int = 500,
+                          tag_filter: str = "", agent_id: str = "",
+                          is_primary: Optional[bool] = None,
+                          visible_agents: Optional[Iterable[str]] = None,
+                          include_suspect: bool = False
+                          ) -> List[Tuple[str, str, float]]:
+        """班车 dedup 的**批量近邻对**：一个 chunk 一次往返（向量不出库）。
+
+        对每个给定 key 取 HNSW top-`limit` 近邻，返回
+        `(query_key, neighbor_key, sim)` 且 `sim >= threshold`（不含自对）。
+        `sim` 与 `search_knn` 结果的 `_sim` **同一口径**
+        （`1 - 余弦距离/2`，见 `shared.rerank_with_decay` 的 KNN 分支）——
+        阈值判据才能与写前相似度闸 / 检索面共用同一个数。
+
+        为什么要有这个原语：dedup 逐条调 `search_knn` 时每条要一次 embedder
+        HTTP（生产实测单条 0.36s、纯 HNSW 也要 0.107s × 7616 条 ≈ 14 分钟），
+        远超班车 600s 总窗。这里用**服务端自连接**（`q.embedding <=> f2.embedding`）
+        批量算，向量不出库、一次往返算整块 —— 秒级~分钟级。
+
+        过滤谓词走 `_search_filter_sql` 且**套在外层**（内层 HNSW 不过滤 ——
+        与 `_knn_thin` 同款：过滤下推会让规划器放弃 HNSW 索引）。
+        """
+        key_list = [str(k) for k in keys]
+        if not key_list:
+            return []
+        where_sql, wparams = self._search_filter_sql(
+            tag_filter, agent_id, is_primary, visible_agents, "", "",
+            include_suspect=include_suspect)
+        pairs: List[Tuple[str, str, float]] = []
+        with self._ro() as cur:
+            for i in range(0, len(key_list), chunk):
+                part = key_list[i:i + chunk]
+                sql = (
+                    "SELECT q.key AS qkey, n.key AS nkey, n.sim AS sim "
+                    "FROM ("
+                    "  SELECT key, embedding FROM ks_fragment "
+                    "  WHERE key = ANY(%s) AND embedding IS NOT NULL"
+                    ") q "
+                    "CROSS JOIN LATERAL ("
+                    "  SELECT f2.key, "
+                    "         (1.0 - ((f2.embedding <=> q.embedding) / 2.0)) AS sim "
+                    "  FROM ks_fragment f2 WHERE f2.embedding IS NOT NULL "
+                    "  ORDER BY f2.embedding <=> q.embedding LIMIT %s"
+                    ") n "
+                    "JOIN ks_fragment f ON f.key = n.key "
+                    f"WHERE n.sim >= %s AND n.key <> q.key AND {where_sql}"
+                )
+                cur.execute(sql, [part, limit, threshold, *wparams])
+                for qk, nk, sim in cur.fetchall():
+                    pairs.append((str(qk), str(nk), float(sim)))
+        return pairs
+
     def _knn_thin(
         self,
         query: str,

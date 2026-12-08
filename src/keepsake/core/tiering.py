@@ -1286,15 +1286,11 @@ def _rule_dedup(storage: Any, t: Dict[str, Any], *, dry_run: bool,
         out["skipped"] = "sim_gate_disabled"
         return
     threshold = float(cfg["similarity_threshold"])
-
-    # 向量面探测：一条最小 kNN 查询炸了（无 embedder / 无向量原语）⇒ 整轨跳过。
-    try:
-        probe = storage.search_knn("keepsake 班车 dedup 向量面探针", tag_filter="") or []
-        del probe
-    except Exception as e:      # noqa: BLE001
-        out["skipped"] = f"no_vector_backend:{type(e).__name__}"
-        logger.info("keepsake: dedup 轨跳过（无向量面: %s）", type(e).__name__)
-        return
+    # 实合并开关：预演永远只列簇；班车 --run 也只在 quality_gate.dedup_apply
+    # 打开后才打 superseded-by 链标（默认关 —— 观察期先列簇给用户看，
+    # 沿用 S10 auto_execute 同一套口径：开关是唯一入口，不靠任务名区分）。
+    apply = (not dry_run) and bool(cfg["dedup_apply"])
+    out["dry_run"] = not apply
 
     # 全量扫 key → 批量读（与 consolidator 同一条扫描路；有向量的才参与聚簇）。
     rows_by_key: Dict[str, Dict[str, Any]] = {}
@@ -1308,6 +1304,36 @@ def _rule_dedup(storage: Any, t: Dict[str, Any], *, dry_run: bool,
                     rows_by_key[str(k)] = doc
         if not cursor:
             break
+
+    # 批量近邻对优先（性能闸）：服务端自连接一次往返算整块，向量不出库。
+    # 生产实测逐条 search_knn 每次两条往返 + 水合 = 0.107s × 7616 条 ≈ 14 分钟
+    # （含 embedder 现算更久），远超班车 600s 总窗；批量面约半分钟级。
+    # 无批量面 / 批量失败（SQLite 等）⇒ 回退老路：一条探针 kNN 判向量面，
+    # 通了就逐条 search_knn（语义同旧实现）。
+    pairs: Optional[List[Tuple[str, str, float]]] = None
+    pairs_fn = getattr(storage, "fetch_dedup_pairs", None)
+    if callable(pairs_fn) and rows_by_key:
+        try:
+            got_p = pairs_fn(list(rows_by_key), threshold)
+            if isinstance(got_p, list):
+                pairs = [(str(a), str(b), float(s)) for a, b, s in got_p]
+        except NotImplementedError:
+            pairs = None       # 后端无批量面（SQLite 等）⇒ 走逐条老路
+        except Exception as e:      # noqa: BLE001
+            # 批量面运行期失败**不许**回退逐条：生产逐条 ≈ 14 分钟会超班车
+            # 600s 预算、把 promote/demote 一起掐死。只跳本轨，班车照常跑。
+            out["skipped"] = f"dedup_pairs_failed:{type(e).__name__}"
+            logger.warning("keepsake: dedup 批量近邻失败，本轮跳过本轨（不回退逐条）: %s", e)
+            return
+    if pairs is None:
+        # 老探针：一条最小 kNN 查询炸了（无 embedder / 无向量原语）⇒ 整轨跳过。
+        try:
+            probe = storage.search_knn("keepsake 班车 dedup 向量面探针", tag_filter="") or []
+            del probe
+        except Exception as e:      # noqa: BLE001
+            out["skipped"] = f"no_vector_backend:{type(e).__name__}"
+            logger.info("keepsake: dedup 轨跳过（无向量面: %s）", type(e).__name__)
+            return
 
     # 并查集：近邻对逐条合并（`search_knn` 是对称的，单查一遍即可成簇）。
     # 批量读的 doc **不保证带 `key` 字段**（`_row_to_fragment` 稀疏语义）⇒
@@ -1331,19 +1357,26 @@ def _rule_dedup(storage: Any, t: Dict[str, Any], *, dry_run: bool,
             parent[rb] = ra
 
     vector_keys = [k for k in rows_by_key]
-    for key in vector_keys:
-        doc = rows_by_key[key]
-        try:
-            knn = storage.search_knn(str(doc.get("content") or ""), tag_filter="") or []
-        except Exception:       # noqa: BLE001 —— 单条查不动就跳过（不中断整轨）
-            continue
-        for frag in knn:
-            nkey = frag.get("_key")
-            sim = frag.get("_sim")
-            if not nkey or sim is None or str(nkey) == key:
+    if pairs is not None:
+        # 批量面：全库近邻对一次成簇（阈值 SQL 侧已滤，这里再核一遍防脏数据）。
+        for qk, nk, sim in pairs:
+            if qk in rows_by_key and nk in rows_by_key and sim >= threshold:
+                _union(qk, nk)
+    else:
+        # 逐条老路（无批量面的后端）：单条 search_knn（内容现算）。
+        for key in vector_keys:
+            try:
+                knn = list(storage.search_knn(
+                    str(rows_by_key[key].get("content") or ""), tag_filter="") or [])
+            except Exception:       # noqa: BLE001 —— 单条查不动就跳过（不中断整轨）
                 continue
-            if nkey in rows_by_key and float(sim) >= threshold:
-                _union(key, str(nkey))
+            for frag in knn:
+                nkey = frag.get("_key")
+                sim = frag.get("_sim")
+                if not nkey or sim is None or str(nkey) == key:
+                    continue
+                if nkey in rows_by_key and float(sim) >= threshold:
+                    _union(key, str(nkey))
 
     groups: Dict[str, List[str]] = {}
     for key in vector_keys:
@@ -1357,7 +1390,7 @@ def _rule_dedup(storage: Any, t: Dict[str, Any], *, dry_run: bool,
         losers = [str(r.get("key")) for r in rows if str(r.get("key")) != keeper]
         out["clusters"]["groups"].append(
             {"keeper": keeper, "members": members[:DETAIL_KEYS]})
-        if dry_run:
+        if not apply:      # 预演 / dedup_apply 关 ⇒ 只列簇不合并
             continue
         for lk in losers:
             row = rows_by_key.get(lk) or {}

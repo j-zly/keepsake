@@ -107,6 +107,10 @@ QUALITY_GATE_DEFAULTS: Dict[str, Any] = {
     "floor_enabled": True,
     "sim_gate_enabled": True,
     "similarity_threshold": 0.92,
+    # 班车 dedup 的「实合并」开关（默认关 = 只列簇不合并，观察期口径）：
+    # dry_run=True 的预演永远只列簇；班车 --run 也只有本开关打开才真正打
+    # superseded-by 链标（摘标不删行，可回退）。
+    "dedup_apply": False,
 }
 
 #: similarity_threshold 的合法值域（余弦相似度，0~1）。
@@ -187,6 +191,8 @@ def resolve_quality_gate(config: Optional[Dict[str, Any]] = None) -> Dict[str, A
         "similarity_threshold": _parse_threshold(
             raw.get("similarity_threshold"),
             QUALITY_GATE_DEFAULTS["similarity_threshold"]),
+        "dedup_apply": _parse_qbool(raw.get("dedup_apply"),
+                                    QUALITY_GATE_DEFAULTS["dedup_apply"]),
     }
 
 
@@ -208,6 +214,8 @@ def validate_quality_gate(payload: Any) -> Dict[str, Any]:
         raise ValueError(f"floor_enabled={given['floor_enabled']!r} 非法")
     if "sim_gate_enabled" in given and given["sim_gate_enabled"] != out["sim_gate_enabled"]:
         raise ValueError(f"sim_gate_enabled={given['sim_gate_enabled']!r} 非法")
+    if "dedup_apply" in given and given["dedup_apply"] != out["dedup_apply"]:
+        raise ValueError(f"dedup_apply={given['dedup_apply']!r} 非法")
     if "similarity_threshold" in given:
         raw = given["similarity_threshold"]
         if isinstance(raw, bool) or not isinstance(raw, (int, float, str)) \
