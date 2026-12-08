@@ -742,6 +742,8 @@ def test_写面仍是五十九条业务写端点加四条auth_POST():
         "/api/v1/kb/documents/bulk-approve", "/api/v1/kb/documents/bulk-reject",
         "/api/v1/kb/documents/bulk-delete",
         "/api/v1/settings/core-budget", "/api/v1/settings/tiering",
+        # 写闸质量地板一条（distill_quality_gate_wire）：写 quality_gate 节
+        "/api/v1/settings/quality_gate",
         # AI 配置页：写一节 + 连通检测（probe 是读性质，但要会话）
         "/api/v1/settings/ai/{section_id}",
         "/api/v1/settings/ai/{section_id}/probe",
@@ -800,6 +802,7 @@ def test_业务路由全部挂了require_session():
                  "/api/v1/ops/merge", "/api/v1/ops/forget", "/api/v1/auth/logout",
                  "/api/v1/auth/me",
                  "/api/v1/settings/core-budget", "/api/v1/settings/tiering",
+                 "/api/v1/settings/quality_gate",
                  "/api/v1/tiering/status", "/api/v1/import/template",
                  "/api/v1/ops/bulk", "/api/v1/ops/bulk-export",
                  "/api/v1/auth/change_password",

@@ -81,6 +81,10 @@ from typing import Any, Callable, Deque, Dict, List, NamedTuple, Optional, Tuple
 # 受控元认知标签的判据（`low_confidence` / `context_dependent`）单点在 shared.py ——
 # 与治理保留字（`core` / `core_candidate`）同一处口径表，见那里的两条注释。
 from .shared import sanitize_distill_tags
+# 质量地板的两件口径（本模块 import 常量，禁复制字面量 —— G5 单点闸同款）：
+# suspect 标的字面量 + 纯函数判据本体（junk_verdict 零 LLM 零 IO，_store_fact 写前调）。
+from .junk_filter import junk_verdict
+from .shared import QUALITY_SUSPECT_TAG
 
 # 常驻层治理的**标签口径**从 tiering 单点 import（core.pipeline → core.tiering
 # 单向；tiering 不 import 本模块，没有环）。理由是 G5 那条单点闸：同一个标在两个
@@ -541,8 +545,13 @@ class Pipeline:
             action = verdict.action
             target_key = verdict.target_key
             if action == "ADD":
-                self._do_add(fact)
-                result.adds += 1
+                # 写前相似度闸（换皮重复根闸）：近邻 cosine ≥ 阈值 ⇒ 不新增，
+                # 改走既有调和裁决（UPDATE/NOOP 单点在 _sim_gate_add）。
+                if self._sim_gate_add(fact):
+                    result.noops += 1       # 闸吞掉的 ADD：不落新条，计入 noops
+                else:
+                    self._do_add(fact)
+                    result.adds += 1
             elif action == "UPDATE":
                 self._do_update(fact, target_key)
                 result.updates += 1
@@ -556,6 +565,64 @@ class Pipeline:
                 result.noops += 1
 
         return result
+
+    # ------------------------------------------------------------------
+    # 写前相似度闸（换皮重复根闸）：ADD 落库前，embedding kNN 查近邻
+    # ------------------------------------------------------------------
+
+    def _sim_gate_add(self, fact: Fact) -> bool:
+        """ADD 前的相似度闸：近邻 cosine ≥ 阈值 ⇒ **不新增**，转既有调和裁决。
+
+        返回 True = 闸命中（已转 UPDATE / 已吞成 NOOP，调用方**不要再落库**）；
+        False = 放行（无近邻 / 闸关着 / 无向量面 —— 调用方照常 _do_add）。
+
+        转调和裁决**不新造第二套合并语义**：近邻 key 走 `_seal_with_new`
+        （UPDATE 路径的单点，带链维护 + 常驻否决）。`quality_gate.sim_gate_enabled`
+        关 / 配置读不出 / 无 embedder（SQLite 后端无向量）⇒ 放行并 debug 留痕
+        （地板闸 suspect 标仍在，不算缺陷 —— 任务书明文）。
+        """
+        try:
+            from .junk_filter import load_quality_gate
+            cfg = load_quality_gate()
+        except Exception:               # noqa: BLE001 —— 配置层坏了按关走（不拦写面）
+            return False
+        if not cfg["sim_gate_enabled"]:
+            return False
+        threshold = float(cfg["similarity_threshold"])
+
+        # 近邻查询：有 KNN 用 KNN（余弦距离 → cosine = 1 - d/2）；没有 KNN 面
+        # （embedder 缺失 / 后端无向量）⇒ 放行并留痕。
+        neighbor_key: Optional[str] = None
+        try:
+            vec = self._storage._text_to_vector(fact.content)   # noqa: SLF001
+            if not vec:
+                logger.debug("pipeline: 相似度闸跳过（无向量面）: %r", fact.content[:50])
+                return False
+        except Exception as e:      # noqa: BLE001 —— SQLite 无 _text_to_vector 等
+            logger.debug("pipeline: 相似度闸跳过（后端无向量原语: %s）", type(e).__name__)
+            return False
+        try:
+            knn = self._storage.search_knn(fact.content, tag_filter="",
+                                           include_suspect=False) or []
+        except Exception as e:      # noqa: BLE001 —— 向量路不可用不拦 ADD
+            logger.debug("pipeline: 相似度闸跳过（search_knn 不可用: %s）", type(e).__name__)
+            return False
+        for frag in knn:
+            sim = frag.get("_sim")
+            key = frag.get("_key")
+            if not key or sim is None:
+                continue
+            if float(sim) >= threshold:
+                neighbor_key = key
+                break
+        if not neighbor_key:
+            return False
+        logger.info("pipeline: 相似度闸命中（近邻 key=%s，阈值 %.2f），ADD 转调和裁决: %r",
+                    neighbor_key, threshold, fact.content[:60])
+        # 既有调和裁决入口：同一维度、不能同时为真才 UPDATE；这里是「换皮重复」，
+        # 语义上就是同一条记忆的下一版 ⇒ UPDATE（写新条 + 封旧 + 链维护单点）。
+        self._do_update(fact, neighbor_key)
+        return True
 
     # ------------------------------------------------------------------
     # 提取相
@@ -780,6 +847,11 @@ class Pipeline:
 
         R7 接线：写库前先 scrub_secrets（凭据打码源头闸门）；返回值用
         scrub 后的正文算 key（否则算出来的 key 与库里那条对不上）。
+
+        质量地板接线：junk_verdict 命中 ⇒ **照常写入**（不丢、不删），tags 追加
+        `tier:quality-suspect`（判据单点在 shared.QUALITY_SUSPECT_TAG；检索面
+        apply_v2_filters 据此默认隐身）。配置开关 `quality_gate.floor_enabled`
+        （mtime 热读，判不出按开走 —— 地板关了才放行，读不懂的配置当开是安全方向）。
         """
         from .ingest_gate import scrub_secrets
         try:
@@ -788,10 +860,17 @@ class Pipeline:
         except Exception as e:
             logger.debug("pipeline: scrub_secrets failed: %s; storing raw", e)
             content = fact.content
+        tags = self._tags_for(fact)
+        if self._junk_floor_open():
+            is_junk, _reason = junk_verdict(content)
+            if is_junk:
+                tags = f"{tags},{QUALITY_SUSPECT_TAG}"
+                logger.info("pipeline: 质量地板命中（%s），照常入库打 suspect 标: %r",
+                            _reason, content[:60])
         try:
             self._storage.store(
                 text=content,
-                tags=self._tags_for(fact),
+                tags=tags,
                 category="fact_v2",
                 source="pipeline_v2",
                 fragment_type="memory",
@@ -800,6 +879,19 @@ class Pipeline:
             logger.warning("pipeline: store failed for fact %r: %s", fact.content[:60], e)
             return None
         return self._key_for_content(content)
+
+    @staticmethod
+    def _junk_floor_open() -> bool:
+        """`quality_gate.floor_enabled` 是否开着（mtime 热读；读不出按开走）。
+
+        **读不懂 = 开**：地板关着才放行 —— 把解析失败的配置猜成「关」会让坏句
+        悄悄入库且不带 suspect 标，那是漏放（宁可多打一个标）。"""
+        try:
+            from .junk_filter import load_quality_gate
+            return bool(load_quality_gate()["floor_enabled"])
+        except Exception as e:      # noqa: BLE001 —— 配置层坏了不拦写面
+            logger.debug("pipeline: quality_gate 配置读不出（按开走）: %s", e)
+            return True
 
     def _do_add(self, fact: Fact) -> None:
         """ADD：直接写新碎片（category=fact_v2 让消费侧可识别）。"""

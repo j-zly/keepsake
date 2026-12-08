@@ -623,6 +623,26 @@ def tag_match_sql(col: str, tags: List[str], placeholder: str,
     return sql, [f",{t}," for t in tags]
 
 
+def tag_not_match_sql(col: str, tags: List[str], placeholder: str,
+                      pos_fn: str = "instr") -> Tuple[str, List[str]]:
+    """「tags 里**不含**其中任一标签」的 SQL 片段 + 参数（多标签是**交集/AND NOT**）。
+
+    `tag_match_sql` 的否定镜像：hay 的归一、占位符与 `pos_fn` 约定逐字同源
+    （两处各写一份必然漂移 —— 漂了的表现是「一边排了一边没排」⇒ 两库召回面
+    不一致）。判空 tags ⇒ 空串（调用方一段条件都不拼，与 tag_match_sql 同款）。
+    用途：质量地板闸的「suspect 件默认不进检索面」谓词（`_search_filter_sql`）。
+    """
+    if not tags:
+        return "", []
+    hay = _TAG_COL_NORM.format(col=col)
+    sql = "(" + " AND ".join([f"{pos_fn}({hay}, {placeholder}) = 0"] * len(tags)) + ")"
+    return sql, [f",{t}," for t in tags]
+
+
+# `_tag_not_match_sql` 的旧短名（两后端 import 用它；同一对象，不是第二份实现）
+_tag_not_match_sql = tag_not_match_sql
+
+
 def tags_match_exact(tags: Any, wanted: Iterable[str]) -> bool:
     """「tags 里含其中任一标签」的**行级**判据（`tag_match_sql` 的 Python 镜像）。
 
@@ -1081,6 +1101,27 @@ def tiebreak_by_key(
 #: stale 标签族（人工墓碑化/作废声明的统一词表；前缀匹配 superseded-by-* 形态）。
 _STALE_TAG_PREFIXES = ("superseded", "stale-key", "stale-copy", "deprecated")
 
+#: 疑似件标签（质量地板命中 ⇒ 照常落库但检索默认隐身）。
+#: **判据单点在这里**：打标侧（buses.distill / core.pipeline 的写面）与剔除侧
+#: （apply_v2_filters 的 suspect 闸）都引用本常量，字面量分头写一遍迟早漂一份，
+#: 漂了的表现是「标打了闸不认」⇒ suspect 件照常召回。它已受
+#: `RESERVED_TAG_PREFIXES` 的 `tier:` 前缀拦截（提炼产物打不出它，只有写闸
+#: 服务端能打）—— 本常量只是把「哪个 tier: 标是质量闸的」钉成一份口径。
+QUALITY_SUSPECT_TAG = "tier:quality-suspect"
+
+
+def has_quality_suspect_tag(tags: Any) -> bool:
+    """tags 里是否带 `tier:quality-suspect`（**逗号边界的完整标签相等**）。
+
+    判据口径与 `tag_match_sql` / `_has_tag` 一致：`tier:quality-suspect-x`
+    这类长尾**不误命中**。非串 / 空 ⇒ False（不误杀无标签行）。"""
+    if not isinstance(tags, str) or not tags:
+        return False
+    for tok in tags.split(","):
+        if tok.strip() == QUALITY_SUSPECT_TAG:
+            return True
+    return False
+
 
 def is_stale_flagged(tags: Any) -> bool:
     """tags 串里是否声明了作废（stale 标签族 ⇒ True）。
@@ -1100,8 +1141,16 @@ def is_stale_flagged(tags: Any) -> bool:
     return False
 
 
-def apply_v2_filters(storage: Any, fragments: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """v2 后置过滤：剔除 consumed + superseded；可选 min_score 地板。
+def apply_v2_filters(storage: Any, fragments: List[Dict[str, Any]], *,
+                     include_suspect: Optional[bool] = None) -> List[Dict[str, Any]]:
+    """v2 后置过滤：剔除 consumed + superseded + suspect；可选 min_score 地板。
+
+    `include_suspect`：质量疑似件的显式放行开关。**None（缺省）= 看
+    `storage.include_suspect` 属性**（缺 False —— 检索面默认剔除）；显式传
+    True/False 时以实参为准（调用方意志优先，与 `screen` 参数同一套纪律）。
+    两个后端的 `search(include_suspect=…)` 都把实参透传到这里：SQL 谓词闸与
+    本闸必须**同时**放行才真的可见 —— 只开 SQL 闸会被本闸再剔一遍，两道各开
+    一半等于没开。
 
     设计点：
       1. fragment_type == "consumed" 由 search_bm25 直接 skip；这里再兜一次（防止
@@ -1246,6 +1295,41 @@ def apply_v2_filters(storage: Any, fragments: List[Dict[str, Any]]) -> List[Dict
     n_excluded = len(after_super) - len(final)
     if n_excluded:
         logger.info("storage: stale 标签闸剔除 %d 条作废副本（ks_stale_gate）", n_excluded)
+
+    # 质量地板闸：疑似件（char_stacking / seg_repeat / babble 命中）**进了库但
+    # 默认不进检索面**（进库 ≠ 可用；不删行 —— 不可静默删除铁律）。
+    # 判据单点 has_quality_suspect_tag（写面打标与这里同一份常量）；stale 闸
+    # 同款「_fetch_tags 取真值兜底 + 行内第二保险」的两层读法，钩子缺失 /
+    # 抛错 ⇒ 只按行内 tags 判（fail-open 不误杀）。显式放行走
+    # `include_suspect=True`（挂在 storage 上，默认 False；维护面 / 审核页要
+    # 看 suspect 件时由调用方打开）。
+    fetcher_suspect = getattr(storage, "_fetch_tags", None)
+    suspect_tags_map: Dict[str, str] = {}
+    if all_keys and callable(fetcher_suspect):
+        try:
+            got_s = fetcher_suspect(all_keys)
+            if isinstance(got_s, dict):
+                suspect_tags_map = got_s
+        except Exception as e:      # noqa: BLE001 —— 兜底读失败=本轮按行内判
+            logger.debug("storage_shared: _fetch_tags 批量读失败（suspect 闸退行内判据）: %s", e)
+    include_suspect = (bool(getattr(storage, "include_suspect", False))
+                       if include_suspect is None else bool(include_suspect))
+    if not include_suspect:
+        gated: List[Dict[str, Any]] = []
+        for f in final:
+            k = f.get("_key")
+            real = suspect_tags_map.get(k) if k else None
+            tags_for_gate = real if real is not None else f.get("tags")
+            if has_quality_suspect_tag(tags_for_gate):
+                continue
+            if k and has_quality_suspect_tag(f.get("tags")):   # 行内第二保险
+                continue
+            gated.append(f)
+        n_suspect = len(final) - len(gated)
+        if n_suspect:
+            logger.info("storage: 质量地板闸剔除 %d 条疑似件（tier:quality-suspect）",
+                        n_suspect)
+        final = gated
 
     return final
 

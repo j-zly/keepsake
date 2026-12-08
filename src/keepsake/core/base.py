@@ -391,6 +391,7 @@ class StorageBase(ABC):
         visible_agents: Optional[Iterable[str]] = None,
         since: str = "",
         until: str = "",
+        include_suspect: bool = False,
     ) -> List[Dict[str, Any]]:
         """统一检索入口（BM25 + KNN 融合 + v2 后置过滤）。
 
@@ -400,7 +401,11 @@ class StorageBase(ABC):
         语义 `created >= since AND created < until`（闭开区间，两端均可单独给）。
         值格式 `YYYY-MM-DD` 或 `YYYY-MM-DD HH:MM:SS`（`created` 列同形态 ⇒
         字典序比较即时序）；非法格式显式抛 ValueError（fail-closed，不静默忽略）。
-        空串/None = 无约束 ⇒ 不传时生成的 SQL 与基线逐字一致。"""
+        空串/None = 无约束 ⇒ 不传时生成的 SQL 与基线逐字一致。
+
+        `include_suspect=True`：**显式放行**质量地板疑似件（`tier:quality-suspect`）。
+        缺省 False = 默认剔除（进库 ≠ 可用）；维护面 / 审核页要看疑似件时由调用方
+        显式打开。"""
 
     @abstractmethod
     def search_bm25(
@@ -412,6 +417,7 @@ class StorageBase(ABC):
         visible_agents: Optional[Iterable[str]] = None,
         since: str = "",
         until: str = "",
+        include_suspect: bool = False,
     ) -> List[Dict[str, Any]]:
         """BM25 全文搜索（since/until 见 `search`，2 ks_read_temporal）."""
 
@@ -425,6 +431,7 @@ class StorageBase(ABC):
         visible_agents: Optional[Iterable[str]] = None,
         since: str = "",
         until: str = "",
+        include_suspect: bool = False,
     ) -> List[Dict[str, Any]]:
         """KNN 向量搜索（since/until 见 `search`，2 ks_read_temporal）."""
 

@@ -85,15 +85,36 @@ def test_无token_401(client):
 
 # ---------------------------------------------------------------- 计数
 
-def test_三个字段齐全_且为整数(client):
-    """返回体必须有 promote_candidates / demote_candidates / kb_pending 三个整数。
-    徽标 + 看板卡都靠这三个键，少一个就崩。"""
+def test_字段齐全_且为整数(client):
+    """返回体必须有 promote_candidates / demote_candidates / kb_pending / quality_suspect
+    四个整数（quality_suspect = 质量地板疑似件计数，distill_quality_gate_wire 加的段）。
+    徽标 + 看板卡都靠这些键，少一个就崩。"""
     r = client.get("/api/v1/review/counts", headers=AUTH)
     assert r.status_code == 200, r.text
     body = r.json()
-    assert set(body.keys()) == {"promote_candidates", "demote_candidates", "kb_pending"}
-    for k in ("promote_candidates", "demote_candidates", "kb_pending"):
+    assert set(body.keys()) == {"promote_candidates", "demote_candidates",
+                                "quality_suspect", "kb_pending"}
+    for k in ("promote_candidates", "demote_candidates", "quality_suspect", "kb_pending"):
         assert isinstance(body[k], int), (k, type(body[k]))
+
+
+def test_suspect计数_全库口径(client, storage):
+    """quality_suspect = `tier:quality-suspect` 标签的全库条数，与 list_by_tag 同源
+    （判据单点 storage_shared.QUALITY_SUSPECT_TAG）。"""
+    from keepsake.core.shared import QUALITY_SUSPECT_TAG
+
+    assert storage.write_fragments_batch([
+        {"key": "memory:frag:s1", "content": "疑似件甲",
+         "tags": f"auto-distill,fact,{QUALITY_SUSPECT_TAG}",
+         "created": "2026-01-01T00:00:00+00:00"},
+        {"key": "memory:frag:s2", "content": "疑似件乙",
+         "tags": QUALITY_SUSPECT_TAG,
+         "created": "2026-01-01T00:00:00+00:00"},
+    ]) == 2
+    r = client.get("/api/v1/review/counts", headers=AUTH)
+    body = r.json()
+    assert body["quality_suspect"] == sum(
+        1 for _ in storage.list_by_tag(QUALITY_SUSPECT_TAG)) == 2
 
 
 def test_promote_demote_全库口径(client, storage):
@@ -162,7 +183,8 @@ def test_空库三个数都为零(client):
     client.app.dependency_overrides[get_storage] = lambda: empty_storage
     r = client.get("/api/v1/review/counts", headers=AUTH)
     assert r.status_code == 200
-    assert r.json() == {"promote_candidates": 0, "demote_candidates": 0, "kb_pending": 0}
+    assert r.json() == {"promote_candidates": 0, "demote_candidates": 0,
+                        "quality_suspect": 0, "kb_pending": 0}
 
 
 # ---------------------------------------------------------------- 接口契约

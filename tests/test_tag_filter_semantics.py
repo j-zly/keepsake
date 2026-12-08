@@ -75,12 +75,17 @@ def test_filter_sql_uses_comma_boundaries_not_pipes():
     # 标签占位符数 = 2（与多 tag 数量一致）；valid_until 那枚是时间戳，跳过它比对
     assert params_pg[:2] == [",a,", ",c,"], params_pg
     # 多 tag 是 OR（并集），不是拼成 ",a,c," 这种相邻子串
-    assert sql_pg.count("%s") == 3 and " OR " in sql_pg, sql_pg
+    # （2026-12 distill_quality_gate_wire 起 suspect 排除谓词再加一枚占位符 ⇒ 共 4 枚）
+    assert sql_pg.count("%s") == 4 and " OR " in sql_pg, sql_pg
+    # 质量地板排除谓词同源：逗号针脚的 tier:quality-suspect（判据单点 shared 常量）
+    from keepsake.core.shared import QUALITY_SUSPECT_TAG
+    assert f",{QUALITY_SUSPECT_TAG}," in params_pg, params_pg
 
     sql_lite, params_lite = _S._search_filter_sql(_bare(_S), "a,c", "", True)
     assert "|tags" not in sql_lite and "'|'" not in sql_lite, sql_lite
     assert params_lite[:2] == [",a,", ",c,"], params_lite
-    assert sql_lite.count("?") == 3 and " OR " in sql_lite, sql_lite
+    assert sql_lite.count("?") == 4 and " OR " in sql_lite, sql_lite
+    assert f",{QUALITY_SUSPECT_TAG}," in params_lite, params_lite
 
 
 def test_clean_tag_still_scrubs_separators():

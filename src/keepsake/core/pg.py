@@ -134,6 +134,8 @@ from .shared import (          # 与 Redis 共用的检索后处理（同一批�
     stem_synonym_map,
     TRGM_FALLBACK_SCORE,
     tag_match_sql,
+    tag_not_match_sql as _tag_not_match_sql,
+    QUALITY_SUSPECT_TAG,
     visibility_filter_sql,
     UNATTRIBUTED_AGENT,
     # 语料维护的纯计算（与 SQLite 侧同一批函数对象，见 storage_shared 的说明）
@@ -1841,6 +1843,7 @@ class PgStorage(StorageBase):
         visible_agents: Optional[Iterable[str]] = None,
         since: str = "",
         until: str = "",
+        include_suspect: bool = False,
     ) -> tuple:
         """检索 WHERE 片段（标签 + agent 隔离），语义逐条对齐 Redis 侧。
 
@@ -1869,7 +1872,12 @@ class PgStorage(StorageBase):
 
         非 primary 的**可见性**片段不由本文件自己拼 —— 口径单点挪到
         `storage_shared.visibility_filter_sql`（core 与
-        普通条目同一把尺子：按归属判；无归属的老 core 条目仍可见）。"""
+        普通条目同一把尺子：按归属判；无归属的老 core 条目仍可见）。
+
+        `include_suspect=True`：**显式放行**质量疑似件（`tier:quality-suspect`）。
+        缺省 False ⇒ WHERE 追加「tags 不含 suspect 标」的谓词（与 SQLite 侧同一份
+        片段源：`storage_shared.tag_not_match_sql`，只差占位符/pos_fn 两个方言参数）。
+        """
         clauses: List[str] = []
         params: List[Any] = []
 
@@ -1914,6 +1922,14 @@ class PgStorage(StorageBase):
             clauses.append(CHAIN_HEAD_SQL)
         # 谓词片段与 Redis 侧判据同源（storage_shared.content_len_clause）。
         clauses.append(content_len_clause(self._max_content_len))
+        # 质量地板闸：suspect 件默认不进检索面（判据单点 storage_shared 的
+        # QUALITY_SUSPECT_TAG；否定判据片段与 SQLite 侧同一份函数对象）。
+        # 显式 include_suspect=True 放行。
+        if not include_suspect:
+            neg_sql, neg_args = _tag_not_match_sql("tags", [QUALITY_SUSPECT_TAG],
+                                                   "%s", pos_fn="strpos")
+            clauses.append(neg_sql)
+            params.extend(neg_args)
         # ISO-8601 UTC ⇒ 字典序比较即时序（与上面 valid_until 的字符串比较同款）。
 #  空串不拼条件、不加参数 ⇒ 缺省 WHERE 与基线逐字节一致。
         since_n, until_n = (normalize_time_bound(since), normalize_time_bound(until))
@@ -2015,12 +2031,14 @@ class PgStorage(StorageBase):
         visible_agents: Optional[Iterable[str]] = None,
         since: str = "",
         until: str = "",
+        include_suspect: bool = False,
     ) -> List[Dict[str, Any]]:
         """BM25 全文搜索（对外入口：内部薄候选 + 一次取回正文，形状逐字不变）。
 
         语义与格式见 `base.StorageBase.search`；空串 = 无约束（基线行为）。"""
         results = self._hydrate_thin(self._bm25_thin(query, tag_filter, agent_id, is_primary,
-                                                     visible_agents, since, until))
+                                                     visible_agents, since, until,
+                                                     include_suspect=include_suspect))
         self._fire_hits(results)        # 侧写打点：命中 keys，后台 + fail-open
         return results
 
@@ -2033,6 +2051,7 @@ class PgStorage(StorageBase):
         visible_agents: Optional[Iterable[str]] = None,
         since: str = "",
         until: str = "",
+        include_suspect: bool = False,
     ) -> List[Dict[str, Any]]:
         """BM25 全文搜索（jieba 分词 → tsquery 召回 → **Python 侧真 BM25 打分**）。
 
@@ -2078,7 +2097,8 @@ class PgStorage(StorageBase):
         # 都拿小写词元比对（不清就查不到 tf，BM25 会整批算成 0）。
         lexemes = [t.lower() for t in terms]
         where_sql, params = self._search_filter_sql(tag_filter, agent_id, is_primary,
-                                                     visible_agents, since, until)
+                                                     visible_agents, since, until,
+                                                     include_suspect=include_suspect)
 
         # 2. 召回 + 取打分素材。一条 SQL 同时拿：
         #    doclen = 该文档全部词元数（= 入库 jieba 分词后的词数，与分词口径一致）
@@ -2342,12 +2362,14 @@ class PgStorage(StorageBase):
         visible_agents: Optional[Iterable[str]] = None,
         since: str = "",
         until: str = "",
+        include_suspect: bool = False,
     ) -> List[Dict[str, Any]]:
         """KNN 向量搜索（对外入口：内部薄候选 + 一次取回正文）。
 
         语义与格式见 `base.StorageBase.search`；空串 = 无约束（基线行为）。"""
         return self._hydrate_thin(self._knn_thin(query, tag_filter, agent_id, is_primary,
-                                                  visible_agents, since, until))
+                                                  visible_agents, since, until,
+                                                  include_suspect=include_suspect))
 
     def _knn_thin(
         self,
@@ -2358,6 +2380,7 @@ class PgStorage(StorageBase):
         visible_agents: Optional[Iterable[str]] = None,
         since: str = "",
         until: str = "",
+        include_suspect: bool = False,
     ) -> List[Dict[str, Any]]:
         """KNN 向量搜索（HNSW + 余弦距离），经共用的时间衰减重排后返回。
 
@@ -2384,7 +2407,8 @@ class PgStorage(StorageBase):
             return []
 
         where_sql, params = self._search_filter_sql(tag_filter, agent_id, is_primary,
-                                                     visible_agents, since, until)
+                                                     visible_agents, since, until,
+                                                     include_suspect=include_suspect)
         lit = self._vector_literal(vec)
 #  **内层子查询不带任何过滤**，「活记忆」过滤放在外层 WHERE：
         #   带过滤时规划器把过滤后的行数估成 rows=1218/3655，HNSW 索引路径的
@@ -2448,6 +2472,7 @@ class PgStorage(StorageBase):
         visible_agents: Optional[Iterable[str]] = None,
         since: str = "",
         until: str = "",
+        include_suspect: bool = False,
     ) -> List[Dict[str, Any]]:
         """统一检索入口（与 RedisStorage.search 同构）。
 
@@ -2481,19 +2506,23 @@ class PgStorage(StorageBase):
         if not self._has_embedder():
             bm25_results = self._bm25_thin(query, tag_filter, effective_agent_id,
                                             effective_is_primary, visible_agents,
-                                            since, until)
-            final = self._hydrate_thin(self._apply_v2_filters(bm25_results))
+                                            since, until,
+                                            include_suspect=include_suspect)
+            final = self._hydrate_thin(
+                self._apply_v2_filters(bm25_results, include_suspect=include_suspect))
             self._fire_hits(final)     # 侧写打点：命中 keys，后台 + fail-open
             return final
 
         knn_results, bm25_results = self._search_parallel(
             query, tag_filter, effective_agent_id, effective_is_primary, visible_agents,
-            since, until)
+            since, until, include_suspect=include_suspect)
         if knn_results:
             fused = self._rrf_fuse(bm25_results, knn_results)
-            final = self._hydrate_thin(self._apply_v2_filters(self._tiebreak(fused)))
+            final = self._hydrate_thin(self._apply_v2_filters(
+                self._tiebreak(fused), include_suspect=include_suspect))
         else:
-            final = self._hydrate_thin(self._apply_v2_filters(bm25_results))
+            final = self._hydrate_thin(self._apply_v2_filters(
+                bm25_results, include_suspect=include_suspect))
         self._fire_hits(final)
         return final
 
@@ -2506,6 +2535,7 @@ class PgStorage(StorageBase):
         visible_agents: Optional[Iterable[str]] = None,
         since: str = "",
         until: str = "",
+        include_suspect: bool = False,
     ) -> tuple:
         """BM25 与 KNN 两路并行跑，返回 `(knn_results, bm25_results)`。
 
@@ -2521,9 +2551,9 @@ class PgStorage(StorageBase):
         # KNN 先投：它要先做查询向量的 embedder HTTP 调用（最慢的一段），
         # 先投进去让 BM25 的 SQL 与它重叠，而不是排在它后面等。
         f_knn = pool.submit(self._knn_thin, query, tag_filter, agent_id, is_primary,
-                            visible_agents, since, until)
+                            visible_agents, since, until, include_suspect)
         f_bm25 = pool.submit(self._bm25_thin, query, tag_filter, agent_id, is_primary,
-                             visible_agents, since, until)
+                             visible_agents, since, until, include_suspect)
         # 取 BM25 的结果先（它通常更短），但两路都已 in-flight，取哪个不影响并行度
         bm25_results = f_bm25.result()
         knn_results = f_knn.result()

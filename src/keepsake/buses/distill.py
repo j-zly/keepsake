@@ -178,9 +178,22 @@ def store_items(items: List[Dict[str, Any]], *, dry_run: bool = False) -> int:
     标签口径与原脚本一致：``auto-distill,<category>`` + LLM 自带的标签；
      LLM 自造的**治理保留标签**（core / shared / agent:*）一律剥除
     （判据单点在 ``keepsake.core.shared.sanitize_reserved_tags``）——
-    自动提炼无权声明常驻 / 共享 / 代理归属。"""
+    自动提炼无权声明常驻 / 共享 / 代理归属。
+
+    质量地板接线：``junk_verdict`` 命中 ⇒ **照常写入**（不丢、不删），tags 追加
+    `tier:quality-suspect`（判据单点在 ``keepsake.core.shared.QUALITY_SUSPECT_TAG``；
+    检索面默认剔除，见 ``shared.apply_v2_filters``）。配置开关
+    `quality_gate.floor_enabled`（mtime 热读，读不出按开走 —— 安全方向）。
+    预演（dry_run）同样标注，观察期看得见「本轮会有几条疑似件」。"""
     from keepsake.core.factory import load_config, storage_from_config
-    from keepsake.core.shared import sanitize_reserved_tags
+    from keepsake.core.junk_filter import junk_verdict, load_quality_gate
+    from keepsake.core.shared import QUALITY_SUSPECT_TAG, sanitize_reserved_tags
+
+    # 配置只读一次（本轮共享）：floor_enabled 读不出按开走（漏放比误标危险）。
+    try:
+        floor_on = bool(load_quality_gate()["floor_enabled"])
+    except Exception:          # noqa: BLE001 —— 配置层坏了不拦写面（同安全方向）
+        floor_on = True
 
     storage = storage_from_config(config=load_config())
     saved = 0
@@ -193,8 +206,20 @@ def store_items(items: List[Dict[str, Any]], *, dry_run: bool = False) -> int:
                 logger.info("distill: 剥除 LLM 自造保留标签: %r", tag)
             if llm_tags:
                 tags += "," + llm_tags
+            if floor_on:
+                is_junk, _reason = junk_verdict(it.get("content"))
+                if is_junk:
+                    tags = f"{tags},{QUALITY_SUSPECT_TAG}"
+                    logger.info("distill: 质量地板命中（%s），照常入库打 suspect 标: %r",
+                                _reason, str(it.get("content", ""))[:60])
             if dry_run:
                 logger.info("distill: [DRY] [%s] %s", cat, it["content"])
+                continue
+            # 写前相似度闸（换皮重复根闸）：近邻 cosine ≥ 阈值 ⇒ 不新增。
+            # 命中即跳过这条（对提炼产物，NOOP = 直接丢 —— LLM 自报的重复条
+            # 没有实体要留；与 pipeline 的 ADD 转调和裁决不同，这里没有封边
+            # 语义可走，静默跳过 + 一行日志是既有 idempotency 的同款口径）。
+            if _sim_gate_hit(storage, str(it.get("content") or "")):
                 continue
             if storage.store(text=it["content"], tags=tags, category=cat,
                              source="auto-distill", fragment_type=cat):
@@ -205,6 +230,34 @@ def store_items(items: List[Dict[str, Any]], *, dry_run: bool = False) -> int:
         except Exception:     # noqa: BLE001 —— 关不掉的私有资源不牵连班车结论
             pass
     return saved
+
+
+def _sim_gate_hit(storage: Any, text: str) -> bool:
+    """蒸馏 ADD 前的相似度闸（近邻 cosine ≥ `quality_gate.similarity_threshold`）。
+
+    闸关 / 配置读不出 / 后端无向量面（SQLite 无 `search_knn`，无 embedding 列）
+    ⇒ False（放行；地板闸 suspect 标仍生效）。日志 debug 留痕，不刷 warning ——
+    「无向量就跳过」是任务书明文允许的降级，不是故障。"""
+    from keepsake.core.junk_filter import load_quality_gate
+    try:
+        cfg = load_quality_gate()
+    except Exception:            # noqa: BLE001 —— 配置层坏了按关走（不拦写面）
+        return False
+    if not cfg["sim_gate_enabled"] or not text:
+        return False
+    threshold = float(cfg["similarity_threshold"])
+    try:
+        knn = storage.search_knn(text, tag_filter="") or []
+    except Exception as e:       # noqa: BLE001 —— 无向量路（SQLite）⇒ 放行
+        logger.debug("distill: 相似度闸跳过（search_knn 不可用: %s）", type(e).__name__)
+        return False
+    for frag in knn:
+        sim = frag.get("_sim")
+        if sim is not None and float(sim) >= threshold:
+            logger.info("distill: 相似度闸命中（近邻 key=%s，阈值 %.2f），不新增: %r",
+                        frag.get("_key"), threshold, text[:60])
+            return True
+    return False
 
 
 # --------------------------------------------------------------------------

@@ -158,6 +158,8 @@ from .shared import (
     synonym_words,
     stamp_owner_tag,
     tag_match_sql,
+    tag_not_match_sql as _tag_not_match_sql,
+    QUALITY_SUSPECT_TAG,
     visibility_filter_sql,
     query_lexemes,
     tiebreak_by_key,
@@ -2134,6 +2136,7 @@ class SqliteStorage(StorageBase):
         visible_agents: Optional[Iterable[str]] = None,
         since: str = "",
         until: str = "",
+        include_suspect: bool = False,
     ) -> Tuple[str, List[Any]]:
         """检索 WHERE 片段（标签 + agent 隔离 + 活记忆），语义逐条对齐 PG/Redis。
 
@@ -2158,7 +2161,13 @@ class SqliteStorage(StorageBase):
         与可见性过滤是 AND 交集（先可见性、后时间窗，拼进同一份 WHERE）。
 
         自己拼 —— 口径单点挪到 `storage_shared.visibility_filter_sql`（core 与
-        普通条目同一把尺子：按归属判；无归属的老 core 条目仍可见）。"""
+        普通条目同一把尺子：按归属判；无归属的老 core 条目仍可见）。
+
+        `include_suspect=True`：**显式放行**质量疑似件（`tier:quality-suspect`）。
+        缺省 False ⇒ WHERE 追加「tags 不含 suspect 标」的谓词（与 stale/链头/
+        长度谓词同一条拼接路：判据单点 `storage_shared.content_len_clause`/
+        `tag_match_sql` 同款逗号边界；缺省不传时 SQL 与基线**不逐字一致**——
+        多一段排除，检索面行为变化就是本单的目的）。"""
         clauses: List[str] = []
         params: List[Any] = []
         effective_agent_id = agent_id if agent_id else self._agent_id
@@ -2198,6 +2207,13 @@ class SqliteStorage(StorageBase):
         clauses.append(CHAIN_HEAD_SQL)
         # 谓词片段与 PG 侧同源（storage_shared.content_len_clause）。
         clauses.append(content_len_clause(self._max_content_len))
+        # 质量地板闸：suspect 件默认不进检索面（判据单点 storage_shared 的
+        # QUALITY_SUSPECT_TAG；「逗号边界完整标签相等」由 tag_match_sql 保证，
+        # `tier:quality-suspect-x` 长尾不误命中）。显式 include_suspect=True 放行。
+        if not include_suspect:
+            neg_sql, neg_args = _tag_not_match_sql("tags", [QUALITY_SUSPECT_TAG], "?")
+            clauses.append(neg_sql)
+            params.extend(neg_args)
         # ISO-8601 UTC ⇒ 字典序比较即时序（与上面 valid_until 的字符串比较同款）。
 #  空串不拼条件、不加参数 ⇒ 缺省 WHERE 与基线逐字节一致。
         since_n, until_n = (normalize_time_bound(since), normalize_time_bound(until))
@@ -2327,7 +2343,8 @@ class SqliteStorage(StorageBase):
     def search(self, query: str, tag_filter: str = "", agent_id: str = "",
                is_primary: Optional[bool] = None,
                visible_agents: Optional[Iterable[str]] = None,
-               since: str = "", until: str = "") -> List[Dict[str, Any]]:
+               since: str = "", until: str = "",
+               include_suspect: bool = False) -> List[Dict[str, Any]]:
         """统一检索入口（与 `RedisStorage.search` / `PgStorage.search` 同构）。
 
           1. BM25 全文（jieba + FTS5 + 内建 bm25）
@@ -2349,7 +2366,7 @@ class SqliteStorage(StorageBase):
 
         bm25_results = self.search_bm25(query, tag_filter, effective_agent_id,
                                         effective_is_primary, visible_agents,
-                                        since, until)
+                                        since, until, include_suspect=include_suspect)
         try:
             knn_results = self.search_knn(query, tag_filter, effective_agent_id,
                                           effective_is_primary, visible_agents)
@@ -2359,9 +2376,9 @@ class SqliteStorage(StorageBase):
             knn_results = []
         if knn_results:
             fused = self._tiebreak(self._rrf_fuse(bm25_results, knn_results))
-            final = self._apply_v2_filters(fused)
+            final = self._apply_v2_filters(fused, include_suspect=include_suspect)
         else:
-            final = self._apply_v2_filters(bm25_results)
+            final = self._apply_v2_filters(bm25_results, include_suspect=include_suspect)
         self._fire_hits(final)      # 侧写打点：命中 keys，后台 + fail-open
         return final
 
@@ -2408,7 +2425,8 @@ class SqliteStorage(StorageBase):
     def search_bm25(self, query: str, tag_filter: str = "", agent_id: str = "",
                     is_primary: Optional[bool] = None,
                     visible_agents: Optional[Iterable[str]] = None,
-                    since: str = "", until: str = "") -> List[Dict[str, Any]]:
+                    since: str = "", until: str = "",
+                    include_suspect: bool = False) -> List[Dict[str, Any]]:
         """BM25 全文搜索（jieba 切词 → FTS5 MATCH 召回 → **PG 的同一个 BM25 公式**
         在 Python 侧打分 → 共用 `rerank_with_decay` 重排 → 取 `final_limit` 条）。
 
@@ -2440,7 +2458,8 @@ class SqliteStorage(StorageBase):
             return []
 
         where_sql, params = self._search_filter_sql(tag_filter, agent_id, is_primary,
-                                                     visible_agents, since, until)
+                                                     visible_agents, since, until,
+                                                     include_suspect=include_suspect)
         expr = _fts_match_expr(terms)
         try:
             with self._lock:
@@ -2650,7 +2669,8 @@ class SqliteStorage(StorageBase):
     def search_knn(self, query: str, tag_filter: str = "", agent_id: str = "",
                    is_primary: Optional[bool] = None,
                    visible_agents: Optional[Iterable[str]] = None,
-                   since: str = "", until: str = "") -> List[Dict[str, Any]]:
+                   since: str = "", until: str = "",
+                   include_suspect: bool = False) -> List[Dict[str, Any]]:
         """向量检索 —— 需要 `sqlite-vec` 扩展（可选懒加载），未实现。
 
          **绝不静默返回空列表**：向量路不可用时唯一正确的形态是抛错，

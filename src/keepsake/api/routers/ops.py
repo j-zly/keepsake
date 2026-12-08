@@ -174,6 +174,18 @@ class TieringBody(BaseModel):
     confirm: str = ""
 
 
+class QualityGateBody(BaseModel):
+    """`{"quality_gate": {...}, "confirm": true}` —— 设置写闸质量地板 / 相似度闸。
+
+    body 装的是 `quality_gate` **整节**（与 config.json 里的形状逐字相同，
+    与 TieringBody 同一纪律）。校验单点在
+    `keepsake.core.junk_filter.validate_quality_gate`（与班车读配置用的是同一份
+    schema，与 set_tiering → validate_tiering 同款分工）。"""
+
+    quality_gate: Dict[str, Any] = Field(default_factory=dict)
+    confirm: bool = False
+
+
 # --------------------------------------------------------------------------
 # 拒绝 / 确认的公共闸门
 # --------------------------------------------------------------------------
@@ -1064,6 +1076,68 @@ def set_tiering(body: TieringBody) -> Dict[str, Any]:
                  reason=f"enabled={current} -> {clean['enabled']}; backup={backup}")
     return {"ok": True, "action": action, "enabled": clean["enabled"],
             "tiering": clean, "backup": backup}
+
+
+# --------------------------------------------------------------------------
+# 写闸质量地板（quality_gate 节）：只读快照 + 设置开关/阈值
+# --------------------------------------------------------------------------
+
+@router.get("/api/v1/settings/quality_gate", dependencies=[Depends(require_session)])
+def get_quality_gate() -> Dict[str, Any]:
+    """当前生效的 `quality_gate` 节（**只读端点**：不挂 write_guard，零写）。
+
+    走 `keepsake.core.junk_filter.resolve_quality_gate` —— 与写面两个闸
+    （pipeline / buses.distill 的 floor 闸 + sim 闸）**同一个解析函数**：
+    页面显示的开关与阈值必须和真正在跑的同源，两处各解析一遍迟早漂。
+    只读端点绝不因为配置坏了就 500（按缺省回，页面照常显示）。"""
+    from keepsake.core.junk_filter import resolve_quality_gate
+
+    cfg = resolve_quality_gate(_read_config_quiet())
+    return {"ok": True, "quality_gate": cfg,
+            "path": str(config.keepsake_config_file())}
+
+
+@router.put("/api/v1/settings/quality_gate",
+            dependencies=[Depends(require_session), Depends(write_guard)])
+def set_quality_gate(body: QualityGateBody) -> Dict[str, Any]:
+    """设置写闸质量地板（写 config.json 的 `quality_gate` 一节）。
+
+    与 `set_tiering` **同一套纪律**：只动这一节、其余键与键序不变；写前整份
+    备份进审计备份目录，写不成功 ⇒ 一条都不写；必须打 `write_guard`。
+    **confirm 必须为 `true`**（这个开关决定坏句进不进库、换皮重复拦不拦，
+    回退影响每一轮写面 —— 防手滑闸不许省）。
+
+    非法值 **400**（不回落）：控制台提交是机器输入，半截值绝不许落盘（判据
+    与缺省表在 `keepsake.core.junk_filter.validate_quality_gate`）。写完
+    **主动失效**读取侧缓存（`invalidate_quality_gate_cache`）—— 同尺寸改值
+    时 (mtime_ns, size) 指纹可能一字不变，靠它兜底（与 forget_core_budget_cache
+    同一条纪律）。"""
+    from keepsake.core.junk_filter import (
+        invalidate_quality_gate_cache,
+        load_quality_gate,
+        validate_quality_gate,
+    )
+
+    action, target = "settings.quality_gate", "quality_gate"
+    if body.confirm is not True:
+        _reject(400, "confirm_required", "实改必须带 confirm=true", action, target)
+    try:
+        clean = validate_quality_gate(body.quality_gate)
+    except ValueError as e:
+        _reject(400, "invalid_quality_gate", f"quality_gate 配置不合法：{e}", action, target)
+
+    raw = _read_config_or_reject(action, target)
+    backup = audit.backup_json(f"config.quality-gate.{audit.stamp()}.json", raw)
+    new = dict(raw)                          # 顶层保序
+    new["quality_gate"] = clean              # 节内由 validate 补齐成完整一份
+    _write_config_or_reject(new, action, target)
+    invalidate_quality_gate_cache()          # 同尺寸改值时指纹可能不变 ⇒ 主动失效
+
+    audit.record(action, target, ok=True,
+                 reason=f"floor={clean['floor_enabled']} sim={clean['sim_gate_enabled']} "
+                        f"threshold={clean['similarity_threshold']}; backup={backup}")
+    return {"ok": True, "action": action, "quality_gate": clean,
+            "path": str(config.keepsake_config_file()), "backup": backup}
 
 
 # --------------------------------------------------------------------------
@@ -2078,6 +2152,11 @@ def review_counts(storage: Any = Depends(get_storage)) -> Dict[str, Any]:
     与 `kb/pending` 端点的口径一字一致 —— 一边动口径、另一边不跟上 =
     看见和动手的数对不上。
 
+    另带一段 `quality_suspect`（质量地板疑似件计数，distill_quality_gate_wire
+    加的一段 —— 复用既有 stats 面，不新增独立页面）：`list_by_tag` 同一原语
+    按 `tier:quality-suspect`（判据单点 `storage_shared.QUALITY_SUSPECT_TAG`）
+    数全库。读失败退 0（侧栏计数的一个差分，不拖红整页）。
+
     缺列降级（与 `kb_router.kb_type_counts` 同款）：
       * 记忆库缺 `core_candidate` / `tier:demote-candidate` 标签 ⇒ 对应值为 0
         （list_by_tag 本就返回 []，无需特判）；
@@ -2093,6 +2172,12 @@ def review_counts(storage: Any = Depends(get_storage)) -> Dict[str, Any]:
 
     promote = len(list(storage.list_by_tag(tiering_mod.CANDIDATE_TAG) or []))
     demote = len(list(storage.list_by_tag(tiering_mod.DEMOTE_CANDIDATE_TAG) or []))
+    # 质量疑似件计数：单点降级（读失败退 0），不波及 promote/demote 两个主数。
+    try:
+        from keepsake.core.shared import QUALITY_SUSPECT_TAG
+        suspect = len(list(storage.list_by_tag(QUALITY_SUSPECT_TAG) or []))
+    except Exception:          # noqa: BLE001 —— 侧栏的一个差分，挂了退 0
+        suspect = 0
     kb_pending = 0
 # 知识库未配置 / 缺列 / 不存在文档表：单点降级，不波及 promote/demote。
     # 与 `kb_router.kb_pending` 行为不同是因为后者是页面入口（KB 真有问题就该
@@ -2121,5 +2206,6 @@ def review_counts(storage: Any = Depends(get_storage)) -> Dict[str, Any]:
     return {
         "promote_candidates": promote,
         "demote_candidates": demote,
+        "quality_suspect": suspect,
         "kb_pending": kb_pending,
     }

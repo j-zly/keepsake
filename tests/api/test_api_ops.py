@@ -85,6 +85,8 @@ ALLOWED_POST_PATHS = {
     "/api/v1/kb/documents/bulk-delete",
     "/api/v1/settings/core-budget",
     "/api/v1/settings/tiering",
+    # 写闸质量地板一条（distill_quality_gate_wire）：写 config.json 的 quality_gate 节
+    "/api/v1/settings/quality_gate",
     # AI 配置页两条（ai_settings_page）：写 config.json 的一节 + 连通检测
     # （probe 是读性质：不写库、不改 config，但仍要会话、也要留审计）
     "/api/v1/settings/ai/{section_id}",
@@ -580,8 +582,10 @@ def test_写面白名单全量断点_59条业务加4条认证():
     # 2026-12 kb_revision_rollback 再加一条（57 → 58）：修订还原（POST .../revert）。
     # 2026-12 core_pin_column_s10c 再加一条（58 → 59）：钉住/取消钉住（POST core/{key}/pin，
     # 只动链头 tags 的 core:permanent 豁免标 —— 时效降级轨的页面侧豁免入口）。
-    assert len(ALLOWED_POST_PATHS) == 63
-    assert len(ALLOWED_POST_PATHS - AUTH_POST_PATHS) == 59
+    # 2026-12 distill_quality_gate_wire 再加一条（63 → 64）：写闸质量地板设置
+    # （PUT settings/quality_gate —— 写 config.json 的 quality_gate 节）。
+    assert len(ALLOWED_POST_PATHS) == 64
+    assert len(ALLOWED_POST_PATHS - AUTH_POST_PATHS) == 60
 
 
 def test_P1只读路由未被写面影响(client):

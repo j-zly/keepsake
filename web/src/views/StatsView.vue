@@ -26,7 +26,7 @@
           <div class="review-card-foot">
             <span class="review-card-pill"
                   :class="reviewTotal > 0 ? 'tone-danger-pill' : 'tone-ok-pill'">
-              晋升 {{ reviewCounts.promote_candidates || 0 }} · 退居 {{ reviewCounts.demote_candidates || 0 }} · 知识库 {{ reviewCounts.kb_pending || 0 }}
+              晋升 {{ reviewCounts.promote_candidates || 0 }} · 退居 {{ reviewCounts.demote_candidates || 0 }} · 疑似件 {{ reviewCounts.quality_suspect || 0 }} · 知识库 {{ reviewCounts.kb_pending || 0 }}
             </span>
             <span v-if="reviewError" class="review-card-err">{{ reviewError }}</span>
           </div>
@@ -375,7 +375,7 @@ const gaugeHeight = computed(() => (chartWidth.value < 900 ? 140 : 160))
 
 // 待审条目计数（侧栏同一份数据，独立 fetch 让这页不至于因 review 端点挂了而红）
 // — 顶部「待审核 N 条」卡专用。三个数全库口径，与 GET /api/v1/review/counts 一致。
-const reviewCounts = ref({ promote_candidates: 0, demote_candidates: 0, kb_pending: 0 })
+const reviewCounts = ref({ promote_candidates: 0, demote_candidates: 0, quality_suspect: 0, kb_pending: 0 })
 const reviewError = ref('')
 /** 待审总数 = 晋升候选 + 退居建议 + 知识库待批（与侧栏徽标汇总口径一致）。
  *  0 时给绿色「无待审」正向反馈（不是隐藏 —— 用户会以为是 bug）；>0 走 danger。 */
@@ -731,6 +731,7 @@ async function loadReview() {
     reviewCounts.value = {
       promote_candidates: Number(data?.promote_candidates || 0),
       demote_candidates: Number(data?.demote_candidates || 0),
+      quality_suspect: Number(data?.quality_suspect || 0),
       kb_pending: Number(data?.kb_pending || 0),
     }
     reviewError.value = ''

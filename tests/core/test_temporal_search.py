@@ -251,6 +251,9 @@ def test_两后端过滤sql同形(tmp_path: Path):
     sql_p, p_p = pg._search_filter_sql("", "", None, None, since="2025-03-01")   # noqa: SLF001
     assert "created >= %s" in sql_p and "created < %s" not in sql_p
     assert p_p[-1] == "2025-03-01 00:00:00"
-    # 两侧条款序列同形（把占位符归一后逐条比对）
-    norm = lambda sql: [seg.strip() for seg in sql.split(" AND ")]               # noqa: E731
+    # 两侧条款序列同形（把占位符归一后逐条比对；pos_fn 方言 instr/strpos 同样归一
+    # —— distill_quality_gate_wire 起 suspect 排除谓词两侧都走
+    # `tag_not_match_sql`，只有取位置的函数名按方言不同，与 tag_match_sql 同款）
+    norm = lambda sql: [seg.strip().replace("instr", "pos_fn").replace("strpos", "pos_fn")
+                        for seg in sql.split(" AND ")]                              # noqa: E731
     assert norm(sql_s) == norm(sql_p.replace("%s", "?")), (sql_s, sql_p)

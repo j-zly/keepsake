@@ -1232,6 +1232,153 @@ def _rule_core_stale_demote(storage: Any, t: Dict[str, Any], now: datetime, *,
 
 
 # --------------------------------------------------------------------------
+# 规则五：换皮重复聚簇（词面判重 → embedding kNN 聚簇，簇内留最新最全）
+# --------------------------------------------------------------------------
+
+#: 簇内合并链标（**带 key**：`tier:superseded-by:<key>`，与 `EVID_PREFIX` 同款
+#: 带值形态）。摘标不删行 —— 检索面 stale 判据 `_STALE_TAG_PREFIXES` 已认
+#: `superseded*` 前缀族 ⇒ 打上即隐身（进库不等于可用；行保留可回溯）。
+SUPERSEDED_BY_PREFIX = "tier:superseded-by"
+
+
+def _dedup_pick_keeper(cluster: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """簇内留**最新最全**一条：updated_at/created 最新者胜；并列取正文最长。"""
+    def _ts(row: Dict[str, Any]) -> str:
+        return str(row.get("updated_at") or row.get("created") or "")
+
+    def _rank(row: Dict[str, Any]) -> tuple:
+        # (时间戳, 正文长度) 双键：同刻取更全的（正文长的算「最全」）。
+        return (_ts(row), len(str(row.get("content") or "")))
+
+    return max(cluster, key=_rank)
+
+
+def _rule_dedup(storage: Any, t: Dict[str, Any], *, dry_run: bool,
+                stats: Dict[str, Any]) -> None:
+    """换皮重复根闸（班车轨）：词面判重 → embedding kNN 聚簇（阈值同 sim 闸）。
+
+    * 词面判重沿用**既有**链头判重的同款语义（同 content hash 的复本走
+      `store()` 的版本化，不在这里重做）；本轨处理的是**换皮**：正文不同、
+      向量近到一条线里的近重复。
+    * 聚簇：每条（有向量的）条目查一次 `search_knn` 自身的近邻（≤ 阈值），
+      并查集（union-find）合并 ⇒ 近重复簇。**簇内留最新最全一条**，其余打
+      `tier:superseded-by:<keeper key>` 链合并（摘标不删行；检索面 stale 判据
+      据此隐身，链可回溯）。
+    * `dry_run=True` ⇒ **只列簇不合并**（沿用既有 dry_run 开关模式）：stats
+      里给 `clusters`（簇成员 + 谁会被留），零写。
+    * 无向量面（SQLite 无 embedding）⇒ 整轨跳过并留 `skipped` 原因（不算缺陷：
+      地板闸 suspect 标与写前 sim 闸的 SQLite 降级同口径）。
+    * 阈值吃 `quality_gate.similarity_threshold`；`sim_gate_enabled=false` ⇒ 整轨
+      关（两道语义闸共用同一开关 —— 配置只有一份口径）。
+    """
+    out: Dict[str, Any] = {"dry_run": bool(dry_run),
+                           "clusters": {"count": 0, "groups": []},
+                           "superseded": {"count": 0, "keys": []},
+                           "skipped": ""}
+    stats["dedup"] = out
+    try:
+        from .junk_filter import load_quality_gate
+        cfg = load_quality_gate()
+    except Exception as e:      # noqa: BLE001 —— 配置层坏了整轨跳过（不拦班车）
+        out["skipped"] = f"config_unreadable:{type(e).__name__}"
+        return
+    if not cfg["sim_gate_enabled"]:
+        out["skipped"] = "sim_gate_disabled"
+        return
+    threshold = float(cfg["similarity_threshold"])
+
+    # 向量面探测：一条最小 kNN 查询炸了（无 embedder / 无向量原语）⇒ 整轨跳过。
+    try:
+        probe = storage.search_knn("keepsake 班车 dedup 向量面探针", tag_filter="") or []
+        del probe
+    except Exception as e:      # noqa: BLE001
+        out["skipped"] = f"no_vector_backend:{type(e).__name__}"
+        logger.info("keepsake: dedup 轨跳过（无向量面: %s）", type(e).__name__)
+        return
+
+    # 全量扫 key → 批量读（与 consolidator 同一条扫描路；有向量的才参与聚簇）。
+    rows_by_key: Dict[str, Dict[str, Any]] = {}
+    cursor = ""
+    while True:
+        cursor, keys = storage.scan_fragment_keys(cursor=cursor, limit=200,
+                                                  prefix="memory:frag:")
+        if keys:
+            for k, doc in (storage.get_fragments_batch(keys) or {}).items():
+                if doc.get("content"):
+                    rows_by_key[str(k)] = doc
+        if not cursor:
+            break
+
+    # 并查集：近邻对逐条合并（`search_knn` 是对称的，单查一遍即可成簇）。
+    # 批量读的 doc **不保证带 `key` 字段**（`_row_to_fragment` 稀疏语义）⇒
+    # 这里把扫描时的 key 补写进 doc（keeper / loser 的身份判据都吃它）。
+    parent: Dict[str, str] = {}
+    for key in rows_by_key:
+        rows_by_key[key].setdefault("key", key)
+
+    def _find(x: str) -> str:
+        parent.setdefault(x, x)
+        root = x
+        while parent[root] != root:
+            root = parent[root]
+        while parent[x] != root:
+            parent[x], x = root, parent[x]
+        return root
+
+    def _union(a: str, b: str) -> None:
+        ra, rb = _find(a), _find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    vector_keys = [k for k in rows_by_key]
+    for key in vector_keys:
+        doc = rows_by_key[key]
+        try:
+            knn = storage.search_knn(str(doc.get("content") or ""), tag_filter="") or []
+        except Exception:       # noqa: BLE001 —— 单条查不动就跳过（不中断整轨）
+            continue
+        for frag in knn:
+            nkey = frag.get("_key")
+            sim = frag.get("_sim")
+            if not nkey or sim is None or str(nkey) == key:
+                continue
+            if nkey in rows_by_key and float(sim) >= threshold:
+                _union(key, str(nkey))
+
+    groups: Dict[str, List[str]] = {}
+    for key in vector_keys:
+        groups.setdefault(_find(key), []).append(key)
+    clusters = [members for members in groups.values() if len(members) > 1]
+    out["clusters"]["count"] = len(clusters)
+
+    for members in clusters:
+        rows = [rows_by_key[m] for m in members]
+        keeper = str(_dedup_pick_keeper(rows).get("key") or "")
+        losers = [str(r.get("key")) for r in rows if str(r.get("key")) != keeper]
+        out["clusters"]["groups"].append(
+            {"keeper": keeper, "members": members[:DETAIL_KEYS]})
+        if dry_run:
+            continue
+        for lk in losers:
+            row = rows_by_key.get(lk) or {}
+            tags = tag_list(row.get("tags"))
+            link = f"{SUPERSEDED_BY_PREFIX}:{keeper}"
+            if any(tg.startswith(SUPERSEDED_BY_PREFIX) for tg in tags):
+                continue          # 已在别的链上：摘标不重复打（幂等）
+            out["superseded"]["keys"].append(lk)
+            try:
+                _write_tags(storage, lk, ",".join(_add_tag(tags, link)),
+                            "tiering.dedup_link")
+            except Exception as e:      # noqa: BLE001 —— 单条失败不中断整轨
+                out["superseded"]["keys"].pop()
+                stats["failed"].append({"rule": "dedup_link", "key": lk,
+                                        "reason": type(e).__name__})
+    out["superseded"]["count"] = len(out["superseded"]["keys"])
+    out["superseded"]["keys"] = out["superseded"]["keys"][:DETAIL_KEYS]
+    out["clusters"]["groups"] = out["clusters"]["groups"][:DETAIL_KEYS]
+
+
+# --------------------------------------------------------------------------
 # 班车本体
 # --------------------------------------------------------------------------
 
@@ -1286,6 +1433,7 @@ def run_tiering(storage: Any, config: Optional[Dict[str, Any]] = None, *,
                               dry_run=dry_run, stats=stats)
     _rule_demote(storage, t, budget_total=total, used=used, dry_run=dry_run, stats=stats)
     _rule_core_stale_demote(storage, t, now_dt, dry_run=dry_run, stats=stats)
+    _rule_dedup(storage, t, dry_run=dry_run, stats=stats)
     stats["budget"]["used_after"] = used
 
     stats["last_run"] = now_dt.isoformat()

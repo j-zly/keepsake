@@ -74,6 +74,8 @@ ALLOWED_POST_PATHS = {
     "/api/v1/kb/documents/bulk-delete",
     "/api/v1/settings/core-budget",
     "/api/v1/settings/tiering",
+    # 写闸质量地板一条（distill_quality_gate_wire）：写 config.json 的 quality_gate 节
+    "/api/v1/settings/quality_gate",
     # AI 配置页两条（ai_settings_page）：写 config.json 的一节 + 连通检测
     # （probe 是读性质：不写库、不改 config，但仍要会话）
     "/api/v1/settings/ai/{section_id}",
