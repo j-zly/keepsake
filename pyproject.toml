@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "keepsake-memory"
+version = "2.2.0"
+description = "Keepsake — full-entry memory system for Hermes Agent. On-demand storage of complete memories with semantic search."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+authors = [
+    {name = "j-zly"},
+]
+keywords = ["hermes-agent", "memory", "rag", "llm"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+    # 2026-11 v2.0.0：redis 依赖随 Redis 后端整体移除（见 README「从 Redis 迁移」）。
+    "jieba>=0.42",
+    # 英文词干化（Porter2）—— 纯 Python 实现，无模型下载、无外部服务。
+    # 索引侧与查询侧共用同一个归一函数（见 keepsake/domain/splitter.py 的对称铁律）。
+    "snowballstemmer>=2.2",
+    # HTTP 栈统一（2026-10 ks_perf_stdlib）：httpx 客户端（连接池复用，省 TLS 握手）
+    # + tenacity 重试（429/连接类异常退避重试）。原先 embedder / LLM 通道各用一套
+    # urllib.request，超时与重试口径两套 —— 现在只有 core/http.py 一份真值源。
+    "httpx>=0.27",
+    "tenacity>=8.2",
+    # `python -m keepsake.jobs` —— 定时任务统一入口（distill/dedup/tiering）。
+    "typer>=0.12",
+    # 记忆班车调度器（v2.2.0 方案 C）：APScheduler 3.x —— 钉死 <4：4.0 停在
+    # alpha6（2025-04 后无发布），生产班车不吊休眠 alpha。SQLAlchemy 供 PG jobstore。
+    "apscheduler>=3.11,<4",
+    "SQLAlchemy>=2.0",
+]
+
+[project.optional-dependencies]
+# PostgreSQL 后端（可选）。2026-11 起**没有默认后端**：`storage.backend` 必须
+# 显式 `postgres` / `sqlite`（sqlite 零第三方依赖，不装本 extra 也能跑）。
+# 用法: pip install 'keepsake-memory[postgres]' + 配置 storage.backend = "postgres"
+# 2026-10 ks_pg_pool：`pool` extra 是**连接池**（psycopg_pool）——
+#   PG 后端现在用官方连接池（健康探测 / 空闲回收 / 死连接重建），
+#   少了它单条持久连接坏了不自愈（2026-10-20 线上事故根因）。
+postgres = ["psycopg[binary,pool]>=3.1"]
+# 通用 MCP 服务（可选）。只有 `keepsake.mcp_server` / examples/mcp_client_demo.py 需要，
+# 其余功能不装也能用（`mcp_server` 是 import 时才要 SDK）。
+mcp = ["mcp>=1.2,<2"]
+
+[tool.setuptools]
+packages.find = {where = ["src"]}
+include-package-data = true

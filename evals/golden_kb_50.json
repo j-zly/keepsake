@@ -1,0 +1,352 @@
+[
+ {
+  "qid": "q01",
+  "query": "投资者最大的毛病是把喜好当成市场的现实",
+  "relevant": [
+   363
+  ]
+ },
+ {
+  "qid": "q02",
+  "query": "想蹲一个跌破心理价位就发通知的商品比价提醒",
+  "relevant": [
+   8006
+  ]
+ },
+ {
+  "qid": "q03",
+  "query": "repo commit audit 全仓扫描 提交",
+  "relevant": [
+   22552
+  ]
+ },
+ {
+  "qid": "q04",
+  "query": "json schema 2019 09 contentMediaType 是啥",
+  "relevant": [
+   168
+  ]
+ },
+ {
+  "qid": "q05",
+  "query": "入市要找的最后一个30分钟中枢是什么",
+  "relevant": [
+   381
+  ]
+ },
+ {
+  "qid": "q06",
+  "query": "提交说明为什么必须按 conventional commit 写标题",
+  "relevant": [
+   236
+  ]
+ },
+ {
+  "qid": "q07",
+  "query": "新装好的服务器怎么把 github 推拉凭据迁过去",
+  "relevant": [
+   7845
+  ]
+ },
+ {
+  "qid": "q08",
+  "query": "为什么要把以前学过的技术分析方法先放下",
+  "relevant": [
+   348
+  ]
+ },
+ {
+  "qid": "q09",
+  "query": "box 批量整理文件前为什么先定身份再盘点",
+  "relevant": [
+   7943
+  ]
+ },
+ {
+  "qid": "q10",
+  "query": "赌徒心理是市场中最大的敌人之一",
+  "relevant": [
+   433
+  ]
+ },
+ {
+  "qid": "q11",
+  "query": "怎么把 AI 腔的文案改回人写的味道",
+  "relevant": [
+   7609
+  ]
+ },
+ {
+  "qid": "q12",
+  "query": "hermes 对话中直接调 bitget api 无需 tradeapi",
+  "relevant": [
+   1457
+  ]
+ },
+ {
+  "qid": "q13",
+  "query": "ssh 节点监控 redis 延迟",
+  "relevant": [
+   1700
+  ]
+ },
+ {
+  "qid": "q14",
+  "query": "冰山图怎么表现水面之下隐藏的深层原因",
+  "relevant": [
+   550
+  ]
+ },
+ {
+  "qid": "q15",
+  "query": "短视频抽帧读屏 文案",
+  "relevant": [
+   23147
+  ]
+ },
+ {
+  "qid": "q16",
+  "query": "process start 在 linux 上的引号陷阱",
+  "relevant": [
+   1559
+  ]
+ },
+ {
+  "qid": "q17",
+  "query": "chanlun K线接口为什么从 clickhouse 换成 bitget",
+  "relevant": [
+   1467
+  ]
+ },
+ {
+  "qid": "q18",
+  "query": "怎样把一本技术书炼成能查能学的 agent 技能",
+  "relevant": [
+   245
+  ]
+ },
+ {
+  "qid": "q19",
+  "query": "hermes 网关是用户级 systemd 服务",
+  "relevant": [
+   7762
+  ]
+ },
+ {
+  "qid": "q20",
+  "query": "代理连通性判定 中转账期",
+  "relevant": [
+   17457
+  ]
+ },
+ {
+  "qid": "q21",
+  "query": "worker config 的序列化",
+  "relevant": [
+   1707
+  ]
+ },
+ {
+  "qid": "q22",
+  "query": "fast-uri 这个依赖库是什么用途的",
+  "relevant": [
+   195
+  ]
+ },
+ {
+  "qid": "q23",
+  "query": "vue 列表容器缺 max height 布局溢出",
+  "relevant": [
+   8117
+  ]
+ },
+ {
+  "qid": "q24",
+  "query": "ascii 视频渲染的 worker 数为什么要按机器探测",
+  "relevant": [
+   461
+  ]
+ },
+ {
+  "qid": "q25",
+  "query": "al brooks 价格行为 趋势 区间",
+  "relevant": [
+   63
+  ]
+ },
+ {
+  "qid": "q26",
+  "query": "跑 book_to_skill 前怎么预检 python 依赖齐不齐",
+  "relevant": [
+   252
+  ]
+ },
+ {
+  "qid": "q27",
+  "query": "sqlsugar 租户 陷阱",
+  "relevant": [
+   8504
+  ]
+ },
+ {
+  "qid": "q28",
+  "query": "出包部署跨机传输预检",
+  "relevant": [
+   14550
+  ]
+ },
+ {
+  "qid": "q29",
+  "query": "ubuntu ssh 的公钥认证",
+  "relevant": [
+   1019
+  ]
+ },
+ {
+  "qid": "q30",
+  "query": "一旦人民币升值国有股流通将大涨",
+  "relevant": [
+   339
+  ]
+ },
+ {
+  "qid": "q31",
+  "query": "json schema 2020 12 的 multipleOf 怎么校验",
+  "relevant": [
+   180
+  ]
+ },
+ {
+  "qid": "q32",
+  "query": "记不住 qwen 各型号上下文多长去查哪张表",
+  "relevant": [
+   7758
+  ]
+ },
+ {
+  "qid": "q33",
+  "query": "项目知识库生成一份让 claude code 自动加载",
+  "relevant": [
+   7674
+  ]
+ },
+ {
+  "qid": "q34",
+  "query": "按5分钟与按30分钟分解同一走势当下意义不同",
+  "relevant": [
+   367
+  ]
+ },
+ {
+  "qid": "q35",
+  "query": "104 节点 设置",
+  "relevant": [
+   1799
+  ]
+ },
+ {
+  "qid": "q36",
+  "query": "荐股把戏最终演化成等级传销的组织",
+  "relevant": [
+   384
+  ]
+ },
+ {
+  "qid": "q37",
+  "query": "为文章配图 trigger",
+  "relevant": [
+   498
+  ]
+ },
+ {
+  "qid": "q38",
+  "query": "交易对下拉选择怎么改成边输边过滤的搜索",
+  "relevant": [
+   8832
+  ]
+ },
+ {
+  "qid": "q39",
+  "query": "book_to_skill 的回归测试都堵住了哪些坑",
+  "relevant": [
+   269
+  ]
+ },
+ {
+  "qid": "q40",
+  "query": "外部服务想触发 agent 跑任务走哪条事件通道",
+  "relevant": [
+   1077
+  ]
+ },
+ {
+  "qid": "q41",
+  "query": "json schema 里 format 注解关键字怎么定义",
+  "relevant": [
+   158
+  ]
+ },
+ {
+  "qid": "q42",
+  "query": "backtest results persistence 存储设计",
+  "relevant": [
+   1428
+  ]
+ },
+ {
+  "qid": "q43",
+  "query": "climactic reversal 高潮反转",
+  "relevant": [
+   126
+  ]
+ },
+ {
+  "qid": "q44",
+  "query": "redis 数据迁移 升级",
+  "relevant": [
+   1830
+  ]
+ },
+ {
+  "qid": "q45",
+  "query": "technical schematic 工程图风格的变体",
+  "relevant": [
+   580
+  ]
+ },
+ {
+  "qid": "q46",
+  "query": "代理凭据 北交所前缀 陷阱",
+  "relevant": [
+   1593
+  ]
+ },
+ {
+  "qid": "q47",
+  "query": "任务书契约 v2 基线 权限档位",
+  "relevant": [
+   7671
+  ]
+ },
+ {
+  "qid": "q48",
+  "query": "bitget 合约交易服务实现",
+  "relevant": [
+   1460
+  ]
+ },
+ {
+  "qid": "q49",
+  "query": "远程 python 脚本 脱敏",
+  "relevant": [
+   1795
+  ]
+ },
+ {
+  "qid": "q50",
+  "query": "concept story 概念故事预设",
+  "relevant": [
+   521
+  ]
+ }
+]

@@ -1,0 +1,592 @@
+<template>
+  <div>
+    <div class="page-head">
+      <h1 class="page-title">记忆维护</h1>
+      <p class="page-sub">常驻层水位、退居提名与待办建议 —— 合并 / 遗忘的执行入口在「定时任务」页。</p>
+    </div>
+
+    <div v-if="error" class="banner banner--danger">{{ error }}</div>
+
+    <div class="stat-grid">
+      <StatCard label="常驻层条数" :value="data?.core?.count ?? '-'" unit="条" hint="合并 / 遗忘的执行入口在「定时任务」页" />
+      <StatCard
+        label="记忆条目"
+        :value="data?.retrieval?.count ?? '-'"
+        unit="条"
+        :hint="data?.retrieval?.truncated ? '已触扫描上限（5000），非全量' : '合并 / 遗忘的执行入口在「定时任务」页'"
+      />
+    </div>
+
+    <!-- 常驻层水位：总量 + 每代理字符占比（多代理时代，水位是被几个代理分着占的） -->
+    <h3 class="section-title">常驻层水位 · 按代理</h3>
+    <div class="stat-grid">
+      <StatCard
+        label="常驻水位"
+        :value="waterValue"
+        :percent="waterPercent"
+        :tone="waterTone"
+        :hint="waterHint"
+      />
+      <StatCard
+        label="按代理分列"
+        :value="agentShareCount"
+        unit="个"
+        hint="每个代理一份独立注入预算；占比的分母是水位总量"
+      />
+    </div>
+    <div v-if="agentShares.length" class="agent-cards">
+      <div
+        v-for="row in agentShares"
+        :key="row.agent_id || 'none'"
+        class="agent-card"
+        :class="{ 'agent-card--warn': row.percent >= 90 }"
+      >
+        <div class="agent-card-top">
+          <span class="agent-card-name" :title="row.agent_id || row.label">{{ row.label }}</span>
+          <span class="agent-card-pct num">{{ row.percent }}%</span>
+        </div>
+        <div class="agent-card-bar">
+          <i :style="{ width: barWidth(row.percent) + '%' }"></i>
+        </div>
+        <div class="agent-card-foot num">{{ row.chars }} 字符</div>
+      </div>
+    </div>
+    <div v-else class="panel empty-mini">
+      <span>没有可分列的代理数据 —— 常驻层里还没有带代理归属的条目。</span>
+    </div>
+
+    <!-- 退居提名（班车建议退出常驻层）：归属代理一眼可见 ——
+         **每一行都挂 chip**（无归属走灰色 chip，与记忆条目页同款）——
+         以前只在「非主脑」名下才挂，结果那一列整列是空的，看不出班车要踢谁。
+         批准/驳回在审核页做（这里只读）。 -->
+    <h3 class="section-title">退居提名（班车建议退出常驻层）</h3>
+    <div v-if="demoteError" class="banner banner--danger">{{ demoteError }}</div>
+    <div v-if="!demotes.length" class="panel empty-mini">
+      <span>没有退居提名 —— 常驻层水位没到告警线，或建议都已经审完了。</span>
+    </div>
+    <!-- 退居提名：按列排（条目 / 归属 / 提名时间）—— 关键列对齐，
+         眼睛往下扫时时间那一列是一条直线，不用每行自己找。
+         分页：每页 10 条（提名会越来越多，现在就把架子搭起来）。 -->
+    <div v-else class="panel demote-list">
+      <div class="demote-head">
+        <span class="col-key">记忆条目</span>
+        <span class="col-owner">归属代理</span>
+        <span class="col-time">提名时间</span>
+      </div>
+      <div v-for="row in demotes" :key="row.key" class="demote-row">
+        <span class="cell-key col-key">
+          <span class="k" :title="row.key">{{ row.key }}</span>
+        </span>
+        <span class="col-owner">
+          <span class="tag" :class="ownerId(row) ? 'tag--owner' : ''" :title="ownerTitle(row)">
+            {{ ownerChip(row) }}
+          </span>
+        </span>
+        <span class="num col-time">{{ toLocal(row.updated_at) }}</span>
+      </div>
+      <p class="src list-foot">
+        共 {{ demotePagerTotal }} 条；批准 / 驳回在「记忆审核」页的「退居建议」里做（这里只读）。
+      </p>
+    </div>
+    <!-- 分页条：组件与「记忆条目」页同一个（总数由接口给，不写死） -->
+    <PagerBar
+      v-if="demotes.length"
+      :total="demotePagerTotal"
+      :page="demotePage"
+      :page-size="demotePageSize"
+      :sizes="DEMOTE_PAGE_SIZES"
+      :unknown="demoteCount === null"
+      @update:page="onDemotePage"
+      @update:page-size="onDemoteSize"
+    />
+
+    <!-- 待办「建议废弃」（2026-10 ks_todo 班车）：到期日过了 7 天还开着的待办，
+         这里**只提名**（不改状态）—— 「这条到底还有没有人管」只有人知道，
+         自动标废弃等于替人做决定。要销账去「待办」页做。 -->
+    <h3 class="section-title">建议废弃的待办（到期过 7 天仍未销）</h3>
+    <div v-if="obsoleteError" class="banner banner--danger">{{ obsoleteError }}</div>
+    <div v-if="!obsoleteTodos.length" class="panel empty-mini">
+      <span>没有建议废弃的待办 —— 没有过了 7 天还没销的开放待办。</span>
+    </div>
+    <div v-else class="panel obs-list">
+      <div v-for="row in obsoleteTodos" :key="row.id" class="obs-row">
+        <span class="obs-title" :title="row.title">{{ row.title }}</span>
+        <span class="obs-tags">
+          <span v-if="row.owner" class="tag tag--owner" :title="`归属代理：${row.owner}`">
+            {{ row.owner }}
+          </span>
+          <span class="chip chip--danger">已过期 {{ row.overdue_days }} 天</span>
+          <span class="num obs-due">到期 {{ row.due }}</span>
+        </span>
+      </div>
+      <p class="src obs-foot">
+        共 {{ obsoleteTodos.length }} 条；<b>这里只提名，不改状态</b> ——
+        确认没人管了，去「待办」页标废弃或删除。
+      </p>
+    </div>
+
+    <!--
+      screening 的配置面**已搬到「AI 配置」页**（2026-10 ks_maint_ui_dedup）。
+      🔴 一张卡**一个编辑入口**：这一页不再摆第二张筛选卡，只留一行迁移指引 ——
+      两个编辑入口意味着用户不知道自己改的是哪一份配置。
+      正源在 /ai-settings（AiSettingsView）：screening 是那一页的五节之一，
+      数字/上下限/凭据路径全走 settings/ai 端点，本页**零直连**。
+    -->
+    <p class="src migrate-note">
+      检索筛选的配置已统一到「AI 配置」页 ——
+      <router-link class="card-link" to="/ai-settings">去 AI 配置 ›</router-link>
+    </p>
+
+    <!-- 分级班车的开关阈值与班车的增删改查已迁到「定时任务」页：
+         调度归调度、记忆归记忆 —— 这一页只管记忆内容。 -->
+    <p class="src foot-note migrate-note">
+      分级班车的开关阈值与班车的增删改查已移到「定时任务」页 ——
+      <router-link class="card-link" to="/scheduler">去定时任务 ›</router-link>
+    </p>
+
+  </div>
+</template>
+
+<script setup>
+import { computed, onMounted, ref } from 'vue'
+import PagerBar from '../components/PagerBar.vue'
+import StatCard from '../components/StatCard.vue'
+import { api } from '../api'
+import { agentUsageRows, loadAgentRows, NO_OWNER_LABEL, ownerOf, sharePercent } from '../utils/agents'
+import { showError } from '../utils/dialog'
+import { toLocal } from '../utils/format'
+
+// 计数口径与看板同一接口（/api/v1/stats）：常驻层水位与分列都从这里取
+const data = ref(null)
+const error = ref('')
+
+async function load() {
+  error.value = ''
+  try {
+    data.value = await api.stats()
+  } catch (e) {
+    error.value = `读取计数失败：${e.message}`
+  }
+}
+
+/* ---------------------------------------------------------------- 代理维度
+ * 多代理时代，常驻层的水位是**几个代理分着占**的 —— 只报一个总数看不出
+ * 「谁把预算吃掉了」。下面两段各读一个只读端点，挂了只掉自己那一段。 */
+
+/** 班车提名的退居建议标（后端 `keepsake/core/tiering.py` 的 DEMOTE_CANDIDATE_TAG；
+ *  审核页 ReviewView 里同一个标 —— 两处各写一个字面量，改的时候一起改）。 */
+const DEMOTE_CANDIDATE_TAG = 'tier:demote-candidate'
+
+const perAgent = ref({})       // GET /api/v1/stats/core-per-agent
+const agentRows = ref([])      // 注册表（要显示名）
+const demotes = ref([])        // 退居提名条目（当前页）
+const demoteCount = ref(null)  // 退居提名总条数（接口给的 count；null = 总数未知）
+const demoteError = ref('')
+const demoteHasMore = ref(false)
+
+/* 分页：提名会越来越多（每轮班车都可能提名新的），所以架子现在就搭起来 ——
+   每页 10 条（提名是「逐条看」的活儿，一屏铺 30 条看不过来）。 */
+const demotePage = ref(1)
+const demotePageSize = ref(10)
+/** 每页条数的可选档（PagerBar 的下拉认这个；含 10 ⇒ 不会显示空白）。 */
+const DEMOTE_PAGE_SIZES = [10, 20, 50]
+
+/* 待办「建议废弃」（2026-10 ks_todo）：只提名，不改状态 —— 这一页是只读面，
+   改状态去「待办」页（那边有状态机与确认闸）。 */
+const obsoleteTodos = ref([])
+const obsoleteError = ref('')
+
+/** agent_id → 显示名（注册表备注名）。 */
+const agentNames = computed(() =>
+    Object.fromEntries(agentRows.value.map((a) => [a.agent_id, a.name || a.agent_id])),
+)
+
+/** 常驻水位总量：唯一口径 = /api/v1/stats 的 core 段（与看板同一接口）。
+ *  历史坑（2026-11-19 修）：这里曾优先读一个从未定义的 `tStatus`，computed 求值即抛
+ *  ReferenceError、被 Vue 静默吞 ⇒ water 恒 null ⇒ 水位条显示 "-"、代理卡占比恒 0%。 */
+const water = computed(() => {
+    const chars = data.value?.core?.chars
+    if (typeof chars === 'number') {
+        return { used: chars, total: data.value?.core?.budget || 0, ratio: data.value?.core?.percent || 0 }
+    }
+    return null
+})
+const waterValue = computed(() => (water.value ? `${water.value.ratio}%` : '-'))
+const waterPercent = computed(() => (water.value ? water.value.ratio : null))
+const waterTone = computed(() => {
+    const r = water.value?.ratio
+    if (typeof r !== 'number') return ''
+    if (r >= 100) return 'danger'
+    if (r >= 90) return 'accent'
+    return 'ok'
+})
+const waterHint = computed(() =>
+    (water.value ? `已占 ${water.value.used} / ${water.value.total} 字符` : '读取失败'))
+
+/**
+ * 每代理字符占比（占**当前常驻水位总量**，不是占它自己的预算 ——
+ * 这一页说的是「水位被谁分着占」）。
+ * 无归属的条目（老库没打 `agent:` 标签的）算一行「无归属」，占比补齐到 100%。
+ */
+const agentShares = computed(() => {
+    const total = Number(water.value?.used || 0)
+    const rows = agentUsageRows(perAgent.value, agentNames.value).map((r) => ({
+        ...r,
+        percent: sharePercent(r.chars, total),
+    }))
+    const sum = rows.reduce((n, r) => n + r.chars, 0)
+    const rest = Math.max(0, total - sum)
+    if (rest > 0) {
+        rows.push({
+            agent_id: '',
+            label: '无归属',
+            chars: rest,
+            percent: sharePercent(rest, total),
+        })
+    }
+    return rows
+})
+
+/** 分列里的代理数（不含「无归属」那一行）。 */
+const agentShareCount = computed(() =>
+    agentShares.value.filter((r) => r.agent_id).length,
+)
+
+/**
+ * 提名条目的**归属代理 id**。
+ *
+ * 🔴 **那把尺子只有一把**：后端给的 `agent` 字段就是
+ * `govern.visibility.fragment_owner` 算出来的（逗号边界的完整标签相等）；
+ * 前端**不再自己拆一遍** tags。老后端没这个字段时退回 `utils/agents.js::ownerOf`
+ * （与后端逐字同口径的老尺子），不是为了造第二把尺子，是为了让新前端配老后端
+ * 时那一列不至于整列空白。
+ */
+function ownerId(row) {
+    const a = row?.agent
+    if (a !== undefined && a !== null) return String(a).trim()
+    return ownerOf(row?.tags)
+}
+
+/**
+ * 归属 chip 的文字：有归属给显示名（注册表备注名），没有归属给「无归属」。
+ * 🔴 **每一行都有 chip**（无归属走灰色 chip，与记忆条目页 / 常驻层页同款）——
+ * 以前只在「非主脑」名下才挂，那一列于是整列是空的。
+ */
+function ownerChip(row) {
+    const id = ownerId(row)
+    if (!id) return NO_OWNER_LABEL
+    return agentNames.value[id] || id
+}
+
+/** 归属 chip 的悬浮说明：有归属给 id，没有归属就说清「没有归属」。 */
+function ownerTitle(row) {
+    const id = ownerId(row)
+    return id ? `归属代理：${id}` : '这条提名没有归属代理'
+}
+
+/** 分页条的总条数：接口给了 count 就用它；没给时按 has_more 撑出「下一页」。 */
+const demotePagerTotal = computed(() =>
+    demoteCount.value ?? (demoteHasMore.value ? demotePage.value * demotePageSize.value + 1 : demotes.value.length),
+)
+
+function onDemotePage(p) {
+    demotePage.value = p
+    loadDemotes()
+}
+
+function onDemoteSize(n) {
+    demotePageSize.value = n
+    demotePage.value = 1
+    loadDemotes()
+}
+
+/** 读注册表（显示名 + 谁是 primary）与按代理分列。 */
+async function loadAgentDimension() {
+    try {
+        agentRows.value = await loadAgentRows(api.listAgents)
+    } catch (e) {
+        agentRows.value = []
+    }
+    try {
+        perAgent.value = (await api.corePerAgent()) || {}
+    } catch (e) {
+        perAgent.value = {}
+    }
+}
+
+/** 退居提名列表（只读；服务端分页；批准/驳回在审核页）。 */
+async function loadDemotes() {
+    try {
+        const res = await api.fragments({
+            tag: DEMOTE_CANDIDATE_TAG,
+            page: demotePage.value,
+            page_size: demotePageSize.value,
+        })
+        demotes.value = res?.items || []
+        // count 是该标签的**全量条数**（按标签列的口径，不是本页条数）；
+        // 接口没给（count=null）时保持 null，由分页条按 has_more 撑出「下一页」。
+        demoteCount.value = (res?.count === null || res?.count === undefined)
+            ? null
+            : Number(res.count)
+        demoteHasMore.value = !!res?.has_more
+        demoteError.value = ''
+    } catch (e) {
+        demotes.value = []
+        demoteCount.value = null
+        demoteHasMore.value = false
+        demoteError.value = `读取退居提名失败：${e.message}`
+    }
+}
+
+/** 待办「建议废弃」清单（只提名）。 */
+async function loadObsoleteTodos() {
+    try {
+        const res = await api.todoObsoleteSuggestions()
+        obsoleteTodos.value = res?.items || []
+        obsoleteError.value = ''
+    } catch (e) {
+        obsoleteTodos.value = []
+        obsoleteError.value = `读取建议废弃清单失败：${e.message}`
+    }
+}
+
+/**
+ * 卡片进度条宽度（百分比）：封顶 100 —— 超预算另走警示/危险色，
+ * 条不许画出卡片（条溢出 = 看起来像 300%）。
+ */
+function barWidth(percent) {
+  const p = Number(percent)
+  if (!Number.isFinite(p)) return 0
+  return Math.min(100, Math.max(0, p))
+}
+
+onMounted(() => {
+  load()
+  loadAgentDimension()
+  loadDemotes()
+  loadObsoleteTodos()
+})
+
+</script>
+
+<style scoped>
+/* 页面只剩「展示面」（水位 / 提名 / 建议）+ 两行迁移指引 ——
+   班车的一切入口（调度 + 执行 + 试跑）都在「定时任务」页。 */
+.src {
+  margin-top: 10px;
+  color: var(--text-faint);
+  font-size: 12px;
+}
+/* 页脚说明：secondary 小字（脚注不跟正文抢视觉）。 */
+.foot-note {
+  margin: 12px 0 0;
+  color: var(--text-faint);
+  font-size: 12px;
+  line-height: 1.7;
+}
+
+/* ---------------------------------------------------------------- 代理占用卡
+ * 原来是一行行裸文字（「名字 + 字符数 · 占 X%」），一屏看下去全是字 ——
+ * 改成一张代理一张卡：名字 + 大号占比 + 细进度条 + 字符数小字。
+ * 零新色：进度条走 --accent，≥90% 转 --warn（临期告警色）。 */
+.agent-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 20px;
+  margin-bottom: 20px;
+}
+@media (max-width: 900px) {
+  .agent-cards {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+}
+.agent-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 20px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-card);
+}
+.agent-card-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.agent-card-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+}
+.agent-card-pct {
+  flex: none;
+  color: var(--text);
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.5px;
+  line-height: 1.1;
+}
+.agent-card--warn .agent-card-pct {
+  color: var(--warn);
+}
+/* 细进度条：6px 高 + chip 圆角（令牌圆角，不写裸 px） */
+.agent-card-bar {
+  height: 6px;
+  border-radius: var(--r-chip);
+  background: var(--chip);
+  overflow: hidden;
+}
+.agent-card-bar i {
+  display: block;
+  height: 100%;
+  border-radius: var(--r-chip);
+  background: var(--accent);
+}
+.agent-card--warn .agent-card-bar i {
+  background: var(--warn);
+}
+.agent-card-foot {
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+/* 空态：矮卡片 + 一句灰字（不再留一整块 44px padding 的空区）。 */
+.empty-mini {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  color: var(--text-faint);
+  font-size: 13px;
+  line-height: 1.7;
+  text-align: center;
+}
+
+/* ---------------------------------------------------------------- 退居提名表
+ * 三列对齐：条目（自适应）/ 归属代理（定宽）/ 提名时间（定宽、右对齐）。
+ * 行分隔线走 --line-3（卡内分隔线那一档），表头带一条浅灰底。 */
+.demote-list {
+  padding: 0;
+  overflow: hidden;
+  margin-bottom: 20px;
+}
+.demote-head,
+.demote-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 160px 150px;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 20px;
+}
+.demote-head {
+  padding: 10px 20px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-faint);
+  font-size: 12px;
+}
+.demote-row {
+  border-top: 1px solid var(--line-3);
+}
+/* 表头下边线已经画了一道，第一行别再叠一道 */
+.demote-head + .demote-row {
+  border-top: none;
+}
+.col-key {
+  min-width: 0;
+}
+.col-owner {
+  min-width: 0;
+}
+.col-time {
+  color: var(--text-faint);
+  font-size: 12px;
+  text-align: right;
+}
+.list-foot {
+  margin: 0;
+  padding: 12px 20px;
+  border-top: 1px solid var(--line-3);
+}
+@media (max-width: 600px) {
+  /* 窄屏：表头收起，三列各占一行（定宽列在窄屏里会挤掉条目 key）。 */
+  .demote-head {
+    display: none;
+  }
+  .demote-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+  .col-time {
+    text-align: left;
+  }
+}
+
+/* 「建议废弃的待办」清单：与退居提名表同一套卡语言 ——
+   行 12px 20px（8px 栅格的紧贴档）、行分隔线走 --line-3、说明行贴底。
+   零新色：归属 chip 走全局 .tag--owner，过期数走 .chip--danger。 */
+.obs-list {
+  padding: 0;
+  overflow: hidden;
+  margin-bottom: 20px;
+}
+.obs-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--line-3);
+}
+.obs-row:first-child {
+  border-top: none;
+}
+.obs-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-dim);
+  font-size: 14px;
+}
+.obs-tags {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  align-items: center;
+}
+.obs-due {
+  color: var(--text-faint);
+  font-size: 12px;
+}
+.obs-foot {
+  margin: 0;
+  padding: 12px 20px;
+  border-top: 1px solid var(--line-3);
+}
+@media (max-width: 600px) {
+  /* 窄屏：标题独占一行，标签行贴左换行（不许横向滚动）。 */
+  .obs-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+}
+
+/* 迁移指引：一句灰字 + 一个指向「AI 配置」页的链接
+   （链接沿用全局 .card-link，不新造颜色；只去掉 <a> 的默认下划线）。 */
+.migrate-note {
+  margin: 24px 0 0;
+}
+.migrate-note a {
+  text-decoration: none;
+}
+</style>
