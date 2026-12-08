@@ -706,7 +706,7 @@ def search_documents(*, query: str, limit: int = 10, page: int = 1,
     * `agent_scope=None` ⇒ 不过滤（primary / 控制台 / 老库没有归属列）；
     * 否则只回 `agent_id IS NULL`（无主老文档）或 `agent_id ∈ scope` 的文档。
 
-     **待审 / 已驳回的文档检索一律不可见**（`status='effective'` 谓词）——
+    **待审 / 已驳回的文档检索一律不可见**（`status='effective'` 谓词）——
     与控制台检索同一口径（pending 阶段压根没切块，这里仍要带上谓词：防的是
     「批准前的行被人绕过写面塞了块」与已驳回行残留的旧块）。
     老库没有 status 列 ⇒ 不加这个谓词（存量行照常可检索，与迁移前一字不差）。

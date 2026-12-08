@@ -174,6 +174,7 @@ def visible_core_fragments(
 ) -> List[Dict[str, Any]]:
     """core（常驻层）按**同一口径**过滤：非 primary 只留**自己的** + 已共享代理的。
 
+    **对称规则**：core 层**不再给 primary
     开后门** —— 旧口径「非 primary 看得见 primary 的 core」作废。primary 自己的
     core 要不要外露，**由 primary 那行的 `share_memory` 开关决定**（缺省关 ⇒
     不外露）。primary **自己**看自己的 core 不受影响（它全量可见）。
