@@ -643,12 +643,12 @@ function showCred(r, mode = 'issue') {
 const regOpen = ref(false)
 const regId = ref('')
 const regName = ref('')
-const regApproveNow = ref(false)
+const regApproveNow = ref(true)
 
 function openRegister() {
   regId.value = ''
   regName.value = ''
-  regApproveNow.value = false
+  regApproveNow.value = true
   regOpen.value = true
 }
 
