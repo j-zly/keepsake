@@ -157,7 +157,9 @@
           class="sel sel--agents"
           multiple
           collapse-tags
+          :max-collapse-tags="1"
           collapse-tags-tooltip
+          popper-class="agents-popper"
           placeholder="按来源代理筛选（不选＝全部）"
           clearable
           title="只看选中代理名下的知识库文档（可多选）"

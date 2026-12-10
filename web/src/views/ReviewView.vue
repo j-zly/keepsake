@@ -27,6 +27,28 @@
       <div class="filter-result">
         <span>共 {{ candCount === null ? '—' : candCount }} 条待审</span>
         <span v-if="candDir === 'promote' && !progEnabled" class="prog-off">自动复核 关</span>
+        <!-- 代理筛选（12-10 用户点名加）：与记忆条目页同一把尺子——服务端按 agents
+             真过滤（分页计数才准），前端再 filterByOwners 兜一道显示层。 -->
+        <el-select
+          v-model="candAgents"
+          class="sel sel--agents"
+          multiple
+          collapse-tags
+          :max-collapse-tags="1"
+          collapse-tags-tooltip
+          popper-class="agents-popper"
+          placeholder="按代理筛选（不选＝全部）"
+          clearable
+          title="只看选中代理的候选（可多选）"
+          @change="onCandAgents"
+        >
+          <el-option
+            v-for="a in agentOptions"
+            :key="a.id"
+            :label="a.name ? `${a.id}（${a.name}）` : a.id"
+            :value="a.id"
+          />
+        </el-select>
         <!-- 每页条数：审核是逐条判的动作，默认给 10（一屏不看太多）；
              分页与条数都只改本地页码/条数，重拉走同一个 loadCandidates。 -->
         <div class="size-switch">
@@ -144,9 +166,11 @@ import { api } from '../api'
 import { copyText } from '../utils/clipboard'
 import { showError, showToast } from '../utils/dialog'
 import { toLocal } from '../utils/format'
+import { filterByOwners, loadAgentOptions } from '../utils/agents'
 
 onMounted(() => {
   loadCandidates()
+  loadAgents()
 })
 
 // ---------------------------------------------------------------------------
@@ -250,6 +274,26 @@ const PAGE_SIZES = [10, 20, 50]
 const candPageSize = ref(10)
 const candLoading = ref(false)
 const candError = ref('')
+/** 代理筛选（12-10 用户点名加）：空 = 全部。与服务端 `agents` 参数联动 —— 待审
+ *  计数必须跟着过滤走（否则「共 N 条」是谎数），前端 filterByOwners 只是同一把
+ *  尺子的显示层兜底（与记忆条目/常驻层页同口径）。 */
+const candAgents = ref([])
+const agentOptions = ref([])
+
+/** 代理下拉选项（/api/v1/agents 注册表）；拿不到就空着——不筛照样能审。 */
+async function loadAgents() {
+  try {
+    agentOptions.value = await loadAgentOptions(api.listAgents)
+  } catch (e) {
+    agentOptions.value = []
+  }
+}
+
+/** 改筛选回第 1 页重拉（服务端分页，页码在过滤后才有意义）。 */
+function onCandAgents() {
+  candPage.value = 1
+  loadCandidates()
+}
 
 /**
  * 冲突证据正文缓存：key → `null`（读取中）/ 文本 / `''`（查不到：条目被删或无权限）。
@@ -408,6 +452,7 @@ async function loadCandidates() {
       tag: dirTag.value,
       page: candPage.value,
       page_size: candPageSize.value,
+      agents: candAgents.value.length ? candAgents.value.join(',') : undefined,
     })
     if (seq !== candSeq) return
     // 把末页最后一条审完后本页会空掉 —— 空态文案是「没有待审候选」，留着就是撒谎。
@@ -416,7 +461,7 @@ async function loadCandidates() {
       candPage.value -= 1
       return loadCandidates()
     }
-    cands.value = data.items
+    cands.value = filterByOwners(data.items, candAgents.value)
     candCount.value = data.count
     candHasMore.value = data.has_more
     candError.value = ''

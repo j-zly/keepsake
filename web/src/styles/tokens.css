@@ -499,6 +499,95 @@ html.dark {
 .filter-ctl .sel--agents {
   width: 240px;
 }
+/* ── 代理多选重建（12-10 用户点名：默认皮太丑）────────────────────────────
+   Element Plus 2.14 新版 select 的 DOM：外框 .el-select__wrapper（描边走
+   inset box-shadow，不是 border），选中项 .el-select__selected-item 内套
+   .el-tag（文本 .el-select__tags-text），折叠 +N 是 .el-tag--info。
+   下拉面板靠 popper-class="agents-popper" 跟随（teleport 到 body，父级
+   scoped 样式够不着）。只作用于 .sel--agents，不波及其它单/多选。 */
+.sel--agents .el-select__wrapper {
+  min-height: 34px;
+  padding: 4px 10px;
+  border-radius: var(--r-ctl);
+  background: var(--bg-elev);
+  box-shadow: 0 0 0 1px var(--border-2) inset;
+  transition: box-shadow 0.15s ease;
+}
+.sel--agents .el-select__wrapper:hover {
+  box-shadow: 0 0 0 1px var(--text-ghost) inset;
+}
+.sel--agents .el-select__wrapper.is-focused {
+  box-shadow: 0 0 0 1px var(--accent) inset;
+}
+.sel--agents .el-select__placeholder {
+  color: var(--text-faint);
+  font-size: 13px;
+}
+/* 选中 chip：圆角胶囊、浅蓝调、长名省略号，关闭钮悬停才重 */
+.sel--agents .el-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 148px;
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--r-chip);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+}
+.sel--agents .el-tag .el-select__tags-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sel--agents .el-tag .el-tag__close {
+  color: inherit;
+  opacity: 0.5;
+  background: transparent;
+}
+.sel--agents .el-tag .el-tag__close:hover {
+  opacity: 1;
+  color: var(--accent);
+  background: transparent;
+}
+/* +N 徽标：中性灰胶囊，与主 chip 同尺寸 */
+.sel--agents .el-tag--info {
+  background: var(--chip);
+  color: var(--text-dim);
+}
+/* 下拉面板：圆角+投影+条目胶囊化，选中项浅蓝底 */
+.agents-popper.el-popper {
+  padding: 6px;
+  border: 1px solid var(--border-2);
+  border-radius: 12px;
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-pop);
+}
+.agents-popper .el-select-dropdown__list {
+  padding: 0;
+}
+.agents-popper .el-select-dropdown__item {
+  height: 32px;
+  margin: 2px 0;
+  padding: 0 10px;
+  border-radius: var(--r-sm);
+  color: var(--text-dim);
+  font-size: 13px;
+  line-height: 32px;
+}
+.agents-popper .el-select-dropdown__item.is-hovering {
+  background: var(--panel-hover);
+  color: var(--text);
+}
+.agents-popper .el-select-dropdown__item.is-selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
 /* 搜索框左侧图标：走 el-input 的 prefix 插槽，跟文字同一行 */
 .search-ico {
   display: inline-flex;
