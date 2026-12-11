@@ -333,17 +333,19 @@ def ingest(args: argparse.Namespace) -> Dict[str, Any]:
     #: live = {(source_type, source_node, skill_name)}，清理判据的 live 集（v3 口径）
     live: Set[Tuple[Any, Any, Any]] = set()
 
-    src = _connect("KB_SRC_DSN", "KB_SRC_PASS_FILE", "/root/.kbpublisher.pass",
-                   host="127.0.0.1", port="5432", dbname="keepsake", user="kbpublisher",
-                   prefix="KB_SRC")
-    dst = _connect("KB_PG_DSN", "KB_PG_PASS_FILE", KB_PG_DEFAULT_PASS_FILE,
-                   host=KB_PG_DEFAULT_HOST, port=KB_PG_DEFAULT_PORT,
-                   dbname=KB_PG_DEFAULT_DBNAME, user=KB_PG_DEFAULT_USER,
-                   prefix="KB_PG")
-    # 分词对齐列探测：目标库有 text_seg ⇒ names 带 chunk_seg（落库顺手填词元串）；
-    # 老库没有 ⇒ 摘掉（写法退回 v3 口径）。目标库连接参数从 env 还原一份供探测；
-    # 🔴 探列 schema 走独立入参，**不许**塞进连接参数字典（非 DSN 分支
-    # connect(**params) 会把它当 libpq 连接选项展开 ⇒ 探列即崩）。
+    # ── 12-11 三连夜失败修复（A 案）────────────────────────────────────────
+    # 根因：180 PG `idle_in_transaction_session_timeout = 5min`；深夜
+    # embedder 维度探测/siliconflow 单行调用都能慢到 ~300s，原先连接先开、
+    # 探测与逐行 embedding 都在事务存活期里跑 → 服务端掐线 → `with src`
+    # 收口 COMMIT 处报 SSL connection has been closed unexpectedly（12-08
+    # 起每晚 05:35:2x PG 日志 FATAL 与 cron 失败时刻逐一吻合，psycopg2
+    # 发一条 SELECT 即 idle in transaction 已实测实锤）。
+    # 修法两件套：① 探列 + embedder 构造全部**前置到开库连接之前**；
+    # ② 两条长事务连接开好后立即本会话豁免空闲超时（逐行 embedding 期间
+    # src 事务天然空转，这是唯一它扛得住的写法；SET 失败 fail-open 不阻断）。
+    # 目标库连接参数从 env 还原一份供探测；🔴 探列 schema 走独立入参，
+    # **不许**塞进连接参数字典（非 DSN 分支 connect(**params) 会把它当
+    # libpq 连接选项展开 ⇒ 探列即崩）。
     _dst_params = _dst_conn_params()
     names = _seg_names(_dst_params, names,
                        schema=os.environ.get("KB_PG_SCHEMA", ""))
@@ -361,6 +363,22 @@ def ingest(args: argparse.Namespace) -> Dict[str, Any]:
             logging.getLogger(__name__).warning(
                 "kb_ingest: embedder 构造失败，本次灌入不写 embedding（词法入库照常）：%s", e)
             embedder = None
+
+    src = _connect("KB_SRC_DSN", "KB_SRC_PASS_FILE", "/root/.kbpublisher.pass",
+                   host="127.0.0.1", port="5432", dbname="keepsake", user="kbpublisher",
+                   prefix="KB_SRC")
+    dst = _connect("KB_PG_DSN", "KB_PG_PASS_FILE", KB_PG_DEFAULT_PASS_FILE,
+                   host=KB_PG_DEFAULT_HOST, port=KB_PG_DEFAULT_PORT,
+                   dbname=KB_PG_DEFAULT_DBNAME, user=KB_PG_DEFAULT_USER,
+                   prefix="KB_PG")
+    for _conn in (src, dst):
+        try:
+            with _conn.cursor() as _cur:
+                _cur.execute("SET idle_in_transaction_session_timeout = 0")
+        except Exception as e:                    # noqa: BLE001 — 豁免不掉照常跑（探测已前置，主险已除）
+            logging.getLogger(__name__).warning(
+                "kb_ingest: 空闲事务超时豁免未生效（继续，慢点顶多再赌一晚）：%s", e)
+            _conn.rollback()
     with src, src.cursor() as scur, dst, dst.cursor() as dcur:
         # ORDER BY：幂等对照要行序同构，逐字段对 JSON 才干净
         scur.execute("SELECT source_node, skill_name, category, sha256, body "
