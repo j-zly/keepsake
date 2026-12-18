@@ -55,12 +55,15 @@ import 的 `..api.audit` / `..govern.registry` / `..kb.service` 是 keepsake 自
 
 from __future__ import annotations
 
+import functools
 import inspect
 import json
 import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Protocol, Tuple, Union, runtime_checkable
+
+import anyio
 
 from mcp.server.fastmcp.exceptions import ToolError
 
@@ -106,6 +109,29 @@ __all__ = ["ToolError", "StorageIntrospection", "register_tools",
            "SEARCH_PREVIEW_CHARS", "CORE_PREVIEW_CHARS",
            "GOVERN_TOOLS", "GOVERN_DENIED", "MESSAGE_TOOLS", "KB_TOOLS",
            "TODO_TOOLS"]
+
+
+def _threaded(fn):
+    """把同步工具处理器包成「工作线程执行」，工具本体逻辑一字不动。
+
+    背景：mcp SDK 1.30 的 func_metadata 对同步函数是 `return fn(**arguments)`
+    内联执行 —— 同步处理器里的网络往返（嵌入/重排/PG）会把事件循环卡成
+    串行排队。包装后处理器跑在 worker 线程，事件循环只等 await，并发请求
+    不再互相阻塞（`/events` 流也不再被卡）。
+
+    注意 `functools.wraps` 必须保留：func_metadata 靠类型提示与
+    `inspect.signature` 解析生成参数 schema —— `wraps` 会拷贝
+    `__annotations__` 并写 `__wrapped__`，签名跟随原函数，schema 不回归。
+    协程函数直通不包（本来就是 async，没有内联阻塞问题）。
+    """
+    if inspect.iscoroutinefunction(fn):
+        return fn
+
+    @functools.wraps(fn)
+    async def wrapper(**kwargs):
+        return await anyio.to_thread.run_sync(functools.partial(fn, **kwargs))
+
+    return wrapper
 
 #: `memory_search` 结果里单条正文的截断长度（全文走 `memory_get` / resource）
 SEARCH_PREVIEW_CHARS = 300
@@ -1916,6 +1942,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
         name="memory_capabilities",
         description="记忆后端能力声明（version / core_tier / knn / dry_run_merge）。",
     )
+    @_threaded
     def _capabilities() -> Dict[str, Any]:
         _authorize("memory_capabilities")
         return memory_capabilities(provider)
@@ -1932,6 +1959,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
                     "screen=true 时先经 LLM 候选筛选（默认不筛；开启后结果里带 screened 说明）。"
                     "不传 screen 时按服务端的 default_on 偏好走；显式传 false 一律不筛。",
     )
+    @_threaded
     def _search(query: str, limit: int = 10,
                 screen: Optional[bool] = None,
                 since: str = "", until: str = "") -> Dict[str, Any]:
@@ -1945,6 +1973,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
         name="memory_get",
         description="按 key 取一条记忆的全文；key 不存在则报错。",
     )
+    @_threaded
     def _get(key: str) -> Dict[str, Any]:
         ident = _authorize("memory_get")
         return memory_get(provider, key,
@@ -1955,6 +1984,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
         name="memory_core_list",
         description="列出常驻层（core）记忆：条数 + 每条预览。",
     )
+    @_threaded
     def _core_list(preview_chars: int = CORE_PREVIEW_CHARS) -> Dict[str, Any]:
         ident = _authorize("memory_core_list")
         return memory_core_list(provider, preview_chars,
@@ -1975,6 +2005,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
                     "⚠️ 相似分是相对归一（top-1 恒为 1.0），seal 会批量退场同主题旧条，"
                     "只在对「这是同一事实的新版本」有把握时用。",
     )
+    @_threaded
     def _add(text: str, tags: str = "", idempotency_key: str = "",
              on_conflict: str = "") -> Dict[str, Any]:
         ident = _authorize("memory_add")
@@ -1993,6 +2024,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
                     "收到冲突请重新读、合并后再提交，不要硬写。"
                     "子代理只能改自己的条目（别人的条目一律拒）。",
     )
+    @_threaded
     def _update(key: str, text: str, expected_rev: Union[str, int],
                 tags: str = "") -> Dict[str, Any]:
         ident = _authorize("memory_update")
@@ -2007,6 +2039,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
                     "并回最新内容）。"
                     "子代理只能删自己的条目（别人的条目一律拒）。",
     )
+    @_threaded
     def _remove(key: str, expected_rev: Union[str, int], confirm: bool = False) -> Dict[str, Any]:
         ident = _authorize("memory_remove")
         return memory_remove(provider, key, confirm,
@@ -2018,6 +2051,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
         name="memory_merge",
         description="合并记忆条目。默认 dry_run=True 只统计；实跑需 confirm = 当前 core 条数。",
     )
+    @_threaded
     def _merge(dry_run: bool = True, confirm: str = "") -> Dict[str, Any]:
         _authorize("memory_merge")
         return memory_merge(provider, dry_run, confirm)
@@ -2027,6 +2061,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
         description="遗忘过期记忆条目。默认 dry_run=True 只统计；实跑需 confirm = 当前记忆条目总数。"
                     "仅主代理可用（批处理治理面）。",
     )
+    @_threaded
     def _forget(dry_run: bool = True, confirm: str = "") -> Dict[str, Any]:
         ident = _authorize("memory_forget")
         return memory_forget(provider, dry_run, confirm,
@@ -2044,6 +2079,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
                     "source_type 缺省 agent（只能 agent / manual —— skill 是夜间"
                     "灌入器的地盘，代理不许写）。",
     )
+    @_threaded
     def _kb_store(title: str, content: str, tags: str = "",
                   source_type: str = "agent") -> Dict[str, Any]:
         ident = _authorize("kb_store")
@@ -2059,6 +2095,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
                     "screen=true 时先经 LLM 候选筛选（默认不筛；开启后结果里带 screened 说明）。"
                     "不传 screen 时按服务端的 default_on 偏好走；显式传 false 一律不筛。",
     )
+    @_threaded
     def _kb_search(query: str, limit: int = 10,
                    screen: Optional[bool] = None) -> Dict[str, Any]:
         ident = _authorize("kb_search")
@@ -2072,6 +2109,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
         description="按 id 取一篇知识库文档的详情（标题 + 全文 + 归属）。"
                     "看不到的文档按「不存在」回。",
     )
+    @_threaded
     def _kb_get(id: Union[str, int]) -> Dict[str, Any]:
         ident = _authorize("kb_get")
         return kb_get(id,
@@ -2084,6 +2122,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
         description="删一篇知识库文档。必须 confirm=True，否则拒绝。"
                     "子代理只能删自己名下的文档（别人的一律拒）。",
     )
+    @_threaded
     def _kb_remove(id: Union[str, int], confirm: bool = False) -> Dict[str, Any]:
         ident = _authorize("kb_remove")
         return kb_remove(id, confirm,
@@ -2099,6 +2138,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
         description="给另一个已批准代理发一条私信（对方用 message_inbox 收）。"
                     "正文 ≤4000 字符；thread_id 留空自动生成并回显。",
     )
+    @_threaded
     def _message_send(to: str, content: str, thread_id: str = "") -> Dict[str, Any]:
         caller, mbox = _message_ctx(gate, box, "message_send")
         return message_send(registry, mbox, caller, to, content, thread_id)
@@ -2107,6 +2147,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
         name="message_inbox",
         description="取收件箱里的私信（默认只取未读；**取走即算已读**）。",
     )
+    @_threaded
     def _message_inbox(unread_only: bool = True, limit: int = 20) -> List[Dict[str, Any]]:
         caller, mbox = _message_ctx(gate, box, "message_inbox")
         return message_inbox(mbox, caller, unread_only=unread_only, limit=limit)
@@ -2115,6 +2156,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
         name="message_recent",
         description="看与某个代理的双向最近消息（含自己发的；不会改动已读状态）。",
     )
+    @_threaded
     def _message_recent(peer: str, limit: int = 20) -> List[Dict[str, Any]]:
         caller, mbox = _message_ctx(gate, box, "message_recent")
         return message_recent(mbox, caller, peer, limit=limit)
@@ -2128,6 +2170,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
                     "必须在册且已批准）。due 是 ISO 日期（YYYY-MM-DD，可空）。"
                     "返回 {id, owner, status}。",
     )
+    @_threaded
     def _todo_add(title: str, detail: str = "", owner: str = "",
                   due: str = "") -> Dict[str, Any]:
         ident = _authorize("todo_add")
@@ -2140,6 +2183,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
                     "与你有关的（owner 或 creator 是你）；主代理看得到全部。"
                     "每条带 due_state（none/soon/overdue，到期口径由后端算）。",
     )
+    @_threaded
     def _todo_list(scope: str = SCOPE_OPEN,
                    limit: int = TODO_DEFAULT_LIMIT) -> List[Dict[str, Any]]:
         ident = _authorize("todo_list")
@@ -2151,6 +2195,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
         description="把一条待办标成已完成（status=done）；也可传 status=obsolete "
                     "标废弃、status=open 重新打开。只有归属人、记录人或主代理能改。",
     )
+    @_threaded
     def _todo_done(id: int, status: str = STATUS_DONE) -> Dict[str, Any]:
         ident = _authorize("todo_done")
         return todo_set_status(todos, registry, str(ident.get("agent_id") or ""),
@@ -2164,6 +2209,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
             name="agent_list",
             description="列出全部代理（role/status/凭据提示/读写计数），含待审数量。仅主代理可用。",
         )
+        @_threaded
         def _agents() -> Dict[str, Any]:
             _govern_identity(gate, registry, "agent_list")
             return agent_list(registry)
@@ -2174,6 +2220,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
                         "已批准的代理再批会拒（不换发）；要换发请显式 reissue=true（旧凭据随即失效）。"
                         "仅主代理可用。",
         )
+        @_threaded
         def _agent_approve(agent_id: str, reissue: bool = False) -> Dict[str, Any]:
             _govern_identity(gate, registry, "agent_approve")
             return agent_approve(registry, agent_id, reissue=reissue)
@@ -2182,6 +2229,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
             name="agent_revoke",
             description="吊销代理（旧凭据立即作废）。confirm 必须等于 agent_id 前 8 位。仅主代理可用。",
         )
+        @_threaded
         def _agent_revoke(agent_id: str, confirm: str = "") -> Dict[str, Any]:
             _govern_identity(gate, registry, "agent_revoke")
             return agent_revoke(registry, agent_id, confirm)
@@ -2190,6 +2238,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
             name="agent_set_role",
             description="改角色（primary 全库唯一，置 primary 自动降旧主）。confirm 必须等于完整 agent_id。仅主代理可用。",
         )
+        @_threaded
         def _agent_set_role(agent_id: str, role: str, confirm: str = "") -> Dict[str, Any]:
             _govern_identity(gate, registry, "agent_set_role")
             return agent_set_role(registry, agent_id, role, confirm)
@@ -2198,6 +2247,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
             name="agent_set_exclude",
             description="开关「该代理的条目进不进主脑上下文」。exclude=true 表示排除。仅主代理可用。",
         )
+        @_threaded
         def _agent_set_exclude(agent_id: str, exclude: bool = False) -> Dict[str, Any]:
             _govern_identity(gate, registry, "agent_set_exclude")
             return agent_set_exclude(registry, agent_id, exclude)
@@ -2207,6 +2257,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
             description="开关「该代理的记忆共享不共享给别的已批准代理」。"
                         "enabled=true 表示共享（只影响读可见性）。仅主代理可用。",
         )
+        @_threaded
         def _agent_set_share(agent_id: str, enabled: bool = False) -> Dict[str, Any]:
             _govern_identity(gate, registry, "agent_set_share")
             return agent_set_share(registry, agent_id, enabled)

@@ -260,14 +260,15 @@ FRAGMENT_COLUMNS = (
 #
 #  为什么是这些数：
 #   * `min_size=1` —— 平时只养一条（省 PG 的连接槽），不够时池子自己长；
-#   * `max_size=8` —— 现有并发度上界：检索那两路并行（主线程 + 2 worker）
-#     再加控制台/API 的并发请求，8 条够用；真要更高就调这里（**池会排队**，
+#   * `max_size=24` —— 并发度上界：MCP 同步工具已线程化，并发调用各占一个
+#     工作线程同时借连接，再加检索那两路并行（主线程 + 2 worker）与控制台/API
+#     的并发请求，原来的 8 条不够用；真要更高就调这里（**池会排队**，
 #     借不到就抛 PoolTimeout ⇒ 走 fail-closed，文案说清楚「服务端暂时读不到」）。
 #   * `max_idle=60` —— 空闲超过 60s 就回收（不占着 PG 的连接槽）；
 #   * `max_lifetime=3600` —— 连接最长活 1 小时，到期换新（防长连累积的半死状态）。
 # --------------------------------------------------------------------------
 POOL_MIN_SIZE = 1
-POOL_MAX_SIZE = 8
+POOL_MAX_SIZE = 24
 POOL_MAX_IDLE_S = 60.0
 POOL_MAX_LIFETIME_S = 3600.0
 #: 借连接的等待上限（秒）—— 超过就抛 PoolTimeout（fail-closed，不静默降级）
@@ -277,7 +278,7 @@ POOL_CHECKOUT_TIMEOUT_S = 30.0
 #
 #   Hermes 网关**每起一个会话就实例化一次 KeepsakeProvider** → 各自
 #   `storage_from_config` 建一个 PgStorage → 各带一个自己的 ConnectionPool
-#   （min1/max8）。会话销毁时 `provider.shutdown()` 未必被宿主调用 ⇒ 池与连接
+#   （min1/max24）。会话销毁时 `provider.shutdown()` 未必被宿主调用 ⇒ 池与连接
 #   就滞留。实测：网关进程（uptime 6.5h）对 180:5432 挂了 95 条连接，其中
 #   73 条纯 idle>1h；180 的 max_connections=100 被打满 ⇒ kb 读写全阻。
 #   服务端闲时回收只是止血，根治只有一个办法：**同一 DSN 全进程只有一个池**，
