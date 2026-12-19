@@ -2439,10 +2439,21 @@ class KeepsakeProvider(MemoryProvider):
         **绝不因治理失败而拦住对话**（与本文件其余注入路径同款 fail-open）：
         注册表不可用时 `self._registry` 留 None，写闸据此 fail-closed 按 sub
         （见 `_registry_is_primary`）—— 记忆写入降级，人还能用。
+
+        .NET 桥模式（2026-12-19）：registry/messaging 的 python 实现直接握
+        psycopg 事务游标（`_tx/_ro`）执行 SQL，不经存储原语，桥无法替身——
+        且身份反查、凭据闸、私信信箱在 .NET 服务端本来就有权威实现（ksk_ 凭据
+        过闸即角色）。故桥模式整体跳过本地装配，身份按 config `is_primary` 种子。
         """
         # 本进程自己的身份（注册表登记 / 未读私信提醒都要用）。
 #  放在最前面：注册表不可用时身份仍然成立（提醒是附加值，不该被注册表带崩）。
         self._agent_id = str(cfg.get("agent_id") or self._agent_id or "")
+        if callable(getattr(self._storage, "turn_ingest", None)):
+            self._bridge_mode = True
+            logger.info(
+                "keepsake: 桥模式——治理/信箱本地装配跳过（服务端承接），"
+                "身份按配置种子 is_primary=%s", bool(cfg.get("is_primary", False)))
+            return
         # storage** ⇒ 不另开连接、不另拼 DSN。装配失败也不拦对话（提醒是附加值）。
         try:
             self._keepsake_messaging = Messaging(self._storage)
