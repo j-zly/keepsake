@@ -17,10 +17,12 @@ import json as _json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, TYPE_CHECKING
 
 from .embedder import Embedder, create_embedder, resolve_embedder_api_key
 from .base import StorageBase
+if TYPE_CHECKING:  # 仅注解用（bridge 是 duck-type 替身，运行时延迟导入）
+    from .bridge_storage import StorageBridge
 from .shared import (
     DECAY_HALF_DAYS,
     FEEDBACK_NEGATIVE_PENALTY,
@@ -74,7 +76,9 @@ def load_config(path: Optional[str] = None) -> Dict[str, Any]:
 
 BACKEND_POSTGRES = "postgres"
 BACKEND_SQLITE = "sqlite"
-_VALID_BACKENDS = (BACKEND_POSTGRES, BACKEND_SQLITE)
+#: .NET 版 Keepsake 存储桥（2026-12-19 切流形态；回滚=改回 postgres）
+BACKEND_BRIDGE = "bridge"
+_VALID_BACKENDS = (BACKEND_POSTGRES, BACKEND_SQLITE, BACKEND_BRIDGE)
 
 #: BM25 候选池默认值（工厂两条分支共用，与 pg.py 的同名常量同值）。
 DEFAULT_BM25_LIMIT = 200
@@ -153,7 +157,7 @@ def _resolve_knobs(cfg: Dict[str, Any], kwargs: Dict[str, Any]) -> Dict[str, Any
 
 # def 行故意保持单行：cron/脚本入口的首参名（config_path）被验收门禁逐字匹配，
 #    折行会被判成「既有签名丢了」。参数含义见下面 docstring。
-def storage_from_config(config_path: Optional[str] = None, *, config: Optional[Dict[str, Any]] = None, **kwargs: Any) -> StorageBase:
+def storage_from_config(config_path: Optional[str] = None, *, config: Optional[Dict[str, Any]] = None, **kwargs: Any) -> "StorageBase | StorageBridge":
     """按 config.json 构造存储后端（**含 embedder**）——cron/脚本统一入口。
 
     历史教训：脚本各自手搓存储构造**漏传 embedder**
@@ -165,7 +169,9 @@ def storage_from_config(config_path: Optional[str] = None, *, config: Optional[D
       config:   调用方手上已有 cfg 时直接复用，省一次读盘（provider 走这条）
       **kwargs: 10 个排序权重键按 kwargs > cfg 顶层 > 模块常量 合并
                 （见 _KNOB_SPECS / _resolve_knobs），两支共用同一份实现。"""
-    path = Path(config_path or DEFAULT_KEEPSAKE_CONFIG)
+    # KEEPSAKE_CONFIG 与 provider/config_path 同优先级链（2026-12-19 对齐：
+    # 此前脚本走 factory 时不吃 env，bridge 切流需给遗留 python cron 钉旧后端）
+    path = Path(config_path or os.environ.get("KEEPSAKE_CONFIG") or DEFAULT_KEEPSAKE_CONFIG)
     cfg: Dict[str, Any] = {}
     if isinstance(config, dict):
         cfg = config
@@ -176,6 +182,12 @@ def storage_from_config(config_path: Optional[str] = None, *, config: Optional[D
             logger.warning("storage: 读配置失败 %s: %s", path, e)
 
     backend = resolve_backend(cfg)
+    if backend == BACKEND_BRIDGE:
+        # .NET 桥：检索/排序/嵌入智能全在 .NET 侧（双臂 RRF + bge-m3 + rerank），
+        # 本进程只留透传；embedder/排序权重 kwargs 在此模式无意义，忽略。
+        from .bridge_storage import build_bridge  # 延迟导入，同其余分支
+
+        return build_bridge(cfg)
     # 两个分支共用同一个值（kwargs 显式传入时 kwargs 胜出，与 _resolve_knobs 同款口径）。
     max_content_len = kwargs.get("max_content_len")
     if max_content_len is None:

@@ -1713,6 +1713,14 @@ class KeepsakeProvider(MemoryProvider):
         if not self._storage or not user_content or not user_content.strip():
             return
         text = user_content.strip()
+        # .NET 桥模式（2026-12-19）：本地闸门/提炼管线整体退役，
+        # 两回合原样投 .NET 队列，由 distill_sweep 班车承接提炼（fail-open）。
+        ingest = getattr(self._storage, "turn_ingest", None)
+        if callable(ingest):
+            ingest(session_id, "user", text)
+            if assistant_content and assistant_content.strip():
+                ingest(session_id, "assistant", assistant_content.strip())
+            return
         decision, existing_meta = self._gate_decide(text, "turn_memory")
         if decision.action == "reject":
             return
