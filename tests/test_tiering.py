@@ -42,6 +42,7 @@ from keepsake.core.tiering import (
     CORE_TAG,
     DEMOTE_CANDIDATE_TAG,
     is_explicit_core,
+    nominated_on,
     resolve_tiering,
     run_tiering,
     validate_tiering,
@@ -195,6 +196,29 @@ def test_规则一_提名标带来源与提名日(storage):
     run_tiering(storage, cfg, dry_run=False, now=NOW)
     tags = _tags(storage, "memory:frag:hot")
     assert f"{AUTO_HOT_PREFIX}:2026-10-16" in tags, "提名标必须带提名日（挂多久了全靠它）"
+
+
+def test_提名日取最新戳_驳回后再提名钟重置(storage):
+    """12-19 实弹回归钉（用户定案口径）：提名写标只追加不清旧戳，`nominated_on`
+    必须取 **max** 日期——否则「12-12 提名 → 12-19 驳回 → 再提名」的观察钟仍锚在
+    旧日，age≥7 直接即批，7 天观察期归零（事故行 memory:frag:9302cda20415）。"""
+    # 单元形：乱序双戳取最新
+    assert nominated_on({"tags": f"tier:auto-hot:2026-12-12,core,tier:auto-hot:2026-12-19"}
+                        ) == datetime(2026, 12, 19, tzinfo=timezone.utc)
+    # 行为形：被驳高命中行再提名 → 满窗判定必须走**新**提名日 ⇒ 本轮只 pending 不 approve
+    _seed(storage, [{"key": "memory:frag:hot", "content": "热门条目" * 10,
+                     "tags": f"demo,{AUTO_HOT_PREFIX}:2026-10-01,tier:auto-rejected:2026-10-09"}])
+    _seed_hits(storage, "memory:frag:hot", 9)
+    cfg = {"tiering": {"enabled": True,
+                       "promote_nominate": {"window_days": 7, "nominate_min_hits": 5},
+                       "promote_auto": {"review_window_days": 7, "promote_approve_hits": 9}},
+           "retrieval": {"core_char_budget": 1000}}
+    stats = run_tiering(storage, cfg, dry_run=False, now=NOW)
+    assert stats["nominate"]["count"] == 1, "被驳且命中达标的行允许再提名"
+    ar = stats["auto_review"]
+    assert ar["approved_count"] == 0, "🔴 观察钟必须从再提名日(10-16)重数，禁止当日即批"
+    assert ar["still_pending"] == 1
+    assert f"{AUTO_HOT_PREFIX}:2026-10-16" in _tags(storage, "memory:frag:hot")
 
 
 def test_规则一_已是候选的不重复打(storage):
@@ -1166,37 +1190,9 @@ def test_settings_开关真生效后status变true(client):
     assert r.status_code == 200
     assert c.get("/api/v1/tiering/status", headers=AUTH).json()["enabled"] is False
 
-
 # ---------------------------------------------------------------------------
-# cron 脚本：enabled=false 时干净退出（cron 不报红）
+# （12-19 退役）cron 脚本用例随 scripts/tiering_cron.py 一并删除：
+#  tiering 班车已由 keepsake-net CronRunner `tiering_sweep` 承接（a7d27fd 上线），
+#  「enabled=false 干净跳过」语义在 .NET KeepsakeTieringTest T13 断言覆盖。
 # ---------------------------------------------------------------------------
 
-def _load_cron_script(name: str = "tiering_cron"):
-    """按路径加载 `scripts/tiering_cron.py`（sys.path 补齐逻辑在脚本自身）。"""
-    import importlib.util
-    from pathlib import Path
-
-    script = Path(__file__).resolve().parents[1] / "scripts" / "tiering_cron.py"
-    spec = importlib.util.spec_from_file_location(name, str(script))
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def test_cron脚本_关着时打skipped并退出0(tmp_path, monkeypatch, capsys):
-    mod = _load_cron_script()
-    cfg = tmp_path / "config.json"
-    cfg.write_text(json.dumps({"tiering": {"enabled": False}}), encoding="utf-8")
-    monkeypatch.setenv("KEEPSAKE_CONFIG", str(cfg))
-
-    assert mod.main(["--dry"]) == 0
-    assert json.loads(capsys.readouterr().out)["skipped"] == "disabled"
-    assert mod.main(["--run"]) == 0
-    assert json.loads(capsys.readouterr().out)["skipped"] == "disabled"
-
-
-def test_cron脚本_dry与run互斥且必选():
-    mod = _load_cron_script("tiering_cron_args")
-    for argv in ([], ["--dry", "--run"]):
-        with pytest.raises(SystemExit):
-            mod.main(argv)

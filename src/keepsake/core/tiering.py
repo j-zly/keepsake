@@ -451,17 +451,24 @@ def _add_tag(tags: List[str], tag: str) -> List[str]:
 
 
 def nominated_on(row: Dict[str, Any]) -> Optional[datetime]:
-    """**晋升**链的提名时刻：`tier:auto-hot:<日期>` 标签上的日期；没有则 None。
+    """**晋升**链的提名时刻：所有 `tier:auto-hot:<日期>` 戳里的**最新日期**；没有则 None。
 
      只服务 `promote_nominate` / `promote_auto` 两条链。时效降级轨的提名时刻
     走 `stale_nominated_on()`（前缀 `tier:demote-nominated`）—— 两者语义不同，
-    共用一个前缀会让「几个月前被提名升常驻」被读成「刚被提名退层」。"""
+    共用一个前缀会让「几个月前被提名升常驻」被读成「刚被提名退层」。
+
+    取 **max** 而非首个：提名写标只追加新日期、不清旧戳（12-19 实弹事故
+    `memory:frag:9302cda20415` 实证），按 tag 序取首个会把「驳回后再提名」
+    的钟锚在**首次**提名日 ⇒ 观察期归零、当日即批。用户 12-19 定案口径 =
+    「再提名日起重新数满 7 天」（10-18 拍板原文的落地）。命中锚点
+    `_hits_since_nomination` 随本函数走，自动同址。"""
+    latest: Optional[datetime] = None
     for t in tag_list(row.get("tags")):
         if t.startswith(AUTO_HOT_PREFIX + ":"):
             day = _parse_ts(t.rsplit(":", 1)[-1] + "T00:00:00+00:00")
-            if day:
-                return day
-    return None
+            if day and (latest is None or day > latest):
+                latest = day
+    return latest
 
 
 def stale_nominated_on(row: Dict[str, Any]) -> Optional[datetime]:
