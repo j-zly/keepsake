@@ -577,7 +577,8 @@ def test_新建缺confirm_400(client, live_sched):
 
 # ---------------------------------------------------------------- 种子更名（scheduler_page_ui_fix）
 #
-# 四条班车的 name 统一成中文（页面可见文案）；id / schedule / func / timeout 逐字不动。
+# 班车的 name 统一成中文（页面可见文案）；id / schedule / func / timeout 逐字不动。
+# （2026-12-20 ks-synonyms 班车退役，种子清单剩三条 —— 退役单 ks_synonym_retire。）
 # 🔴 种子同步**不覆盖已存在的任务**（保住暂停态）⇒ 现网 jobstore 里那四行还挂着旧名，
 # 要等主脑清掉那四行（不留墓碑）再重启 console，_sync_jobs 才按新种子重建。
 # 本节钉的是**种子侧**的口径：重建出来的 name 必须是新值。
@@ -598,13 +599,12 @@ def test_种子重建后_name是中文新值(live_sched, monkeypatch):
         "ks-distill": "记忆提炼",
         "ks-maintenance": "合并 · 遗忘（维护）",
         "ks-tiering": "记忆分级班车",
-        "ks-synonyms": "同义词总线",
     }
 
 
-def test_现役四条_重启重建后func与调度逐字不变(live_sched, monkeypatch):
-    """🔴 红线：func 形态与**现役四条**（ks-distill / ks-maintenance /
-    ks-tiering / ks-synonyms）行为零变化 —— 重启调度后仍照常注册，且
+def test_现役三条_重启重建后func与调度逐字不变(live_sched, monkeypatch):
+    """🔴 红线：func 形态与**现役三条**（ks-distill / ks-maintenance /
+    ks-tiering）行为零变化 —— 重启调度后仍照常注册，且
     func / schedule / timeout 逐字不动（动 id = 换一条车）。"""
     monkeypatch.setattr(bus, "BUS_JOBS", REAL_BUS_JOBS)
     for jd in REAL_BUS_JOBS:
@@ -625,16 +625,17 @@ def test_种子更名只动name_其余字段逐字不动():
     """🔴 只许改 name：id / schedule / timeout 一字都不能动
     （动 id = 换一条车，墓碑都拦不住）。
 
-    执行方式（2026-11-16 bus_inprocess_pure_code）：四条种子**全部**是
+    执行方式（2026-11-16 bus_inprocess_pure_code）：现役种子**全部**是
     **func 形态**（``"模块:可调用"``），**不许再有 cmd**（壳脚本形态退役）。
+    （2026-12-20 起 synonyms 班车退役，清单钉死三条 —— 防复活。）
     """
     expect = {
         "ks-distill": ("15 * * * *", 1800, "keepsake.buses.distill:run"),
         "ks-maintenance": ("0 */2 * * *", 1800, "keepsake.buses.maintenance:run"),
         "ks-tiering": ("30 4 * * *", 900, "keepsake.buses.tiering:run"),
-        "ks-synonyms": ("0 */8 * * *", 3600, "keepsake.buses.synonyms:run"),
     }
     assert {j["id"] for j in REAL_BUS_JOBS} == set(expect)
+    assert "ks-synonyms" not in {j["id"] for j in REAL_BUS_JOBS}  # 退役车不许回来
     for j in REAL_BUS_JOBS:
         sched, timeout, func = expect[j["id"]]
         assert j["schedule"] == sched, j["id"]
@@ -841,7 +842,7 @@ def test_注册面_旧形态_拒注册(live_sched):
 def test_加载面_存量旧形态_拒执行并ERROR点名(live_sched, caplog):
     """🔴 防复活闸（加载面）：jobstore 里出现旧形态 ⇒ 停摆（不再发车）+ 日志点名。
 
-    理论上不该存在（现役四条全是 func 形态）—— 出现即数据被外部写过：
+    理论上不该存在（现役三条全是 func 形态）—— 出现即数据被外部写过：
     fail-closed，不猜、不迁移、不执行。
     """
     import logging

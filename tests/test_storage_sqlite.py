@@ -288,8 +288,8 @@ def test_store_writes_float32_blob_with_embedder(tmp_path):
 
 @pytest.mark.parametrize("name,args", [
     # 批 2 起 search / search_bm25 / match_* / get_hot_topics / entity_timeline 已实现，
-    # 批 3 起 discover_synonyms / generate_jieba_dict 也已实现（见下方批 3 段），
-    # 不再是留桩。仍在留桩的必须**显式可辨识**。
+    # 批 3 起 generate_jieba_dict 也已实现（discover_synonyms 已于 2026-12-20
+    # 退役，见下方批 3 段），不再是留桩。仍在留桩的必须**显式可辨识**。
     ("search_knn", ("q",)),
 ])
 def test_stub_methods_raise_not_implemented(store, name, args):
@@ -1602,7 +1602,6 @@ def test_maintenance_primitives_raise_when_schema_not_ready(tmp_path):
                      lambda: s.write_fragments_batch([{"key": "k", "content": "c"}]),
                      lambda: s.update_fragment_fields("k", {"level": "2"}),
                      lambda: s.delete_fragments_batch(["k"]),
-                     lambda: s.discover_synonyms(),
                      lambda: s.generate_jieba_dict(str(tmp_path / "d.txt"))):
             with pytest.raises(StorageNotReadyError):
                 call()
@@ -1611,23 +1610,9 @@ def test_maintenance_primitives_raise_when_schema_not_ready(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 批 3 B3：同义词与词典
+# 批 3 B3：同义词与词典（discover_synonyms 写面已于 2026-12-20 退役 ——
+# 相关用例随退役单移除；查询侧 `_load_synonym_map` 的用例保留）
 # ---------------------------------------------------------------------------
-
-def test_discover_synonyms_writes_ks_synonym(maint_store):
-    """同义词自动发现：真写 `ks_synonym`，返回统计与 `degraded`。"""
-    rows = [{"key": f"memory:frag:{i:04d}",
-             "content": "备份 策略 轮换 保留 天数 校验 和 恢复 演练"}
-            for i in range(4)]
-    assert maint_store.write_fragments_batch(rows) == 4
-
-    stats = maint_store.discover_synonyms(rebuild=True)
-    assert stats["rebuild"] is True
-    assert stats["scanned_fragments"] == 4
-    assert stats["discovered_groups"] > 0, stats
-    assert stats["degraded"] == [], f"健康路径不该有降级: {stats['degraded']}"
-    terms = {t for (t,) in _frags(maint_store, "SELECT term FROM ks_synonym")}
-    assert "备份" in terms and "策略" in terms, sorted(terms)[:20]
 
 
 def test_synonym_map_is_loaded_as_json_not_character_soup(maint_store):
@@ -1662,76 +1647,6 @@ def test_synonym_broken_row_is_skipped_loudly(maint_store, caplog):
     assert any("格式非法" in r.getMessage() for r in caplog.records), \
         [r.getMessage() for r in caplog.records]
     assert "坏的" in m, "坏行应保留 term 占位（只是没同义词），不得整行消失"
-
-
-def test_discover_synonyms_rebuild_clears_and_incremental_keeps_manual(maint_store):
-    """rebuild=True 清表重建；默认增量保留手动已有项（不被自动发现覆盖）。"""
-    rows = [{"key": f"memory:frag:{i:04d}",
-             "content": "备份 策略 轮换 保留 天数 校验 和 恢复 演练"}
-            for i in range(4)]
-    maint_store.write_fragments_batch(rows)
-
-    with maint_store._lock:
-        maint_store._db().execute(
-            "INSERT INTO ks_synonym (term, synonyms) VALUES (?, ?)",
-            ("手动词", json.dumps(["手工伙伴"], ensure_ascii=False)))
-
-    incremental = maint_store.discover_synonyms(rebuild=False)
-    assert incremental["rebuild"] is False
-    assert _frags(maint_store,
-                  "SELECT synonyms FROM ks_synonym WHERE term='手动词'")[0][0], \
-        "增量模式必须保留手动添加项"
-
-    maint_store.discover_synonyms(rebuild=True)
-    assert not _frags(maint_store, "SELECT term FROM ks_synonym WHERE term='手动词'"), \
-        "rebuild=True 必须洗掉历史项"
-
-
-def test_discover_synonyms_denoises_short_ascii_and_stopwords(maint_store):
-    """降噪口径与 Redis 侧同源：**对分词器字面输出零假设**。
-
-    🔴 本仓库的老坑：断言 `assert "embedding" in terms` 依赖 jieba 把 `embedding`
-    切成一个整词。有用户词典（`~/.config/keepsake/jieba_dict.txt`）的机器上它会被
-    切成 `em be dd in g` ⇒ 断言必红，而无词典的机器绿 —— 同一份代码两台机两种结论。
-    （现场证据 /tmp/ks_sq_p31_red.txt。）
-
-    这里改成断言与词典无关的不变量：用**同一条降噪判据 + 同一个分词入口**先算出
-    「实际 token 集合」，再断言「该滤的滤掉了、该进的都进了」，两边口径同源。
-    """
-    import jieba
-    from keepsake.splitter import _STOP_WORDS
-    from keepsake.storage_sqlite import _DENOISE_STOPWORDS, _is_pure_ascii_short
-
-    def keep(w):                      # 与 discover_synonyms 里那条判据逐条同源
-        return (len(w) >= 2 and w not in _STOP_WORDS and w not in _DENOISE_STOPWORDS
-                and not w.isdigit() and not _is_pure_ascii_short(w))
-
-    content = "no no to in of embedding model 备份 策略 embedding model 备份 策略"
-    rows = [{"key": f"memory:frag:{i:04d}", "content": content} for i in range(4)]
-    assert maint_store.write_fragments_batch(rows) == 4
-    stats = maint_store.discover_synonyms(rebuild=True)
-
-    raw = set(jieba.lcut(content))                 # 本机词典下的**实际**切词结果
-    survivors = {w for w in raw if keep(w)}       # 过了降噪判据的（即实现里的候选前集）
-    noise = raw - survivors
-    assert len(survivors) >= 2, f"样例语料至少留下 2 个候选词，实测 {sorted(raw)}"
-    assert noise, f"样例语料应当能造出碎渣词，实测 {sorted(raw)}"
-
-    terms = {t for (t,) in _frags(maint_store, "SELECT term FROM ks_synonym")}
-    # 🔴 2026-10 ks_en_stem：同义词表的**英文词条按词干存**（"embedding" → "emb"），
-    #    而降噪判据仍作用在**分词器的字面输出**上 ⇒ 表里的词 = 存活词的**词干**。
-    #    降噪的意图（碎渣词不许进表）原样保留。
-    from keepsake.splitter import stem_english
-    expected = {stem_english(w) for w in survivors}
-    # 该滤的：被降噪判据滤掉的 token（含纯 ASCII 短词/内置虚词）一个都不许进表
-    assert not (noise & terms), f"碎渣词混进了同义词表: {sorted(noise & terms)}"
-    assert terms <= expected, f"表里有没走降噪判据的词: {sorted(terms - expected)}"
-    # 该进的：每条记忆条目都出现的候选词两两共现 >= min_co_occurrence ⇒ 必成对进表
-    assert expected <= terms, f"该进的候选词没进表: {sorted(expected - terms)}"
-    # stats 自洽：表里几行就报几个词条
-    assert stats["degraded"] == [], stats["degraded"]
-    assert stats["total_terms"] == len(terms), stats
-    assert stats["discovered_groups"] >= 1, stats
 
 
 def test_generate_jieba_dict_writes_loadable_format(maint_store, tmp_path):
@@ -1772,8 +1687,12 @@ def test_generate_jieba_dict_includes_synonym_terms(maint_store, tmp_path):
     assert "手工罕见词 3 nz" in body, body
 
 
-def test_maintenance_scan_leaves_degraded_trace_on_partial_read(maint_store, monkeypatch, caplog):
-    """🔴 铁律 4：分页原语 fail-open 时，覆盖度自检必须把「扫到一半」变成可辨识返回值。"""
+def test_maintenance_scan_leaves_degraded_trace_on_partial_read(maint_store, monkeypatch, caplog, tmp_path):
+    """🔴 铁律 4：分页原语 fail-open 时，覆盖度自检必须把「扫到一半」变成可辨识返回值。
+
+    （discover_synonyms 写面已退役 —— 同一条覆盖度自检挂在 generate_jieba_dict
+    上验，它走同一组 `_iter_fragment_contents` / `_scan_coverage_note`。）
+    """
     maint_store.write_fragments_batch(
         [{"key": f"memory:frag:{i:04d}", "content": f"备份 策略 轮换 校验 恢复 演练 {i}"}
          for i in range(6)])
@@ -1789,7 +1708,7 @@ def test_maintenance_scan_leaves_degraded_trace_on_partial_read(maint_store, mon
 
     monkeypatch.setattr(maint_store, "get_fragments_batch", lossy_batch)
     with caplog.at_level(logging.WARNING, logger="keepsake.storage_sqlite"):
-        stats = maint_store.discover_synonyms(rebuild=True)
+        stats = maint_store.generate_jieba_dict(str(tmp_path / "degraded_dict.txt"))
     assert stats["degraded"], "整页读失败却没有降级留痕 ⇒ 静默少做一半活"
     assert any("覆盖不全" in d for d in stats["degraded"]), stats["degraded"]
     assert any("降级" in r.getMessage() for r in caplog.records)

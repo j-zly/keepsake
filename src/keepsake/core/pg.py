@@ -5,8 +5,9 @@
     correct_fragments / supersede_fragment / record_feedback / get_hot_topics /
     match_hot_topics / match_attention / entity_timeline / close / health_check /
     **search / search_bm25 / search_knn**
-    —— 批 3 —— **discover_synonyms / generate_jieba_dict**（语料维护，与
-    SQLite 侧逐条等价；判定链在 `storage_shared` 共用，不在本文件）
+    —— 批 3 —— **generate_jieba_dict**（语料维护，与 SQLite 侧逐条等价；
+    判定链在 `storage_shared` 共用，不在本文件）。discover_synonyms 已于
+    2026-12-20 退役（写面只留拒收桩，见本文件语料维护节）
   **未实现且显式抛错**：无（PG 侧不再有 NotImplementedError 的方法）。
 
 ## 检索怎么做的（零 PG 中文扩展）
@@ -131,7 +132,6 @@ from .shared import (          # 与 Redis 共用的检索后处理（同一批�
     rerank_with_decay,
     scoring_now_ts,
     stamp_owner_tag,
-    stem_synonym_map,
     TRGM_FALLBACK_SCORE,
     tag_match_sql,
     tag_not_match_sql as _tag_not_match_sql,
@@ -139,15 +139,10 @@ from .shared import (          # 与 Redis 共用的检索后处理（同一批�
     visibility_filter_sql,
     UNATTRIBUTED_AGENT,
     # 语料维护的纯计算（与 SQLite 侧同一批函数对象，见 storage_shared 的说明）
-    accumulate_co_occurrence,
     accumulate_word_freq,
-    discover_synonym_pairs,
     fragment_key_for,
     jieba_dict_entries,
     jieba_dict_words,
-    merge_synonym_maps,
-    synonym_rows,
-    synonym_words,
     query_lexemes,
     tiebreak_by_key,
     tsv_lexemes,
@@ -1738,9 +1733,6 @@ class PgStorage(StorageBase):
                 if sl and sl != key:
                     bucket.add(sl)
                     out.setdefault(sl, set()).add(key)
-        # 原形、新写进去的是词干 —— 归一后只有一条轨道，查询侧扩展出来的词
-        # 才与索引里的词干对得上；词干化幂等，词干再归一仍是同一个词干）。
-        out = stem_synonym_map(out)
         self._snap_put("syn", (), out)
         return out
 
@@ -2705,100 +2697,22 @@ class PgStorage(StorageBase):
         return out
 
     # ------------------------------------------------------------------
-    # 语料维护（批 3）：同义词自动发现 + jieba 用户词典
+    # 语料维护（批 3）：jieba 用户词典
     #
-#  **本节与 `SqliteStorage` 逐条等价**，判定链（降噪筛 / 词频门槛 /
-    #    Jaccard+共现成对 / 每词条截断 / 与手工项合并 / 词典选条）全在
-    #    `storage_shared`，两侧调的是**同一批函数对象**，不是各写一份。
-    #    这里只留后端相关的两件事：怎么把正文分页取出来、怎么把结果写回
-    #    `ks_synonym`。字段、阈值口径、返回值形状、确定性保证与 SQLite 侧同形。
+#  同义词发现（discover_synonyms）已于 2026-12-20 退役（退役单
+    #    ks_synonym_retire：同义词班车实测零判别力，生产 ks_synonym 表已清空）——
+    #    写面只留拒收桩；判定链群（storage_shared 的 discover 专群）同批删除。
+    #    `generate_jieba_dict` 保留（生产 refresh_jieba_dict.py 每日在用）。
     # ------------------------------------------------------------------
 
     def discover_synonyms(self, rebuild: bool = False) -> Dict[str, Any]:
-        """自动发现同义词组并写入 `ks_synonym`（`ks_synonym` 对齐 `keepsake:synonyms`）。
+        """【已退役】同义词班车零判别力（2026-12-20 退役单），写面拒收。
 
-        语义基线 = `SqliteStorage.discover_synonyms`（该侧是最近一版、已验收）：
-          * 候选词：jieba 切词后 `len>=2`、不在 `splitter._STOP_WORDS`、
-            不在 `DENOISE_STOPWORDS`、非纯数字、非纯 ASCII 短词（<3 字）
-          * 候选集：词频 >= `synonym_min_word_freq`
-          * 成对：Jaccard >= `synonym_jaccard_threshold` **且**
-            共现次数 >= `synonym_min_co_occurrence`（中文对至少一方 >=2 字；
-            判定链本体在 storage_shared，本文件不再复述口径）
-          * 每词条同义表截断到 8（按 Jaccard 降序 + 字典序 tiebreak，防 hub 泛连）
-          * `rebuild=True` → 先清空 `ks_synonym` 再重建（洗历史碎渣）；
-            默认**增量**（手动已有项优先，不覆盖）
-        返回值多带 `degraded`（降级/跳过原因，非空即有 WARNING 日志）——
-        铁律「不许静默跳过」：扫描覆盖不全、分词失败的条数都进这里。"""
-        degraded: List[str] = []
-
-        if rebuild:
-            try:
-                with self._tx() as cur:
-                    cur.execute("DELETE FROM ks_synonym")
-            except Exception as e:      # noqa: BLE001
-                # 清表失败**不吞**：按增量继续（保留手动项），但留痕。
-                degraded.append(f"rebuild 清空 ks_synonym 失败，本轮按增量继续: {e}")
-                logger.warning("storage_pg: discover_synonyms(rebuild=True) 清表失败，"
-                               "本轮按增量继续: %s", e)
-            # 表动过了 ⇒ 检索侧的同义词快照必须作废，否则下一轮增量读到的是删表前的词表
-            self._snap_drop("syn")
-
-        word_freq: Dict[str, int] = {}
-        co_occur: Dict[Tuple[str, str], int] = {}
-        scanned = 0
-        for content in self._iter_fragment_contents(self._synonym_scan_batch):
-            try:
-                words = synonym_words(content)
-            except Exception as e:      # noqa: BLE001
-                degraded.append(f"分词失败跳过 1 条: {e}")
-                logger.warning("storage_pg: discover_synonyms 分词失败，跳过一条正文: %s", e)
-                continue
-            if not words:
-                continue
-            scanned += 1
-            accumulate_word_freq(words, word_freq)
-            accumulate_co_occurrence(words, co_occur)
-
-        note = self._scan_coverage_note("memory:frag:", scanned)
-        if note:
-            degraded.append(note)
-
-        capped, discovered_groups = discover_synonym_pairs(
-            word_freq, co_occur,
-            self._synonym_min_word_freq,
-            self._synonym_jaccard_threshold,
-            self._synonym_min_co_occurrence,
-        )
-        merged = merge_synonym_maps(self._load_synonym_map(), capped)
-
-        if merged:
-            try:
-                with self._tx() as cur:
-                    # 同义词表逐行小（几十~几百），一次事务写完；JSON 串排序输出
-                    # ⇒ 同语料重跑得到**逐字节相同**的表。
-                    # `%s::jsonb` 是必要的：synonyms 列是 jsonb，不带这个 cast
-                    # psycopg 会按 text 推断，整列被隐式转换依赖服务端默认值。
-                    cur.executemany(
-                        "INSERT INTO ks_synonym (term, synonyms) VALUES (%s, %s::jsonb) "
-                        "ON CONFLICT (term) DO UPDATE SET synonyms = excluded.synonyms",
-                        synonym_rows(merged),
-                    )
-            except Exception as e:      # noqa: BLE001
-                degraded.append(f"写 ks_synonym 失败: {e}")
-                logger.warning("storage_pg: discover_synonyms 写同义词表失败: %s", e)
-            # 写成功/失败都作废快照：写失败时表可能已被部分改写，
-            # 缓存里的旧词表比半张新表更容易误导下游（且不会报错）。
-            self._snap_drop("syn")
-
-        for reason in degraded:
-            logger.warning("storage_pg: discover_synonyms 降级: %s", reason)
-        return {
-            "discovered_groups": discovered_groups,
-            "total_terms": len(merged),
-            "scanned_fragments": scanned,
-            "rebuild": bool(rebuild),
-            "degraded": degraded,
-        }
+        调用即抛 RuntimeError —— 点名退役、不静默、不假装扫了 0 条。
+        查询侧扩展（`_load_synonym_map` / `_expand_terms`）不受影响。"""
+        raise RuntimeError(
+            "discover_synonyms 已退役（同义词班车零判别力，2026-12-20 退役单）；"
+            "查询侧扩展不受影响")
 
     def generate_jieba_dict(self, output_path: str = None) -> Dict[str, Any]:
         """从碎片库 + 同义词表生成 jieba 用户词典（与 SQLite/Redis 侧同格式）。

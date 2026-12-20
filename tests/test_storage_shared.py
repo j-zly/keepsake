@@ -292,23 +292,21 @@ def test_pg_match_attention_uses_shared_formula():
 # 与题集复用测试随 Redis 后端一起移除（脚本在 git 历史里，1.1.x 仍可用）。
 
 
-# ------------------------------------------------ 语料维护判定链（批 3）唯一实现
+# ------------------------------------------------ 语料维护判定链唯一实现
 #
-# 2026-10 ks_pg_syn：PG 补齐 discover_synonyms / generate_jieba_dict 之后，
-# 「三后端靠配置切换」这个用户口径要求两侧判定链**不能各写一份**。
-# 下面两条把它钉死：定义只允许在 storage_shared，PG/SQLite 都必须引用。
+# 2026-10 ks_pg_syn：PG 补齐 generate_jieba_dict 之后，「三后端靠配置切换」
+# 这个用户口径要求两侧判定链**不能各写一份**。下面两条把它钉死：定义只允许在
+# storage_shared，PG/SQLite 都必须引用。
+# （discover_synonyms 及其判定链群已于 2026-12-20 退役，从本题集移除。）
 
 #: 语料维护的纯计算：PG / SQLite 两个后端共用的判定链
 CORPUS_MAINTENANCE_FUNCS = (
-    "synonym_words", "jieba_dict_words",
-    "accumulate_word_freq", "accumulate_co_occurrence",
-    "discover_synonym_pairs", "merge_synonym_maps", "synonym_rows",
-    "jieba_dict_entries",
+    "jieba_dict_words", "accumulate_word_freq", "jieba_dict_entries",
 )
 #: 两个后端各自的语料维护入口（方法名，用于查「引用了共用函数」）
 CORPUS_MAINTENANCE_ENTRYPOINTS = {
-    "pg.py": ("discover_synonyms", "generate_jieba_dict"),
-    "sqlite.py": ("discover_synonyms", "generate_jieba_dict"),
+    "pg.py": ("generate_jieba_dict",),
+    "sqlite.py": ("generate_jieba_dict",),
 }
 
 
@@ -348,8 +346,7 @@ def test_backends_reference_shared_corpus_maintenance_chain(mod, methods):
                 called.add(c.func.attr)
             elif isinstance(c.func, ast.Name):
                 called.add(c.func.id)
-        used = {"synonym_words", "jieba_dict_words", "discover_synonym_pairs",
-                "merge_synonym_maps", "jieba_dict_entries"}
+        used = {"jieba_dict_words", "accumulate_word_freq", "jieba_dict_entries"}
         assert used & called, (
             f"{mod}.{method} 一个共用判定链函数都没调，实际调了 {sorted(called)} —— "
             f"它自己抄了一份？"

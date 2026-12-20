@@ -56,10 +56,11 @@ logger = logging.getLogger("keepsake.bus")
 #: （``"模块:可调用"``，**同进程**调用）。壳脚本是 Hermes cron 时代的补丁
 #: （当时解释器环境不可控），现在调度器住 console 进程内，那个理由已消失。
 #:
-#: （迭代决策：迭代了就不要留着旧的）—— 存量核实：PG jobstore 现役四条
-#: （ks-tiering / ks-synonyms / ks-maintenance / ks-distill）**全部 func 形态，
-#: 旧形态零使用** ⇒ 无迁移负担，直接拆（写面拒收 / 注册面拒注册 / 执行面
-#: fail-closed / 页面不再让用户选）。四条种子**逐字不动**。
+#: （迭代决策：迭代了就不要留着旧的）—— 存量核实：PG jobstore 全部 func 形态，
+#: 旧形态零使用 ⇒ 无迁移负担，直接拆（写面拒收 / 注册面拒注册 / 执行面
+#: fail-closed / 页面不再让用户选）。
+#: （2026-12-20 起 synonyms 班车退役，种子清单只剩三条：ks-distill /
+#: ks-maintenance / ks-tiering —— 见 ``RETIRED_SYN_MSG``。）
 BUS_JOBS: List[Dict[str, Any]] = [
     {
         "id": "ks-distill",
@@ -82,14 +83,11 @@ BUS_JOBS: List[Dict[str, Any]] = [
         "func": "keepsake.buses.tiering:run",
         "timeout": 900,
     },
-    {
-        "id": "ks-synonyms",
-        "name": "同义词总线",
-        "schedule": "0 */8 * * *",
-        "func": "keepsake.buses.synonyms:run",
-        "timeout": 3600,
-    },
 ]
+
+#: synonyms 班车（ks-synonyms）已于 2026-12-20 退役（同义词班车零判别力，
+#: 退役单 ks_synonym_retire）：种子清单删条目 + 注册面拒登记（见
+#: ``reconcile_register`` 的 synonyms 拒收）—— 防止任何人把它加回来。
 
 #: 调度器构造的单点口径（生产 get_scheduler 与测试夹具共用同一份 —— 防止
 #: 「store 里躺着 grace=1 的陈旧形状 job 而默认值写在生产代码里」再复发一次，
@@ -272,6 +270,12 @@ def _conninfo() -> str:
 #: （一把尺子：调用方按这句去改自己的契约，不许各处各编一套）。
 RETIRED_CMD_MSG = "shell 执行形态已退役（迭代决策），请用 func: 模块:函数"
 
+#: synonyms 班车已退役（2026-12-20，退役单 ks_synonym_retire）：同义词班车实测
+#: 零判别力（中文净增 0、英文被共现垃圾词带偏），生产侧已先行摘除。
+#: 注册面拒登记 = **防复活闸**：模块本体（``keepsake.buses.synonyms``）已删，
+#: func 字符串里含该前缀的一律拒收并点名 —— 不静默、不迁移。
+RETIRED_SYN_MSG = "synonyms 班车已退役（同义词班车零判别力，2026-12-20 退役单），不许再注册"
+
 
 # --------------------------------------------------------------------------
 # 执行体（被 jobstore 序列化引用：必须是模块级函数，args 必须可持久化）
@@ -438,7 +442,7 @@ def shutdown() -> None:
 def _refuse_retired_cmd_jobs(sch) -> None:
     """jobstore 里**存量**的旧 shell 形态：拒执行 + ERROR 点名（fail-closed）。
 
-    理论上不该存在（现役四条全是 func 形态）—— 出现即**数据被外部写过**：
+    理论上不该存在（现役三条全是 func 形态）—— 出现即**数据被外部写过**：
     不猜、不迁移、不执行，直接停摆（暂停 ⇒ 不再发车）并打 ERROR 日志点名。
     行留着不删（删是破坏性动作，得人来定），但**绝不执行**。
     """
@@ -520,6 +524,9 @@ def reconcile_register(sch, spec: Dict[str, Any]) -> Dict[str, Any]:
     if not func_ref:
         raise JobSpecError("bad_job_spec",
                            "func 必填（执行方式只有 func：模块:函数）")
+    if "keepsake.buses.synonyms" in func_ref:
+# synonyms 班车已退役：防复活闸 —— 模块已删，谁都不许把它注册回来。
+        raise JobSpecError("synonyms_retired", RETIRED_SYN_MSG)
     timeout = spec.get("timeout")
     if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
         raise JobSpecError("bad_job_spec", "timeout 必须是正整数秒")

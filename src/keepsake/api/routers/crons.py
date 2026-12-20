@@ -18,8 +18,9 @@
 
 旧的 shell 执行形态（argv 列表 + 起子进程）**整体退役**（迭代决策：迭代了就不要
 留着旧的）—— 存量核实：PG jobstore
-现役四条（ks-tiering / ks-synonyms / ks-maintenance / ks-distill）**全部 func
-形态，旧形态零使用** ⇒ 无迁移负担，直接拆：
+现役三条（ks-tiering / ks-maintenance / ks-distill）**全部 func
+形态，旧形态零使用**（synonyms 班车已于 2026-12-20 退役，种子清单已删条目）
+⇒ 无迁移负担，直接拆：
 
 * 写面**显式拒收**旧形态（传了就 400 点名，**不收下也不静默忽略** —— 对齐
   AgentHub 代理节点参数退役的同口径）；

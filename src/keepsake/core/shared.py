@@ -1467,89 +1467,16 @@ def rerank_with_decay(
 
 
 # ---------------------------------------------------------------------------
-# 语料维护的纯计算：同义词发现 + jieba 用户词典（SQLite / PostgreSQL 共用）
+# 语料维护的纯计算：jieba 用户词典（SQLite / PostgreSQL 共用）
 # ---------------------------------------------------------------------------
 #
-# **为什么这一段也共用**（与上面的检索后处理同一个理由）：`discover_synonyms`
-#    的判定链（降噪筛 → 词频门槛 → Jaccard/共现 → 每词条截断 → 与手工项合并）
-#    逐条都在两个后端的 `discover_synonyms` 里各写一遍的话，两边迟早漂移 ——
-#    而同义词表是**检索查询式扩展**的输入（`_expand_terms`），漂移的表现是
-#    「同一条查询在两个后端召回到不同结果」且**不报错**，对照评测直接失真。
+# 同义词发现的判定链群（降噪黑名单 / synonym_words / discover_synonym_pairs /
+# stem_synonym_map / merge_synonym_maps* / synonym_rows / 组规模上限常量）已随
+# `discover_synonyms` 一起退役（2026-12-20 退役单 ks_synonym_retire：同义词班车
+# 实测零判别力，生产 ks_synonym 表已清空、写面拒收）。查询侧检索后处理
+# （`_expand_terms` 等）保留不动。
 #
-# 后端相关的只剩「怎么把正文取出来」与「怎么把结果写回去」两件，各 ~10 行，
-# 留在各自的存储类里；这里的函数**不碰任何后端、不碰 self**。
-#
-# Redis 侧**没有**并进来：它的截断排序（只按 Jaccard 分、不定字典序 tiebreak）
-# 与合并循环（一趟 + `if word in merged: continue`，结果依赖 set 迭代序 ⇒
-# 同一语料两次运行结果不同）是**已知的历史行为**，改成与另两侧一致属于
-
-#: 同义词发现的降噪黑名单（与历史 `RedisStorage.discover_synonyms` 的局部常量逐条同源：
-#: 2 字母高频虚词 + jieba 切英文常见碎块）。
-DENOISE_STOPWORDS = frozenset({
-    "eg", "us", "ok", "no", "of", "to", "in", "an", "be", "by",
-    "it", "is", "as", "at", "or", "so", "if", "do", "on", "up",
-    "he", "we", "me", "my", "am", "go",
-    "em", "be", "dd", "ce", "ng", "st", "th", "nt", "ab", "cd",
-    "ef", "gh", "ij", "kl", "mn", "op", "qr", "uv", "wx", "yz",
-})
-
-#: 每词条同义表上限（防 hub 式泛连）—— 同 Redis 侧 `_MAX_SYNS_PER_WORD`
-MAX_SYNONYMS_PER_WORD = 8
-
-#: 连通分量，按**词数**计）。
-#:
-#: 为什么每词条上限（`MAX_SYNONYMS_PER_WORD`）不够：它只管**单个词**的同义表长度，
-#: 管不住「A-B、B-C、C-D…」**链式串起来**的组 —— 生产 `ks_synonym` 实测 3688 组里
-#: 1045 组 >50 词，最大一组 840 词（组头 task/ssh/agent/the）。检索侧按组展开后
-#: BM25 查询式被撑成几百词，搜索精度在生产实际塌方。
-#:
-#: 取值出处：与 `MAX_SYNONYMS_PER_WORD` 同量级（8）—— 8 个词以内仍算「一组近义词」，
-#: 再大就是泛连（hub）而不是同义。**总线合并与检索展开都从这一个常量取值**，
-#: 别处再抄一份就会漂（两处口径不一致 = 上限形同虚设）。
-MAX_SYN_GROUP = 8
-
-#: 同一个巨型组每被查一次就 WARNING 一次 ⇒ 日志被刷爆；按组去重，每个组只报一次
-#: （首次仍留痕，不静默跳过）。
-_GIANT_GROUP_WARNED: set = set()
-
-#:
-#: 现门槛字段 `synonym_min_co_occurrence` 在「只靠 Jaccard」那条成对路径上**形同虚设**
-#: —— 改前那条路径**不要求任何绝对共现数**（低频词之间共现一次就算同义）⇒ 链式泛连
-#: 出巨型组（生产最大 840 词/组）。
-#:
-#: **5 次**是「共现关系成立」的下限（比字段默认 3 更严一档、比每词条上限 8 更紧）。
-#: 字段本身无效/形同虚设（<=1 ⇒ 共现一次即算同义）时用它顶替。
-MIN_COOCCURRENCES = 5
-
-
-def is_pure_ascii_short(w: str) -> bool:
-    """纯 ASCII 词长度 < 3 → 视为 jieba 切碎渣（同 Redis `discover_synonyms` 口径）。"""
-    try:
-        return w.isascii() and len(w) < 3
-    except Exception:  # noqa: BLE001 — 判据本身不该让维护入口崩
-        return False
-
-
-def has_chinese(w: str) -> bool:
-    """是否含 CJK 基本区汉字（中文对长度门槛用）。"""
-    return any(0x4E00 <= ord(c) <= 0x9FFF for c in w)
-
-
-def synonym_words(content: str) -> List[str]:
-    """正文 → 同义词发现的候选词（jieba 切词 + 降噪筛）。
-
-    判据与 Redis 侧逐条同源：`len>=2`、不在 `splitter._STOP_WORDS`、
-    不在 `DENOISE_STOPWORDS`、非纯数字、非纯 ASCII 短词（<3 字）。
-    """
-    import jieba                                        # noqa: PLC0415 — 首调建词典
-    from ..domain.splitter import _STOP_WORDS                   # noqa: PLC0415
-
-    return [w for w in jieba.lcut(content)
-            if len(w) >= 2
-            and w not in _STOP_WORDS
-            and w not in DENOISE_STOPWORDS
-            and not w.isdigit()
-            and not is_pure_ascii_short(w)]
+# 这里的函数**不碰任何后端、不碰 self**。
 
 
 def jieba_dict_words(content: str) -> List[str]:
@@ -1574,215 +1501,6 @@ def accumulate_word_freq(words: List[str], word_freq: Dict[str, int]) -> None:
     """一条正文的词频累计（原地写回）。`set` 去重 ⇒ 同一碎片内不重复计数。"""
     for w in set(words):
         word_freq[w] = word_freq.get(w, 0) + 1
-
-
-def accumulate_co_occurrence(words: List[str], co_occur: Dict[Tuple[str, str], int]) -> None:
-    """一条正文的共现累计（原地写回）。
-
-    `sorted(set(words))` 去重 ⇒ 同一碎片内重复出现的词只算一次（不去重会让共现
-    数被词频放大、Jaccard 虚高）；排序是为了让 `(a, b)` 这个 pair 键与词序无关 ——
-    否则同一对词会以两种次序入表，Jaccard 查不到。
-    """
-    uniq = sorted(set(words))
-    for i in range(len(uniq)):
-        for j in range(i + 1, len(uniq)):
-            pair = (uniq[i], uniq[j])
-            co_occur[pair] = co_occur.get(pair, 0) + 1
-
-
-def discover_synonym_pairs(
-    word_freq: Dict[str, int],
-    co_occur: Dict[Tuple[str, str], int],
-    min_word_freq: int,
-    jaccard_threshold: float,
-    min_co_occurrence: int,
-) -> Tuple[Dict[str, set], int]:
-    """候选词两两配对 → `{词: {同义词}}`（每词条截断到 8）+ 配对数。
-
-    **两者同时满足**：
-
-        Jaccard >= `jaccard_threshold`  **且**  共现次数 >= 共现下限
-
-    为什么：改前是「或」，Jaccard 那条路径**不要求任何绝对共现数** ⇒ 门槛
-    形同虚设（低频词共现一次即成同义）⇒ 链式泛连出巨型组（生产最大 840 词/组，
-    组头 task/ssh/agent/the）。共现下限**沿用现成门槛字段** `min_co_occurrence`
-    （运维配多少用多少）；字段本身无效/形同虚设（<=1）时用兜底常量
-    `MIN_COOCCURRENCES` 顶替（取值出处见该常量注释）。
-    中文对额外要求至少一方是 ≥2 字汉字。"""
-    # 语料再大一个数量级时该换 MinHash/SIMHash，改动点只在这一个循环里。
-    cooc_floor = int(min_co_occurrence) if int(min_co_occurrence) >= 2 else MIN_COOCCURRENCES
-    candidates = {w for w, f in word_freq.items() if f >= min_word_freq}
-    new_map: Dict[str, set] = {}
-    pair_score: Dict[Tuple[str, str], float] = {}
-    discovered_groups = 0
-    for word_a in sorted(candidates):
-        for word_b in sorted(candidates):
-            if word_a >= word_b:
-                continue
-            if (has_chinese(word_a) or has_chinese(word_b)) and not any(
-                    has_chinese(w) and len(w) >= 2 for w in (word_a, word_b)):
-                continue                        # 中文单字对：靠 _STOP_WORDS 之外再兜一层
-            c = co_occur.get((word_a, word_b), 0)
-            union = word_freq[word_a] + word_freq[word_b] - c
-            jaccard = (c / union) if union > 0 else 0.0
-            if jaccard >= jaccard_threshold and c >= cooc_floor:
-                new_map.setdefault(word_a, set()).add(word_b)
-                new_map.setdefault(word_b, set()).add(word_a)
-                discovered_groups += 1
-                pair_score[(word_a, word_b)] = max(
-                    pair_score.get((word_a, word_b), 0.0), jaccard)
-
-    # 每词条上限 8：按 Jaccard 降序截断（hub 式泛连被剪掉）。
-# 平手时**再按词字典序**定序：只按分数排的话，同分项的先后取决于
-    #    `set` 的迭代序（PYTHONHASHSEED 随机化）⇒ 同一份语料重跑得到不同的表，
-    #    「机械对照」根本无法成立。
-    capped: Dict[str, set] = {}
-    for word, syns in new_map.items():
-        if len(syns) <= MAX_SYNONYMS_PER_WORD:
-            capped[word] = syns
-            continue
-        capped[word] = set(sorted(
-            syns,
-            key=lambda s: (-pair_score.get((word, s) if word < s else (s, word), 0.0), s),
-        )[:MAX_SYNONYMS_PER_WORD])
-    return capped, discovered_groups
-
-
-def stem_synonym_map(syn_map: Dict[str, set]) -> Dict[str, set]:
-    """同义词表 → **英文词条按词干**的形态（中文词条原样）。
-
-    词干建索引（`tsv_lexemes` / `query_lexemes`），同义词表若还存原形，
-    扩出来的词进查询式后被词干化 → 与索引里的词干对不上 ⇒ 「同义词联动」这条
-    召回面静默失效（查 "discover" 命中不了索引里的 "generat"）。
-     **为什么要在这里（合并边界）而不是写入边界**：合并后再词干化会把
-    "generate" 与 "generates" 折成同一个 key ⇒ 两次 INSERT 撞同一行 ⇒
-    **后写的覆盖先写的，同义词被洗掉**。在合并前词干化 ⇒ 全表只有一条轨道。
-    词干化后出现的「自己指自己」（"generat" → {"generat"}）在这里剔掉。"""
-    from ..domain.splitter import stem_english           # noqa: PLC0415 — 避免加载期环
-
-    out: Dict[str, set] = {}
-    for term, syns in (syn_map or {}).items():
-        t = stem_english(str(term))
-        bucket = out.setdefault(t, set())
-        for s in syns or ():
-            ss = stem_english(str(s))
-            if ss and ss != t:
-                bucket.add(ss)
-    return out
-
-
-def merge_synonym_maps_guarded(
-    existing: Dict[str, set],
-    discovered: Dict[str, set],
-    max_group: int = MAX_SYN_GROUP,
-) -> Tuple[Dict[str, set], int]:
-    """已有（手工/历史）项 + 自动发现项 → 最终 `{词: {同义词}}` + **被跳过的合并次数**。
-
-    已有项优先、**不被自动发现覆盖**（手工添加的词条不该被一次 rebuild 洗掉）。
-     **两趟 + 排序遍历**：若一趟遍历且 `if word in merged: continue`，某词若先
-    作为别人的反向映射被建出来，它自己的同义表就被这一句跳过 ⇒ 结果取决于
-    「谁先被遍历」，而遍历序来自 `set` 迭代序（PYTHONHASHSEED 随机化）⇒
-    同一份语料两次运行结果不同，逐 term 对照无从谈起。先按 term 排序、先铺已有
-    项、再统一补反向 ⇒ 结果与遍历序完全无关。
-    同义词表因此只有一条轨道（词干），不会「原形一行、词干一行」双轨并存。
-
-    合并前用并查集（union-find）维护「同义组」（= 同义词图上的连通分量）的规模；
-    **任一目标组规模将超上限**（`max_group`，缺省 `MAX_SYN_GROUP`=8，可覆写）时
-    **整次合并跳过**（不截断、不部分合并），并计入返回值 `skipped`（跑批日志里
-    也会打出这个计数）。
-    改前没有这一层：链式泛连能一路并成 840 词/组（生产实测），检索侧一展开就把
-    BM25 查询式撑成几百词。"""
-    existing = stem_synonym_map(existing)
-    discovered = stem_synonym_map(discovered)
-
-    parent: Dict[str, str] = {}
-    size: Dict[str, int] = {}
-
-    def _find(x: str) -> str:
-        """并查集查根（路径压缩）。"""
-        parent.setdefault(x, x)
-        size.setdefault(x, 1)
-        root = x
-        while parent[root] != root:
-            root = parent[root]
-        while parent[x] != root:
-            parent[x], x = root, parent[x]
-        return root
-
-    def _union(a: str, b: str, limit: Optional[int]) -> bool:
-        """并两组；`limit` 非空且合并后规模超限 ⇒ **不并**（返回 False）。"""
-        ra, rb = _find(a), _find(b)
-        if ra == rb:
-            return True
-        if limit is not None and size[ra] + size[rb] > limit:
-            return False
-        if size[ra] < size[rb]:
-            ra, rb = rb, ra
-        parent[rb] = ra
-        size[ra] += size[rb]
-        return True
-
-    merged: Dict[str, set] = {}
-    skipped = 0
-
-    # ① 已有项：原样保留（不受上限约束），并把反向映射也铺进 merged ——
-    #    库里读出来的表本来就是双向的（`_load_synonym_map` 两侧互指）。
-    for word in sorted(existing):
-        for syn in sorted(existing[word]):
-            if syn == word:
-                continue
-            _union(word, syn, None)
-            merged.setdefault(word, set()).add(syn)
-            merged.setdefault(syn, set()).add(word)
-
-    # ② 自动发现项：并入前探测目标组规模，超上限 ⇒ 整次合并跳过（计入 skipped）。
-    for word in sorted(discovered):
-        if word in existing:
-            continue                      # 已有项优先：不被自动发现覆盖（同改前口径）
-        for syn in sorted(discovered[word]):
-            if syn == word:
-                continue
-            if not _union(word, syn, max_group):
-                skipped += 1
-                logger.debug("storage_shared: 同义合并跳过（目标组规模将超上限 %d）：%r ↔ %r",
-                             max_group, word, syn)
-                continue
-            merged.setdefault(word, set()).add(syn)
-            merged.setdefault(syn, set()).add(word)
-
-    if skipped:
-        logger.warning("storage_shared: 同义合并：因同义组规模上限(>%d)跳过 %d 次合并",
-                       max_group, skipped)
-    else:
-        logger.debug("storage_shared: 同义合并：无因组规模上限被跳过的合并（上限 %d）", max_group)
-    return merged, skipped
-
-
-def merge_synonym_maps(
-    existing: Dict[str, set],
-    discovered: Dict[str, set],
-    max_group: int = MAX_SYN_GROUP,
-) -> Dict[str, set]:
-    """总线（`storage.discover_synonyms`）的调用口 —— 合并后的同义词表。
-
-    实现体在 `merge_synonym_maps_guarded`（同一份逻辑，另多返回一个「因组规模
-    上限被跳过」的计数，供直测断言）；这里只把表交出去，两个后端（PG / SQLite）
-    的调用点不用改。
-    """
-    merged, _skipped = merge_synonym_maps_guarded(
-        existing, discovered, max_group=max_group)
-    return merged
-
-
-def synonym_rows(merged: Dict[str, set]) -> List[Tuple[str, str]]:
-    """`{词: {同义词}}` → `[(term, JSON 串)]`（**不带引号**，参数化写入用）。
-
-    同义词表逐行小（几十~几百），一个事务写完；JSON 串排序输出 ⇒ 同语料重跑
-    得到**逐字节相同**的表（Redis 侧从 set 直出、顺序不定，两边对不齐的正是这里）。
-    """
-    import json                                           # noqa: PLC0415
-
-    return [(w, json.dumps(sorted(s), ensure_ascii=False)) for w, s in merged.items()]
 
 
 def jieba_dict_keep(word: str) -> bool:
@@ -1892,15 +1610,14 @@ def _sanitize_terms(terms: List[str], limit: int = 40) -> List[str]:
 def _expand_terms(terms: List[str], synonym_map: Dict[str, set]) -> List[str]:
     """用同义词表展开搜索词列表。
 
-    （`stem_synonym_map`），所以查表**原形与词干各试一次** ——
-    老表（原形键）与新表（词干键）都能命中，不会出现「扩不出来 ⇒ 这条召回面
-    静默失效」。扩出来的词已是词干，查询侧再词干化一次是幂等的（不变）。
+    （原同义词表**英文词条按词干**存，词干化入口已随 discover 退役删除），
+    所以查表**原形与词干各试一次** —— 老表（原形键）与新表（词干键）都能命中，
+    不会出现「扩不出来 ⇒ 这条召回面静默失效」。扩出来的词已是词干，查询侧
+    再词干化一次是幂等的（不变）。
 
-    同义词数 > `MAX_SYN_GROUP` 的组**整体跳过、不扩展**（不是截断）。
-    为什么：生产 `ks_synonym` 有 1045 组 >50 词、最大一组 840 词（组头
-    task/ssh/agent/the），展开后 BM25 查询式被撑成几百词 ⇒ 精度塌方。
-    上限取**同一个常量源**（`MAX_SYN_GROUP`，与总线合并侧同源），两处口径漂了
-    上限就形同虚设。"""
+    （2026-12-20 退役单注：按组规模上限跳过超大组的兜底块已随该常量
+    一并删除 —— 生产 `ks_synonym` 表已清空且写面拒收，不会再产生脏数据；
+    该常量本身也已退役删除。）"""
     if not synonym_map:
         return terms
     from ..domain.splitter import stem_english   # noqa: PLC0415 — 避免加载期环
@@ -1911,14 +1628,6 @@ def _expand_terms(terms: List[str], synonym_map: Dict[str, set]) -> List[str]:
             if key not in synonym_map:
                 continue
             syns = synonym_map[key] or ()
-            if len(syns) > MAX_SYN_GROUP:
-                # 巨型组：整体跳过（截断成 8 个 = 换个姿势继续炸检索）
-                if key not in _GIANT_GROUP_WARNED:
-                    _GIANT_GROUP_WARNED.add(key)
-                    logger.warning(
-                        "storage_shared: 同义组 %r 规模 %d > 上限 %d，整组跳过扩展"
-                        "（生产脏数据，清理前兜底）", key, len(syns), MAX_SYN_GROUP)
-                continue
             for syn in syns:
                 if syn not in expanded:
                     expanded.append(syn)

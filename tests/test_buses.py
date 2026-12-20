@@ -9,7 +9,7 @@
   （把 socket / subprocess 打成炸弹，import 后不许炸）；
 * **B4** 依赖走 keepsake 既有 core（不自己搓 httpx / psycopg 直连）。
 
-四条班车各钉一条 import+契约 smoke —— 班车的静默失败模式不是「报错」，
+三条班车各钉一条 import+契约 smoke —— 班车的静默失败模式不是「报错」，
 而是「到点一声不吭」（模块 import 失败、run 抛异常、返回形状不对，
 页面上一律只显示「上次失败」或干脆没记录）。
 """
@@ -19,11 +19,10 @@ from __future__ import annotations
 import importlib
 import socket
 import subprocess
-from typing import Any, Dict
 
 import pytest
 
-BUS_MODULES = ["distill", "maintenance", "synonyms", "tiering"]
+BUS_MODULES = ["distill", "maintenance", "tiering"]
 
 
 def _import(name: str):
@@ -66,11 +65,6 @@ def _run_one(name: str, monkeypatch) -> tuple:
                             lambda *a, **k: {"enabled": False})
         return _import(name).run()
 
-    if name == "synonyms":
-        monkeypatch.setattr(factory, "load_config", lambda *a, **k: {})
-        monkeypatch.setattr(factory, "storage_from_config", lambda *a, **k: _FakeStore())
-        return _import(name).run()
-
     # maintenance：预演（dry-run）且两个引擎都替身化 ⇒ 零写、零外部动作。
     from keepsake.core.ops import consolidator as cons_mod
     from keepsake.core.ops import forgetter as forg_mod
@@ -82,15 +76,10 @@ def _run_one(name: str, monkeypatch) -> tuple:
 
 
 class _FakeStore:
-    """假存储（synonyms 班车用）：只回答那两个原语。"""
+    """假存储（maintenance 班车用）：引擎替身化后存储本体不被真调，占位即可。
 
-    def discover_synonyms(self, rebuild: bool = False) -> Dict[str, Any]:
-        return {"discovered_groups": 3, "total_terms": 12,
-                "scanned_fragments": 40, "rebuild": rebuild, "degraded": []}
-
-    def generate_jieba_dict(self, output_path=None) -> Dict[str, Any]:
-        return {"written_terms": 25, "total_candidates": 40,
-                "output_path": "/tmp/jieba_dict.txt", "degraded": []}
+    （synonyms 班车及其 discover/generate 消费面已于 2026-12-20 退役——
+    这里不再需要那两个原语替身。）"""
 
     def close(self) -> None:
         pass
@@ -138,8 +127,11 @@ def test_模块级零副作用_import不发网络不起子进程(name, monkeypat
 
 # ---------------------------------------------------------------- 种子 ↔ 包 的接线
 
-def test_四条种子func都指向可import且可调用的run():
-    """BUS_JOBS 的 func 引用必须真的能 import 且 callable（否则到点一声不吭）。"""
+def test_三条种子func都指向可import且可调用的run():
+    """BUS_JOBS 的 func 引用必须真的能 import 且 callable（否则到点一声不吭）。
+
+    （synonyms 班车已退役：种子清单不再有 ks-synonyms，防复活闸见
+    tests/test_retired_synonym_bus.py。）"""
     from keepsake.core.bus import BUS_JOBS
 
     for j in BUS_JOBS:

@@ -737,7 +737,11 @@ class StorageBase(ABC):
 
     @abstractmethod
     def discover_synonyms(self, rebuild: bool = False) -> Dict[str, Any]:
-        """扫描全库自动发现同义词组，返回统计信息。"""
+        """【已退役】同义词班车零判别力（2026-12-20 退役单），写面拒收：
+        调用即抛 RuntimeError，点名退役、不静默。查询侧扩展不受影响。"""
+        raise RuntimeError(
+            "discover_synonyms 已退役（同义词班车零判别力，2026-12-20 退役单）；"
+            "查询侧扩展不受影响")
 
     @abstractmethod
     def generate_jieba_dict(self, output_path: str = None) -> Dict[str, Any]:
