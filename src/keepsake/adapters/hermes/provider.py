@@ -783,6 +783,81 @@ def _stop_push_consumer() -> None:
         consumer.stop()
 
 
+def _profile_fragment_paths() -> list:
+    """Hermes 同机多 profile：注入臂配置支持 per-profile 片段。
+
+    查找 `<profile home>/config-keepsake.json`（网关 multiplex 下 get_hermes_home
+    随 profile runtime scope 切换）——每个 profile 可以只写差异字段（如 credential_file），
+    其余继承全局 config.json，避免整份复制漂移。standalone/非 Hermes 进程安全空转。
+    """
+    try:
+        from hermes_constants import get_hermes_home  # Hermes 进程内可用
+        home = Path(str(get_hermes_home()))
+    except Exception:
+        return []
+    frag = home / "config-keepsake.json"
+    return [frag] if frag.exists() else []
+
+
+
+def _apply_credential_identity(cfg: dict, fallback_agent_id: str = "") -> None:
+    """凭据反查覆盖自报身份（2026-12-21 定案）：配了 credential_env/credential_file
+    就**只认服务端注册表**——agent_id/is_primary 由 sha256(凭据) 反查得出，config 的
+    自报字段作废；没配凭据 ⇒ 维持旧自报模式并点名警告（兼容主脑现状，不炸存量）。
+    """
+    cred = os.environ.get(str(cfg.get("credential_env") or "KEEPSAKE_CREDENTIAL")) or ""
+    if not cred and cfg.get("credential_file"):
+        try:
+            cred = Path(str(cfg["credential_file"])).expanduser().read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ValueError(f"keepsake: credential_file 读不到: {exc}") from exc
+    if cred:
+        _st = cfg.get("storage", {}) or {}
+        _pg = _st.get("postgres") if isinstance(_st.get("postgres"), dict) else (_st or {})
+        agent_id, is_primary = _resolve_credential_identity(cred, _pg)
+        if str(cfg.get("agent_id") or "") != agent_id:
+            logger.info("keepsake: 凭据反查身份 %r 覆盖自报 %r", agent_id, cfg.get("agent_id"))
+        cfg["agent_id"], cfg["is_primary"] = agent_id, is_primary
+    elif os.environ.get("KEEPSAKE_AGENT_ID") or cfg.get("agent_id"):
+        logger.warning("keepsake: 未配 credential——身份按自报 agent_id=%r 运行（旧模式），"
+                       "同机多 profile 建议配 credential_file 统一身份源", fallback_agent_id)
+
+
+def _resolve_credential_identity(credential: str, storage_cfg: dict):
+    """凭据 → 权威 (agent_id, is_primary)。sha256 对表 ks_credential（与 .NET 写面同一张表、
+    同一散列口径——单一事实源是表本身，这里只是第二个消费者）。
+
+    抛 ValueError 的情形都是**故意的**：凭据失效/吊销/查不到 ⇒ 宁可 provider 带点名报错拒启，
+    也不静默落回自报身份（self-media 借主脑注入的教训，2026-12-21）。
+    """
+    import hashlib
+    pg = dict(storage_cfg or {})
+    if not (pg.get("host") and pg.get("user") and pg.get("dbname")):
+        raise ValueError("keepsake: 配了 credential 但 storage.postgres 段不全，无法反查身份")
+    try:
+        import psycopg
+    except ImportError as exc:  # pragma: no cover - 运行环境缺依赖
+        raise ValueError(f"keepsake: 凭据反查需要 psycopg（当前不可用: {exc}）") from exc
+    digest = hashlib.sha256(credential.encode("utf-8")).hexdigest()
+    conn = psycopg.connect(
+        host=pg["host"], port=int(pg.get("port") or 5432), user=pg["user"],
+        password=pg.get("password", ""), dbname=pg["dbname"],
+        sslmode=pg.get("sslmode") or "disable", connect_timeout=8)
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "select c.agent_id, a.role from ks_credential c "
+                "join ks_agent a using (agent_id) "
+                "where c.credential_hash = %s and c.status = 'active'", (digest,))
+            row = cur.fetchone()
+    finally:
+        conn.close()
+    if not row:
+        raise ValueError("keepsake: credential 无效（吊销/打错/未登记）——拒绝以其他身份启动注入臂")
+    agent_id, role = str(row[0]), str(row[1] or "")
+    return agent_id, role == "primary"
+
+
 def config_path() -> Path:
     """本进程实际读取的 `config.json` 路径（`KEEPSAKE_CONFIG` > 默认）。
 
@@ -1124,6 +1199,14 @@ class KeepsakeProvider(MemoryProvider):
         # 2. JSON 配置文件覆盖
         json_cfg = _load_json_config()
         cfg = _deep_merge(cfg, json_cfg)
+        # 2.5 profile 片段覆盖（同机多 Hermes profile 各带差异配置，如 credential_file）
+        for frag_path in _profile_fragment_paths():
+            try:
+                frag = json.loads(frag_path.read_text(encoding="utf-8"))
+                if isinstance(frag, dict):
+                    cfg = _deep_merge(cfg, frag)
+            except Exception as exc:
+                logger.warning("keepsake: profile 片段 %s 解析失败（按缺省继续）: %s", frag_path, exc)
 
         # 3. 环境变量覆盖
         env_overrides = {
@@ -1140,9 +1223,12 @@ class KeepsakeProvider(MemoryProvider):
         # 4. inline（Hermes 传入的 config.yaml 配置）覆盖
         cfg = _deep_merge(cfg, inline_cfg)
 
-        # 5. 验证 agent_id 必须配置
+        # 5. 验证 agent_id 必须配置——**但配了凭据来源的除外**：6.5 会由注册表反查出权威身份，
+        #    profile 片段允许只写 credential_file 不写 agent_id（身份以凭据为准，自报字段本就该废）。
         agent_id = cfg.get("agent_id")
-        if agent_id is None or agent_id == "":
+        _has_cred = bool(os.environ.get(str(cfg.get("credential_env") or "KEEPSAKE_CREDENTIAL"))
+                         or cfg.get("credential_file"))
+        if (agent_id is None or agent_id == "") and not _has_cred:
             raise ValueError("agent_id must be configured in config file, environment variable, or inline config")
 
         # 6. 解析 is_primary，默认为 false
@@ -1150,6 +1236,9 @@ class KeepsakeProvider(MemoryProvider):
         if isinstance(is_primary, str):
             is_primary = is_primary.lower() in ("true", "1", "yes", "on")
         cfg["is_primary"] = bool(is_primary)
+        # 6.5 凭据反查覆盖自报身份（逻辑在模块级函数，可测）：
+        _apply_credential_identity(cfg, fallback_agent_id=agent_id)
+        agent_id = cfg.get("agent_id")
 
         # 显式空串 = 不排除。None（键存在但没值）按缺省处理，容错写法照抄 is_primary。
         raw_exclude = cfg.get("retrieval", {}).get("exclude_tags", CORE_CANDIDATE_TAG)
