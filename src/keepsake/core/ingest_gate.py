@@ -6,7 +6,7 @@ Keepsake 当前「零过滤直存」让几类内容污染召回：
 
   * CONTEXT COMPACTION 摘要（数千字、含 30+ 过期任务快照）每轮被 store，
     下次检索被注入后把 7 月早已完成的需求当待办复活。
-  * builtin MEMORY.md 条目经 on_memory_write 同步进碎片库，与 Hermes 本身
+  * builtin MEMORY.md 条目经 on_memory_write 同步进记忆库，与 Hermes 本身
     双份召回。
   * 纯确认短句（"可以的"×15）sim≈0 仍被注入。
 
@@ -326,8 +326,8 @@ def decide(
     参数:
         text: 待写入的文本（建议调用方先 strip）。
         category: 调用方传入的 category（"turn_memory" / "memory_tool" / ...）。
-        existing_meta: 若同内容 hash 已在碎片库，给出至少含 "key" 字段的元数据；
-                       R6 用。None 或空 dict 表示无既有碎片。
+        existing_meta: 若同内容 hash 已在记忆库，给出至少含 "key" 字段的元数据；
+                       R6 用。None 或空 dict 表示无既有条目。
         gate_cfg: 覆盖默认配置；None 表示用 DEFAULT_GATE_CONFIG。
 
     返回:

@@ -111,7 +111,7 @@ DEFAULT_PIPELINE_CONFIG: Dict[str, Any] = {
     "window_pairs": 4,
     "window_seconds": 30.0,
     "max_calls_per_window": 8,
-    "update_top_k": 5,            # UPDATE 阶段每条 fact 取的相似旧碎片数
+    "update_top_k": 5,            # UPDATE 阶段每条 fact 取的相似旧条目数
     "recent_context_size": 8,     # 提取相的会话内环形缓冲大小
 }
 
@@ -206,7 +206,7 @@ few-shot：
 
 
 # 更新相（调和协议）：要点写在注释里
-#   1. ADD：无等价物 → 写新碎片
+#   1. ADD：无等价物 → 写新条目
 #   2. UPDATE：**同一条**记忆的改写（它是自己的下一版）→ 写新条 + 封旧
 #   3. SUPERSEDE：两条独立事实、新顶旧（旧的不再成立）→ 写新条 + 封旧 + 记 reason
 #   4. VOID：旧的不再成立且**没有**替代它的新事实 → 只封旧（逻辑删，不写新条）
@@ -286,7 +286,7 @@ class DrainResult:
     adds: int = 0
     updates: int = 0
     #: SUPERSEDE（新顶旧）计数。UPDATE 仍记在 `updates` —— 两者写路径同款、
-    #: 只差 reason，而 reason 落在碎片上不落在统计里，拆两个计数器是给看板看的。
+    #: 只差 reason，而 reason 落在条目上不落在统计里，拆两个计数器是给看板看的。
     supersedes: int = 0
     #: VOID（逻辑删）计数。字段名沿用 `deletes`：它是既有对外字段，而 VOID 就是
     #: 老 DELETE 的正名（映射见 `_parse_action`），改名会让既有看板断线。
@@ -354,7 +354,7 @@ class Pipeline:
             window_pairs: 队列攒够多少对触发 drain
             window_seconds: 距上次 drain 超过多少秒触发 drain
             max_calls_per_window: 单窗口 LLM 调用硬顶
-            update_top_k: 更新相每条 fact 取的相似旧碎片数
+            update_top_k: 更新相每条 fact 取的相似旧条目数
             recent_context_size: 提取相注入的会话内环形缓冲大小
             gate_fallback: v1 兜底函数 (text, category) -> None（通常就是 sync_turn 走 decide() 的那段）
             channel_refresher: 通道刷新回调 → 返回 (channel_dict, llm_fn)；用于热生效
@@ -711,7 +711,7 @@ class Pipeline:
          **主体闸在这里**（`_subject_gate_ok`）：裁决声明的 subject 必须同时命中
         新正文与目标旧正文，否则 SUPERSEDE/UPDATE 一律**降级为 ADD** + 一行日志 ——
         「主体不同永不合并」是提示词教不会的那条，必须服务端兜底。"""
-        # 取 top-K 相似旧碎片（search_bm25 已经自然排除 consumed/superseded）
+        # 取 top-K 相似旧条目（search_bm25 已经自然排除 consumed/superseded）
         candidates: List[Dict[str, Any]] = []
         try:
             results = self._storage.search_bm25(fact.content, tag_filter="")
@@ -894,7 +894,7 @@ class Pipeline:
             return True
 
     def _do_add(self, fact: Fact) -> None:
-        """ADD：直接写新碎片（category=fact_v2 让消费侧可识别）。"""
+        """ADD：直接写新条目（category=fact_v2 让消费侧可识别）。"""
         self._store_fact(fact)
 
     # ------------------------------------------------------------------
@@ -902,7 +902,7 @@ class Pipeline:
     # ------------------------------------------------------------------
 
     def _is_core(self, key: Optional[str]) -> bool:
-        """目标碎片是不是常驻条目（tags 含完整标签 `core`，逗号边界口径同 `tag_list`）。
+        """目标条目是不是常驻条目（tags 含完整标签 `core`，逗号边界口径同 `tag_list`）。
 
         读不到（后端异常 / 存储没实现 get_fragment）⇒ **按非 core 放行**：
         这是治理闸不是存储闸，一次读失败就把正常管线的 UPDATE 全变成提名，
@@ -953,12 +953,12 @@ class Pipeline:
         return True
 
     def _do_update(self, fact: Fact, target_key: Optional[str] = None) -> None:
-        """UPDATE：写新碎片 supersedes=<old>；旧碎片 superseded_by=<new>。
+        """UPDATE：写新条目 supersedes=<old>；旧条目 superseded_by=<new>。
 
         target_key 由 _update_phase 的 LLM 提供（已过 _sane_target 校验）；
         若为 None（LLM 没给 / 幻觉被拒）→ 走 _find_supersede_target（同样过 exists 校验）。
 
-        R7 接线：新碎片写库前 scrub_secrets（见 `_store_fact`）；supersedes 链路仍用
+        R7 接线：新条目写库前 scrub_secrets（见 `_store_fact`）；supersedes 链路仍用
         scrubbed 后的内容计算 key（否则新 key 与原 key 不一致，封边断裂）。
 
          目标是常驻条目时**不封边**，改走退居提名（`_nominate_core_conflict`）。
@@ -969,7 +969,7 @@ class Pipeline:
 
     def _do_supersede(self, fact: Fact, target_key: Optional[str] = None,
                       reason: str = "") -> None:
-        """SUPERSEDE：写新碎片 + 旧碎片 superseded_by（带 reason，走契约 v2 写路径）。
+        """SUPERSEDE：写新条目 + 旧条目 superseded_by（带 reason，走契约 v2 写路径）。
 
         与 UPDATE 的差别只有**语义**（写入层同一段代码）：
           * SUPERSEDE = 两条独立事实、旧的不再成立 ⇒ 旧条 `superseded_by` + 转链身
@@ -1008,7 +1008,7 @@ class Pipeline:
             self._nominate_core_conflict(old_key, action=action, evid_key=new_key)
             return
         try:
-            # 新碎片加 supersedes 字段（单向留痕，走后端中立接口）
+            # 新条目加 supersedes 字段（单向留痕，走后端中立接口）
             self._storage.set_supersedes(new_key, old_key)
         except Exception as e:
             logger.debug("pipeline: set supersedes field failed: %s", e)
@@ -1094,7 +1094,7 @@ class Pipeline:
         return target_key
 
     def _key_exists(self, key: str) -> bool:
-        """检查碎片是否存在（双保险）。
+        """检查条目是否存在（双保险）。
 
         后端不可达（None）/ 查询失败 → 容错放行 True（白名单已守一道）。
         与改动前 `client is None → True` 逐字等价。
@@ -1107,7 +1107,7 @@ class Pipeline:
 
     @staticmethod
     def _key_for_content(text: str) -> str:
-        """根据文本推碎片 key（与 storage.store 一致的 sha256[:12] 算法）。"""
+        """根据文本推条目 key（与 storage.store 一致的 sha256[:12] 算法）。"""
         import hashlib
         return f"memory:frag:{hashlib.sha256(text.encode()).hexdigest()[:12]}"
 

@@ -160,7 +160,7 @@ EVIDENCE_NONE = "none"
 
 EVIDENCE_HINT = (
     "⚠ 证据不足：宁可回答\"查无此忆\"，或换关键词/放宽时间窗重搜"
-    "——不要基于低分碎片断言。"
+    "——不要基于低分记忆条目断言。"
 )
 
 
@@ -208,7 +208,7 @@ def _evidence_grade(hits: List[Dict[str, Any]], provider: Any) -> str:
     """对**原始 hits**（screen 之前）判证据等级：none / weak / ok。
 
     * hits 为空 ⇒ `none`（查无证据，agent 该弃权或换词重搜）；
-    * top1 分数低于检索相似度地板 ⇒ `weak`（碎片在场但不像答案，
+    * top1 分数低于检索相似度地板 ⇒ `weak`（记忆条目在场但不像答案，
        阈值与 v2 后置过滤同一把尺子：`_v2_min_score`（缺省 0.05）——
       能过 v2 地板的才配叫 ok，判级判的就是「这条结果在存储层自己眼里
       算不算高置信」；`_v2_min_score` 取不到时按 0.05 兜底，不引入新魔数）；
@@ -504,7 +504,7 @@ def memory_search(provider: Any, query: str, limit: int = 10,
     `storage._v2_min_score`，缺省 0.05**——判的就是「这条结果能不能过存储层
     自己那道地板」）⇒ weak；其余 ⇒ ok。weak/none 时 MCP 文本块头部多两行
     （`[evidence: …]` + 弃权提示），引导 agent 回答「查无此忆」或换词重搜，
-    **不要基于低分碎片断言**。结构化回包同步带 `evidence` 字段；
+    **不要基于低分记忆条目断言**。结构化回包同步带 `evidence` 字段；
     weak/none 再带 `evidence_hint`。 `provider.prefetch`（每轮热注入）
     **零改动** —— evidence 只出现在显式 memory_search 的返回里。
 
@@ -1955,7 +1955,7 @@ def register_tools(server: Any, provider: Any, gate: Any = None, *,
                     "（闭开区间，两端可单独给；格式 YYYY-MM-DD 或 YYYY-MM-DD HH:MM:SS，"
                     "非法格式报错）—— 适合「那段时间什么为真」型问题。"
                     "evidence = 证据分级（ok/weak/none）：weak/none 表示证据不足，"
-                    "宁可回答「查无此忆」或换关键词/放宽时间窗重搜，不要基于低分碎片断言。"
+                    "宁可回答「查无此忆」或换关键词/放宽时间窗重搜，不要基于低分记忆条目断言。"
                     "screen=true 时先经 LLM 候选筛选（默认不筛；开启后结果里带 screened 说明）。"
                     "不传 screen 时按服务端的 default_on 偏好走；显式传 false 一律不筛。",
     )
