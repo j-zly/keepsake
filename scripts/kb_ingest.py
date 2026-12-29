@@ -363,6 +363,28 @@ def ingest(args: argparse.Namespace) -> Dict[str, Any]:
             logging.getLogger(__name__).warning(
                 "kb_ingest: embedder 构造失败，本次灌入不写 embedding（词法入库照常）：%s", e)
             embedder = None
+        if embedder is None:
+            # 12-29 应急接线：12-19 切桥后 get_storage()=StorageBridge（为记忆域服务，
+            # 不持 _embedder），kb_embedder() 恒 None ⇒ 灌入侧静默裸写（与 eval 查询侧
+            # 同根，但班车走的是同一个取口）。桥壳没有的东西不许假装有——直接从
+            # config embedder 节按唯一构造源 factory 建一枚（与 storage 构造同源，不新造
+            # 读取口径）。KB 灌入腿的终态是 .NET 班车单（迁移中），此段随退役。
+            try:
+                import json as _json
+                from keepsake.core.embedder import (  # noqa: PLC0415
+                    create_embedder as _ce, resolve_embedder_api_key as _rk)
+                _cfgp = os.environ.get("KEEPSAKE_CONFIG", "/root/.config/keepsake/config.json")
+                _sec = (_json.load(open(_cfgp)).get("embedder") or {})
+                if _sec.get("base_url"):
+                    embedder = _ce(provider=_sec.get("provider", "openai"),
+                                   api_key=_rk(_sec), base_url=_sec["base_url"],
+                                   model=_sec.get("model", "bge-m3"))
+                    logging.getLogger(__name__).info(
+                        "kb_ingest: bridge 壳无 embedder，已按 config embedder 节自建（%s）",
+                        _sec.get("model"))
+            except Exception as e:                # noqa: BLE001 — 同 fail-open
+                logging.getLogger(__name__).warning("kb_ingest: 自建 embedder 亦失败：%s", e)
+                embedder = None
 
     src = _connect("KB_SRC_DSN", "KB_SRC_PASS_FILE", "/root/.kbpublisher.pass",
                    host="127.0.0.1", port="5432", dbname="keepsake", user="kbpublisher",
